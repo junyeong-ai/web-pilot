@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-11-28
+
 ### Fixed
 
 - A `find`, `dom get-*` or `dom set-*` that matches nothing says what to do
