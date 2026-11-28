@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-11-28
+
+### Changed
+
+- Build with Rust 1.100.1, which source builds now need (`rust-version`), and
+  refresh dependencies, including jsonschema 0.63 and oxlint 1.95.
+- Run CI and release builds on Ubuntu 26.04 and macOS 26, the e2e suites on
+  Chrome for Testing 158, and update the SHA-pinned GitHub Actions.
+
 ### Fixed
 
 - `wait navigation` and MCP `browser_wait` `navigation` wait until the page
