@@ -30,9 +30,9 @@ fn is_real_document_url(url: &str) -> bool {
 /// other event (including a subframe navigation, which carries a `parentId`).
 /// The single source of "did the *main* frame just navigate?" — a subframe that
 /// reloads on its own must never settle a main-frame wait at the pre-navigation
-/// document, so both the click-settle replay and the history-traversal wait
-/// route their frame-event matching through here.
-fn main_frame_navigated(ev: &Value) -> Option<&Value> {
+/// document, so every main-frame wait routes its frame-event matching through
+/// here.
+pub(super) fn main_frame_navigated(ev: &Value) -> Option<&Value> {
     if ev.get("method").and_then(Value::as_str) != Some("Page.frameNavigated") {
         return None;
     }

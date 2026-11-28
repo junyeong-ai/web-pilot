@@ -2041,6 +2041,7 @@ fn browser_behavioral_flow() {
         stdout(&survived)
     );
 
+    common::assert_navigation_wait_contract(|args| fx.run(args), &base);
     common::assert_observation_contract(|args| fx.run(args), &base);
     drop(fx);
 }

@@ -304,24 +304,28 @@ async function handleWait(command) {
   const timeoutMs = Math.min(command.timeout_ms ?? 10000, 0x7fffffff);
 
   if (cond.until === "navigation") {
-    // The main frame finished a document navigation — the headless
-    // `Page.loadEventFired` twin. `webNavigation.onCompleted` (frame 0) is
-    // scheme-agnostic, so unlike a `tabs.onUpdated` + `http` filter it doesn't
-    // miss a navigation to a non-http document.
-    let listener;
+    // The headless `next_document_loaded` rule: the main frame commits a new
+    // document after the wait began, and that document completes. Pairing the
+    // completion with the observed commit's `documentId` keeps the current
+    // document's own pending load, such as one held by a slow image, from
+    // passing for a navigation. `webNavigation` reports every scheme, where a
+    // `tabs.onUpdated` + `http` filter would miss a non-http document.
+    let committedListener;
+    let completedListener;
     let removedListener;
     let timer;
     try {
       await Promise.race([
         new Promise((resolve) => {
-          listener = (d) => {
-            if (d.tabId === tab.id && d.frameId === 0) {
-              chrome.webNavigation.onCompleted.removeListener(listener);
-              listener = null;
-              resolve();
-            }
+          let committedDocumentId = null;
+          committedListener = (d) => {
+            if (d.tabId === tab.id && d.frameId === 0) committedDocumentId = d.documentId;
           };
-          chrome.webNavigation.onCompleted.addListener(listener);
+          completedListener = (d) => {
+            if (d.tabId === tab.id && d.frameId === 0 && d.documentId === committedDocumentId) resolve();
+          };
+          chrome.webNavigation.onCommitted.addListener(committedListener);
+          chrome.webNavigation.onCompleted.addListener(completedListener);
         }),
         // The pinned tab can CLOSE during the wait (window.close() in a load
         // handler, the user closing it) — the awaited navigation then cannot
@@ -353,7 +357,8 @@ async function handleWait(command) {
     } finally {
       clearTimeout(timer);
       navigationWaits.delete(command.request_id);
-      if (listener) chrome.webNavigation.onCompleted.removeListener(listener);
+      if (committedListener) chrome.webNavigation.onCommitted.removeListener(committedListener);
+      if (completedListener) chrome.webNavigation.onCompleted.removeListener(completedListener);
       if (removedListener) chrome.tabs.onRemoved.removeListener(removedListener);
     }
   }

@@ -159,9 +159,11 @@ webpilot wait navigation --timeout 15
 
 CLI timeouts are seconds. `idle` means 500ms without DOM mutation, not network
 idle or completion of application work. Selector/text/idle waits survive document
-navigation within the original time budget. `navigation` waits for the **next**
-load event; it cannot verify a navigation that already finished. After an action,
-prefer `--capture` or a selector/text condition representing the expected result.
+navigation within the original time budget. `navigation` waits until the page
+navigates to a **new** document and it loads; it cannot verify a navigation that
+already finished, and a same-document route change (`pushState`, `#hash`) is not
+one. After an action, prefer `--capture` or a selector/text condition
+representing the expected result.
 
 ## Capture artifacts
 

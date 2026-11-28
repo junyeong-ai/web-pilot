@@ -834,28 +834,16 @@ impl CdpSession {
             .unwrap_or(Value::Null))
     }
 
-    pub async fn wait_for_event(
-        &self,
-        method: &str,
-        timeout: std::time::Duration,
-    ) -> Result<Value> {
-        let target = method.to_string();
-        self.wait_for_event_matching(method, timeout, move |event| {
-            event.get("method").and_then(|v| v.as_str()) == Some(target.as_str())
-        })
-        .await
-    }
-
-    /// Like `wait_for_event`, but settles on the first of THIS SESSION's events
-    /// satisfying `predicate` rather than a bare method-name match — so a caller
-    /// can ignore an event that names the right method but the wrong subject,
-    /// e.g. a subframe `Page.frameNavigated` that would otherwise end a
-    /// main-frame wait early. `label` names the awaited event in diagnostics only.
+    /// Settle on the first of THIS SESSION's events, received after the call,
+    /// for which `predicate` returns true. The predicate sees every event in
+    /// arrival order, so it can carry state across them, such as a commit that
+    /// must precede the load it waits for. `label` names the awaited event in
+    /// diagnostics only.
     pub async fn wait_for_event_matching(
         &self,
         label: &str,
         timeout: std::time::Duration,
-        predicate: impl Fn(&Value) -> bool,
+        mut predicate: impl FnMut(&Value) -> bool,
     ) -> Result<Value> {
         let mut rx = self.subscribe_events();
         let target = label.to_string();

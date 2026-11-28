@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `wait navigation` and MCP `browser_wait` `navigation` wait until the page
+  navigates to a new document and it loads, in both modes. A page still loading
+  an image, with no navigation at all, ended the wait as a success, so the agent
+  read the old page as the new one. A back or forward navigation the
+  back/forward cache served fires no load event, and the wait timed out after
+  the page had already changed.
+
 ## [0.14.1] - 2026-11-17
 
 ### Fixed

@@ -278,6 +278,11 @@ pub const SLOW_REDIR: &str = r#"<!doctype html><html><head><title>slow-redir</ti
 pub const REDIR_TARGET: &str = r#"<!doctype html><html><head><title>redir-target</title></head>
 <body><div id="navgoal">navgoal arrived</div></body></html>"#;
 
+/// Parsed at once while its `load` waits on the delayed `/slow` image, with no
+/// navigation: `wait navigation` must not settle on that load, in both modes.
+pub const HELD_LOAD: &str = r#"<!doctype html><html><head><title>held-load</title></head>
+<body><img src="/slow"></body></html>"#;
+
 const CSP_HEADER: &str = "Content-Security-Policy: script-src 'self'\r\n";
 
 /// Minimal HTTP server: serves the fixture page for `/`, the inner document for
@@ -414,6 +419,8 @@ pub fn spawn_server() -> String {
                     (SLOW, "")
                 } else if req.starts_with("GET /heldorder") {
                     (HELD_ORDER, "")
+                } else if req.starts_with("GET /heldload") {
+                    (HELD_LOAD, "")
                 } else if req.starts_with("GET /pageerror") {
                     (PAGE_ERROR, "")
                 } else if req.starts_with("GET /loadlog") {
@@ -691,4 +698,46 @@ pub fn assert_observation_contract(run: impl Fn(&[&str]) -> Output, base: &str) 
     );
     read(&["frame", "main"]);
     read(&["capture"]);
+}
+
+/// `wait navigation` settles on the next document navigation only: not on the
+/// current document's late `load`, and on a history traversal whether or not
+/// the back/forward cache restores the page.
+pub fn assert_navigation_wait_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert_eq!(code(&output), 0, "{args:?}: {}", stdout(&output));
+        output
+    };
+    let wait = |timeout: &str| run(&["wait", "--timeout", timeout, "navigation"]);
+
+    ok(&["action", "navigate", &format!("{base}/heldload")]);
+    let held = wait("2");
+    assert_eq!(
+        code(&held),
+        5,
+        "the current document's load is no navigation: {}",
+        stdout(&held)
+    );
+
+    ok(&["action", "navigate", &format!("{base}/slowredir")]);
+    let redirected = wait("10");
+    assert_eq!(
+        code(&redirected),
+        0,
+        "a page-initiated navigation: {}",
+        stdout(&redirected)
+    );
+    assert!(stdout(&ok(&["eval", "location.pathname"])).contains("/redirtarget"));
+
+    ok(&["action", "navigate", &format!("{base}/frame")]);
+    ok(&["eval", "setTimeout(() => history.back(), 300)"]);
+    let traversed = wait("5");
+    assert_eq!(
+        code(&traversed),
+        0,
+        "a history traversal: {}",
+        stdout(&traversed)
+    );
+    assert!(stdout(&ok(&["eval", "location.pathname"])).contains("/redirtarget"));
 }

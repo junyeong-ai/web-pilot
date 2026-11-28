@@ -1,12 +1,13 @@
 //! Page query operations: evaluate, wait, dom get/set, fetch.
 
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{Value, json};
 use webpilot::WebPilotError;
 use webpilot::protocol::{DomProperty, ResponseData};
 use webpilot::wait::WaitCondition;
 
 use super::LocalTransport;
+use super::action::main_frame_navigated;
 
 /// Cap on the response body `fetch` reads into memory, in both modes. A safety
 /// ceiling, not an operational tunable: an API response never approaches it,
@@ -24,6 +25,23 @@ fn wait_kind(condition: &WaitCondition) -> String {
         WaitCondition::Text { value } => format!("wait text {value:?}"),
         WaitCondition::Navigation => "wait navigation".into(),
         WaitCondition::Idle => "wait idle".into(),
+    }
+}
+
+/// The event rule of `wait navigation`: the main frame commits a new document
+/// after the wait began, and that document fires `load`. The current document's
+/// own pending `load`, such as one held by a slow image, is no navigation. A
+/// document restored from the back/forward cache is already loaded and fires
+/// no `load`, so its commit settles the wait.
+fn next_document_loaded() -> impl FnMut(&Value) -> bool {
+    let mut committed = false;
+    move |event| {
+        if main_frame_navigated(event).is_some() {
+            committed = true;
+            return event.pointer("/params/type").and_then(Value::as_str)
+                == Some("BackForwardCacheRestore");
+        }
+        committed && event.get("method").and_then(Value::as_str) == Some("Page.loadEventFired")
     }
 }
 
@@ -126,9 +144,10 @@ impl LocalTransport {
         if matches!(condition, WaitCondition::Navigation) {
             return match self
                 .page
-                .wait_for_event(
-                    "Page.loadEventFired",
+                .wait_for_event_matching(
+                    "navigation",
                     std::time::Duration::from_millis(timeout_ms),
+                    next_document_loaded(),
                 )
                 .await
             {
@@ -401,5 +420,34 @@ impl LocalTransport {
             body,
             error: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod navigation_wait_tests {
+    use super::next_document_loaded;
+    use serde_json::{Value, json};
+
+    fn settles_at(events: &[&Value]) -> Option<usize> {
+        let mut settles = next_document_loaded();
+        events.iter().position(|event| settles(event))
+    }
+
+    fn committed(frame: Value, kind: &str) -> Value {
+        json!({ "method": "Page.frameNavigated", "params": { "frame": frame, "type": kind } })
+    }
+
+    #[test]
+    fn settles_on_the_load_of_a_document_committed_during_the_wait() {
+        let load = &json!({ "method": "Page.loadEventFired", "params": {} });
+        let main = &committed(json!({ "id": "main" }), "Navigation");
+        let subframe = &committed(json!({ "id": "child", "parentId": "main" }), "Navigation");
+        let restored = &committed(json!({ "id": "main" }), "BackForwardCacheRestore");
+
+        assert_eq!(settles_at(&[load]), None);
+        assert_eq!(settles_at(&[subframe, load]), None);
+        assert_eq!(settles_at(&[load, main, load]), Some(2));
+        assert_eq!(settles_at(&[main, main, load]), Some(2));
+        assert_eq!(settles_at(&[restored]), Some(0));
     }
 }

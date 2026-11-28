@@ -1515,9 +1515,8 @@
         break;
       }
       // No `navigation` case: both modes settle a navigation wait OUTSIDE the
-      // bridge (headless `do_wait` via `Page.loadEventFired`; the SW's
-      // `handleWait` via `webNavigation.onCompleted`) and never send it here, so
-      // the bridge serves only selector / text / idle.
+      // bridge (headless `do_wait`, the SW's `handleWait`) and never send it
+      // here, so the bridge serves only selector / text / idle.
       case "idle":
       default:
         observer = new MutationObserver(() => {
