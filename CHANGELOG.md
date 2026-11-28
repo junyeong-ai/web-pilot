@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A click on a control whose label or icon is a child element, such as
+  `<button><span>Save</span></button>` or a link wrapping a `<span>`, reaches
+  the control in both modes. It failed with "Click target does not receive
+  pointer events at its action point" (exit 7), because the hit test accepted
+  a press only on the control itself, so most buttons and links on real sites,
+  GitHub's among them, could not be clicked by index or by `find --click`.
+
 ## [0.14.2] - 2026-11-28
 
 ### Changed

@@ -580,20 +580,23 @@
     return n.getRootNode().host || null;
   }
 
-  // Composed-tree relatedness: one of the two contains the other once shadow
-  // boundaries are hopped — host-by-host, and through slot assignment (a
-  // shadow button whose visible content is a slotted light <span> must relate
-  // to that span, or every sampled hit on its own label would read as a
-  // blocker). `contains` alone is tree-scoped and would call every
-  // cross-boundary pair "unrelated".
-  function composedRelated(a, b) {
-    for (let n = b; n; n = flatTreeHop(n)) {
-      if (a.contains(n)) return true;
-    }
-    for (let n = a; n; n = flatTreeHop(n)) {
-      if (b.contains(n)) return true;
+  // Whether `node` is `ancestor` or lies inside it in the composed tree, with
+  // shadow boundaries hopped host-by-host and through slot assignment (a shadow
+  // button whose visible content is a slotted light <span> contains that span).
+  // `contains` alone is tree-scoped and would call every cross-boundary pair
+  // unrelated.
+  function composedContains(ancestor, node) {
+    for (let n = node; n; n = flatTreeHop(n)) {
+      if (ancestor.contains(n)) return true;
     }
     return false;
+  }
+
+  // Composed-tree relatedness: one of the two contains the other, so a sampled
+  // hit on an element's own label or on a container showing through it is no
+  // blocker.
+  function composedRelated(a, b) {
+    return composedContains(a, b) || composedContains(b, a);
   }
 
   function isOccluded(el, rect) {
@@ -974,9 +977,10 @@
       inViewport = true;
       const x = (left + right) / 2;
       const y = (top + bottom) / 2;
-      let hit = deepElementFromPoint(x, y);
-      while (hit && hit !== el) hit = flatTreeHop(hit);
-      if (hit === el) {
+      // A press on the target or inside it, such as its label <span>, reaches
+      // it; one on an ancestor, as under `pointer-events: none`, does not.
+      const hit = deepElementFromPoint(x, y);
+      if (hit && composedContains(el, hit)) {
         point = { fragment_index, x_fraction: (x - rect.left) / rect.width, y_fraction: (y - rect.top) / rect.height };
         break;
       }

@@ -676,6 +676,34 @@ pub fn assert_observation_contract(run: impl Fn(&[&str]) -> Output, base: &str) 
         "eval",
         "document.getElementById('wrappedProof').remove();document.getElementById('fragmentCover').remove();'removed'",
     ]);
+    read(&[
+        "eval",
+        "window.labelClicks=0;window.passedThrough=0;document.body.insertAdjacentHTML('beforeend',`<div id=childProof style=\"position:fixed;left:8px;top:420px;z-index:30\"><button id=labelled onclick=\"window.labelClicks++\"><span>Labelled</span></button><div onclick=\"window.passedThrough++\"><button id=inert style=\"pointer-events:none\">Inert</button></div></div>`);'ready'",
+    ]);
+    let children = read(&["capture"]);
+    let index_of = |id: &str| {
+        children["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|el| el["id"] == id)
+            .unwrap()["index"]
+            .to_string()
+    };
+    read(&["action", "click", &index_of("labelled")]);
+    assert_eq!(read(&["eval", "window.labelClicks"])["result"], "1");
+    let inert = run(&["action", "click", &index_of("inert")]);
+    assert_eq!(
+        code(&inert),
+        7,
+        "a press that lands on an ancestor never reaches the target: {}",
+        stdout(&inert)
+    );
+    assert_eq!(read(&["eval", "window.passedThrough"])["result"], "0");
+    read(&[
+        "eval",
+        "document.getElementById('childProof').remove();'removed'",
+    ]);
     let text = read(&["capture", "--include", "text"]);
     assert!(text["text_content"].as_str().unwrap().contains("12345 KRW"));
     read(&[
