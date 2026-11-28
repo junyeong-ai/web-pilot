@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Browser mode refuses to load a `data:` URL with `InvalidArgument` (exit 7),
+  where `navigate` and `capture --url` reported success while the tab stayed
+  on the page it was on. Chrome aborts an extension's navigation of an open
+  tab to a `data:` URL, and keeps the extension out of a tab opened on one, so
+  no command could read or act there. Headless loads them as before.
+
 ## [0.15.0] - 2026-11-28
 
 ### Changed

@@ -2041,6 +2041,15 @@ fn browser_behavioral_flow() {
         stdout(&survived)
     );
 
+    // Chrome keeps an extension out of data: pages, so browser mode refuses to
+    // load one instead of reporting the page it stayed on as loaded.
+    let data_url = "data:text/html,<title>data</title>";
+    for args in [["action", "navigate", data_url], ["tab", "new", data_url]] {
+        let refused = fx.run(&args);
+        assert_eq!(code(&refused), 7, "{args:?}: {}", stdout(&refused));
+    }
+    assert!(stdout(&fx.run(&["eval", "location.protocol"])).contains("http:"));
+
     common::assert_navigation_wait_contract(|args| fx.run(args), &base);
     common::assert_observation_contract(|args| fx.run(args), &base);
     drop(fx);

@@ -361,6 +361,16 @@ async function waitActiveFrameSettled(tabId, frameId, beforeDocId) {
 // again, and the pin put back, when the navigation fails. Returns the settled
 // tab id and whether the tab is new.
 async function navigateBoundTab(url, { newTab = false } = {}) {
+  // Chrome keeps an extension out of `data:` pages: it aborts an open tab's
+  // navigation to one (`ERR_ABORTED`, which the stay-put rule below would
+  // settle as success on the old page), and a tab opened on one refuses the
+  // bridge, so nothing there could be read or acted on.
+  if (/^data:/i.test(url)) {
+    const e = new Error("Browser mode cannot load data: URLs: Chrome keeps extensions out of data: pages. Load it in headless mode, or serve it over http(s)");
+    e.code = "InvalidArgument";
+    e.data = { detail: e.message };
+    throw e;
+  }
   // The own pinned tab is reused whatever its URL: navigate needs no bridge, and
   // headless navigates its bound target in place even from about:blank. `tab new`
   // always opens a tab, so it reads no pin, not even a vanished one it may be

@@ -66,7 +66,8 @@ the subcommand: `webpilot capture --browser`.
   reach it. Until a tab is pinned, loading a URL (`navigate`, `capture --url`) opens a tab of its
   own and a command that only reads the page, such as `capture`, `find`,
   `dom get-*` or `wait`, borrows the tab the user is viewing; any other command
-  needs one of the two first (`NoPinnedTab`).
+  needs one of the two first (`NoPinnedTab`). `data:` URLs load only headless:
+  Chrome keeps the extension out of `data:` pages.
 - `--context NAME`: an isolated headless browser context for a separate task
   or concurrent agent. Cookies and storage are isolated. `context list` lists
   contexts; `context close NAME` disposes one (`--all` disposes unused contexts).

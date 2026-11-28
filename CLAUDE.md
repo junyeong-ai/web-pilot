@@ -162,7 +162,8 @@ update, reload the extension so a new host process starts.
   `data:` or `about:blank` URL, and `file:` only with `[chrome]
   allow_file_urls`: a local file read through the browser bypasses the file
   permissions the agent's host enforces on its own tools. The check runs in
-  `policy::enforce`, so it holds at both sinks.
+  `policy::enforce`, so it holds at both sinks. Browser mode also refuses
+  `data:` in `navigateBoundTab`: Chrome keeps an extension out of `data:` pages.
 - `eval` is the master key: with `eval` allowed, narrower denies (navigate /
   fetch / cookie_list / session_export) are advisory — page JS reproduces those
   effects. Deny `eval` first; `policy default deny` + allowlist is the
