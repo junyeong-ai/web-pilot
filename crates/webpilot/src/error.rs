@@ -39,7 +39,9 @@ pub enum WebPilotError {
     )]
     StaleSnapshot { index: u32 },
 
-    #[error("Selector not found: {selector}. Verify CSS selector syntax.")]
+    #[error(
+        "Nothing in the current frame matches {selector}. Capture the page again; wait for an element that is still rendering, or switch into the frame that holds it."
+    )]
     SelectorNotFound { selector: String },
 
     #[error("{kind} timed out after {elapsed_ms}ms")]

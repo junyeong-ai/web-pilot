@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A `find`, `dom get-*` or `dom set-*` that matches nothing says what to do
+  next: capture the page again, wait for an element still rendering, or switch
+  into the frame that holds it. It told the agent to verify CSS selector
+  syntax, which `find` takes none of and which an invalid selector already
+  reports as `InvalidArgument`.
+
 ## [0.15.1] - 2026-11-28
 
 ### Fixed
