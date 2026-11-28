@@ -834,18 +834,19 @@ impl CdpSession {
             .unwrap_or(Value::Null))
     }
 
-    /// Settle on the first of THIS SESSION's events, received after the call,
-    /// for which `predicate` returns true. The predicate sees every event in
-    /// arrival order, so it can carry state across them, such as a commit that
-    /// must precede the load it waits for. `label` names the awaited event in
-    /// diagnostics only.
+    /// Settle on the first event on `rx`, a subscription to THIS SESSION, for
+    /// which `predicate` returns true. The caller subscribes before probing the
+    /// page state the predicate starts from, so an event between that probe and
+    /// this wait is still seen. The predicate sees every event in arrival order,
+    /// so it can carry state across them, such as a commit that must precede the
+    /// load it waits for. `label` names the awaited event in diagnostics only.
     pub async fn wait_for_event_matching(
         &self,
+        rx: &mut SessionEvents,
         label: &str,
         timeout: std::time::Duration,
         mut predicate: impl FnMut(&Value) -> bool,
     ) -> Result<Value> {
-        let mut rx = self.subscribe_events();
         let target = label.to_string();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut lagged = false;

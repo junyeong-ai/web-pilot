@@ -440,6 +440,7 @@ export {
   adoptedDocumentReady,
   documentReady,
   navigateBoundTab,
+  probeReadyState,
   settledActionUrl,
   waitActiveFrameSettled,
   waitHistoryTraversed,

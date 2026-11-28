@@ -186,7 +186,7 @@ Two per-user roots, both mode 0700. The `dirs.rs` module doc gives their
 resolution per platform and what `WEBPILOT_HOME` / `WEBPILOT_DATA_HOME` move.
 
 - **Cache root**, evictable: `runtime/` (sockets, PIDs, locks, and the pin,
-  frame, device and monitor state per context), `contexts/`,
+  per-tab records (`TabRecord`), device and monitor state per context), `contexts/`,
   `logs/` (`host.log` + one rotated predecessor; browser mode only, because
   Chrome owns the NM host's stdio), `artifacts/` (screenshots, PDFs, sessions,
   `downloads/<browser-context>/`), `chrome-profile/`, `config.toml`.

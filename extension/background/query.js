@@ -2,7 +2,8 @@
 // Mirrors transport/local/query.rs.
 
 import { err, exceptionErr, lineSafeClip, noPageErr, otherErr, timeoutErr } from "./errors.js";
-import { PROBE_MS, activeFrameId, activeTabId, navigationTimeoutMs, resolveActiveTab, resolveTabForRead, sleep } from "./session.js";
+import { PROBE_MS, activeFrameId, activeTabId, navigationTimeoutMs, observedDocument, resolveActiveTab, resolveTabForRead, sleep } from "./session.js";
+import { probeReadyState } from "./navigation.js";
 import { cdpSend, cdpSendEffect, cdpEnableRuntime, cdpReemitContexts, isStaleContext, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, sendToContent, sendToContentOnce } from "./content.js";
 
@@ -304,12 +305,15 @@ async function handleWait(command) {
   const timeoutMs = Math.min(command.timeout_ms ?? 10000, 0x7fffffff);
 
   if (cond.until === "navigation") {
-    // The headless `next_document_loaded` rule: the main frame commits a new
-    // document after the wait began, and that document completes. Pairing the
-    // completion with the observed commit's `documentId` keeps the current
-    // document's own pending load, such as one held by a slow image, from
-    // passing for a navigation. `webNavigation` reports every scheme, where a
-    // `tabs.onUpdated` + `http` filter would miss a non-http document.
+    // The headless `next_document_loaded` rule: a document other than the one
+    // the previous command left the tab on completes. The main frame may hold
+    // one already, committed between the two commands, or commit one during the
+    // wait; pairing the completion with that document's `documentId` keeps the
+    // pending load of the document the agent already saw, such as one held by a
+    // slow image, from passing for a navigation. `webNavigation` reports every
+    // scheme, where a `tabs.onUpdated` + `http` filter would miss a non-http
+    // document.
+    const seen = observedDocument(tab.id);
     let committedListener;
     let completedListener;
     let removedListener;
@@ -317,15 +321,28 @@ async function handleWait(command) {
     try {
       await Promise.race([
         new Promise((resolve) => {
-          let committedDocumentId = null;
+          let awaited = null;
           committedListener = (d) => {
-            if (d.tabId === tab.id && d.frameId === 0) committedDocumentId = d.documentId;
+            if (d.tabId === tab.id && d.frameId === 0) awaited = d.documentId;
           };
           completedListener = (d) => {
-            if (d.tabId === tab.id && d.frameId === 0 && d.documentId === committedDocumentId) resolve();
+            if (d.tabId === tab.id && d.frameId === 0 && d.documentId === awaited) resolve();
           };
           chrome.webNavigation.onCommitted.addListener(committedListener);
           chrome.webNavigation.onCompleted.addListener(completedListener);
+          // Probed once the listeners are on, so a completion between the probe
+          // and the wait still settles it.
+          if (seen) {
+            chrome.webNavigation
+              .getFrame({ tabId: tab.id, frameId: 0 })
+              .then(async (frame) => {
+                const current = frame?.documentId;
+                if (!current || current === seen || awaited !== null) return;
+                awaited = current;
+                if ((await probeReadyState({ tabId: tab.id, documentIds: [current] })) === "complete") resolve();
+              })
+              .catch(() => {});
+          }
         }),
         // The pinned tab can CLOSE during the wait (window.close() in a load
         // handler, the user closing it) — the awaited navigation then cannot

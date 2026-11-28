@@ -376,7 +376,7 @@ impl LocalTransport {
         {
             return self.tab_gone_or(e, tab_id).await;
         }
-        super::clear_persisted_active_frame(self.persisted_context_key(), tab_id);
+        super::TabRecord::clear_tab(self.persisted_context_key(), tab_id);
         Ok(action_success(None))
     }
 

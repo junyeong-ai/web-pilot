@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `wait navigation` and MCP `browser_wait` `navigation` wait for a navigation
+  since the agent's last command on the page, in both modes: the page holds or
+  commits a document other than the last one a command saw there, and that
+  document loads. A redirect, a form result or a sign-in hop that lands between two
+  commands, the usual case given the pause between an agent's calls, timed out
+  because the wait counted only what happened after it began.
+
+### Fixed
+
+- A navigation still loading when `wait navigation` began timed out in 0.14.2
+  and 0.14.3 instead of settling once it loaded.
+
 ## [0.14.3] - 2026-11-28
 
 ### Fixed

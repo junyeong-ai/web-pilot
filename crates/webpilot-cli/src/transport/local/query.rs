@@ -6,8 +6,8 @@ use webpilot::WebPilotError;
 use webpilot::protocol::{DomProperty, ResponseData};
 use webpilot::wait::WaitCondition;
 
-use super::LocalTransport;
 use super::action::main_frame_navigated;
+use super::{LocalTransport, PROBE, TabRecord};
 
 /// Cap on the response body `fetch` reads into memory, in both modes. A safety
 /// ceiling, not an operational tunable: an API response never approaches it,
@@ -28,13 +28,15 @@ fn wait_kind(condition: &WaitCondition) -> String {
     }
 }
 
-/// The event rule of `wait navigation`: the main frame commits a new document
-/// after the wait began, and that document fires `load`. The current document's
-/// own pending `load`, such as one held by a slow image, is no navigation. A
-/// document restored from the back/forward cache is already loaded and fires
-/// no `load`, so its commit settles the wait.
-fn next_document_loaded() -> impl FnMut(&Value) -> bool {
-    let mut committed = false;
+/// The event rule of `wait navigation`: a document the previous command did
+/// not leave the tab on fires `load`. `navigated` says the main frame already
+/// holds one when the wait begins; otherwise the main frame must commit one
+/// first, so the pending `load` of the document the agent already saw, such as
+/// one held by a slow image, is no navigation. A document restored from the
+/// back/forward cache is already loaded and fires no `load`, so its commit
+/// settles the wait.
+fn next_document_loaded(navigated: bool) -> impl FnMut(&Value) -> bool {
+    let mut committed = navigated;
     move |event| {
         if main_frame_navigated(event).is_some() {
             committed = true;
@@ -45,7 +47,43 @@ fn next_document_loaded() -> impl FnMut(&Value) -> bool {
     }
 }
 
+/// What the main frame holds when `wait navigation` begins, against the document
+/// the previous command left the tab on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocumentSincePrevious {
+    /// The same document, or none recorded or readable: only a document the
+    /// main frame commits during the wait counts.
+    NoneKnown,
+    /// Another document, whose `load` has not fired yet.
+    Loading,
+    /// Another document, loaded: the navigation already finished.
+    Loaded,
+}
+
 impl LocalTransport {
+    async fn document_since_previous_command(
+        &self,
+        until: std::time::Instant,
+    ) -> DocumentSincePrevious {
+        let probe = || PROBE.min(until.saturating_duration_since(std::time::Instant::now()));
+        let Some(seen) =
+            TabRecord::ObservedDocument.read(self.persisted_context_key(), &self.target_id)
+        else {
+            return DocumentSincePrevious::NoneKnown;
+        };
+        if self
+            .main_document(probe())
+            .await
+            .is_none_or(|now| now == seen)
+        {
+            return DocumentSincePrevious::NoneKnown;
+        }
+        match tokio::time::timeout(probe(), self.page.evaluate("document.readyState")).await {
+            Ok(Ok(state)) if state.as_str() == Some("complete") => DocumentSincePrevious::Loaded,
+            _ => DocumentSincePrevious::Loading,
+        }
+    }
+
     /// Whether `code` compiles as a single expression. Decided by COMPILING —
     /// never by executing and retrying: a runtime `throw new SyntaxError(...)`
     /// thrown from a perfectly valid expression must not trigger a second run
@@ -142,12 +180,24 @@ impl LocalTransport {
         // approaches 24 days, so it only ever bounds a degenerate value.
         let timeout_ms = timeout_ms.min(i32::MAX as u64);
         if matches!(condition, WaitCondition::Navigation) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            // Subscribed before the page is probed, so a `load` between the probe
+            // and the wait still settles it.
+            let mut events = self.page.subscribe_events();
+            let since = self.document_since_previous_command(deadline).await;
+            if since == DocumentSincePrevious::Loaded {
+                return Ok(ResponseData::Wait {
+                    success: true,
+                    error: None,
+                });
+            }
             return match self
                 .page
                 .wait_for_event_matching(
+                    &mut events,
                     "navigation",
-                    std::time::Duration::from_millis(timeout_ms),
-                    next_document_loaded(),
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                    next_document_loaded(since == DocumentSincePrevious::Loading),
                 )
                 .await
             {
@@ -428,8 +478,8 @@ mod navigation_wait_tests {
     use super::next_document_loaded;
     use serde_json::{Value, json};
 
-    fn settles_at(events: &[&Value]) -> Option<usize> {
-        let mut settles = next_document_loaded();
+    fn settles_at(navigated: bool, events: &[&Value]) -> Option<usize> {
+        let mut settles = next_document_loaded(navigated);
         events.iter().position(|event| settles(event))
     }
 
@@ -438,16 +488,17 @@ mod navigation_wait_tests {
     }
 
     #[test]
-    fn settles_on_the_load_of_a_document_committed_during_the_wait() {
+    fn settles_on_the_load_of_a_document_the_previous_command_did_not_see() {
         let load = &json!({ "method": "Page.loadEventFired", "params": {} });
         let main = &committed(json!({ "id": "main" }), "Navigation");
         let subframe = &committed(json!({ "id": "child", "parentId": "main" }), "Navigation");
         let restored = &committed(json!({ "id": "main" }), "BackForwardCacheRestore");
 
-        assert_eq!(settles_at(&[load]), None);
-        assert_eq!(settles_at(&[subframe, load]), None);
-        assert_eq!(settles_at(&[load, main, load]), Some(2));
-        assert_eq!(settles_at(&[main, main, load]), Some(2));
-        assert_eq!(settles_at(&[restored]), Some(0));
+        assert_eq!(settles_at(false, &[load]), None);
+        assert_eq!(settles_at(false, &[subframe, load]), None);
+        assert_eq!(settles_at(false, &[load, main, load]), Some(2));
+        assert_eq!(settles_at(false, &[main, main, load]), Some(2));
+        assert_eq!(settles_at(false, &[restored]), Some(0));
+        assert_eq!(settles_at(true, &[load]), Some(0));
     }
 }

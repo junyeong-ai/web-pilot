@@ -728,9 +728,12 @@ pub fn assert_observation_contract(run: impl Fn(&[&str]) -> Output, base: &str) 
     read(&["capture"]);
 }
 
-/// `wait navigation` settles on the next document navigation only: not on the
-/// current document's late `load`, and on a history traversal whether or not
-/// the back/forward cache restores the page.
+/// `wait navigation` settles on a navigation since the previous command: one the
+/// wait sees commit, one still loading when it begins, or one that finished
+/// between the two commands, and on a history traversal whether or not the
+/// back/forward cache restores the page. The pending `load` of the document the
+/// previous command left the tab on is no navigation, nor is one a wait has
+/// already reported.
 pub fn assert_navigation_wait_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
     let ok = |args: &[&str]| {
         let output = run(args);
@@ -738,6 +741,12 @@ pub fn assert_navigation_wait_contract(run: impl Fn(&[&str]) -> Output, base: &s
         output
     };
     let wait = |timeout: &str| run(&["wait", "--timeout", timeout, "navigation"]);
+    let at = |path: &str| {
+        assert!(
+            stdout(&ok(&["eval", "location.pathname"])).contains(path),
+            "expected to be at {path}"
+        );
+    };
 
     ok(&["action", "navigate", &format!("{base}/heldload")]);
     let held = wait("2");
@@ -756,7 +765,7 @@ pub fn assert_navigation_wait_contract(run: impl Fn(&[&str]) -> Output, base: &s
         "a page-initiated navigation: {}",
         stdout(&redirected)
     );
-    assert!(stdout(&ok(&["eval", "location.pathname"])).contains("/redirtarget"));
+    at("/redirtarget");
 
     ok(&["action", "navigate", &format!("{base}/frame")]);
     ok(&["eval", "setTimeout(() => history.back(), 300)"]);
@@ -767,5 +776,33 @@ pub fn assert_navigation_wait_contract(run: impl Fn(&[&str]) -> Output, base: &s
         "a history traversal: {}",
         stdout(&traversed)
     );
-    assert!(stdout(&ok(&["eval", "location.pathname"])).contains("/redirtarget"));
+    at("/redirtarget");
+
+    ok(&["eval", "location.href = '/heldload'"]);
+    let loading = wait("5");
+    assert_eq!(
+        code(&loading),
+        0,
+        "a navigation still loading: {}",
+        stdout(&loading)
+    );
+    at("/heldload");
+
+    ok(&["eval", "location.href = '/redirtarget'"]);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let finished = wait("5");
+    assert_eq!(
+        code(&finished),
+        0,
+        "a navigation finished in the gap: {}",
+        stdout(&finished)
+    );
+    at("/redirtarget");
+    let reported = wait("2");
+    assert_eq!(
+        code(&reported),
+        5,
+        "a reported navigation is not reported again: {}",
+        stdout(&reported)
+    );
 }

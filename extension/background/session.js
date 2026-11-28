@@ -9,6 +9,11 @@ import { rearmMonitors } from "./state.js";
 // the frame it was switched into, as headless keeps one record per tab.
 let activeFrameId = 0;
 const frameScopes = {};
+// The main-frame document each tab held when the agent's last command there
+// finished: `wait navigation` settles on any other document, so a navigation
+// between two commands is not lost to the gap. The headless twin is
+// `TabRecord::ObservedDocument`.
+const observedDocuments = {};
 let activeTabId = null;
 // A borrowed pin is the tab the user was viewing, taken by a read while nothing
 // was pinned: commands act on it, but loading a URL opens a tab of the agent's
@@ -23,7 +28,7 @@ let activeTabBorrowed = false;
 const monitoringState = { console: false, network: false };
 
 // An MV3 service worker is killed when idle and restarted on the next event,
-// losing in-memory state. The pin, the frame scopes and the monitoring
+// losing in-memory state. The pin, the per-tab records and the monitoring
 // flags are persisted to session storage and restored here before any command
 // runs — otherwise the first command after a restart would silently target the
 // wrong tab or the main frame instead of the iframe the agent had switched to.
@@ -45,11 +50,13 @@ function ensureRestored() {
         "activeTabId",
         "activeTabBorrowed",
         "frameScopes",
+        "observedDocuments",
         "monitoring",
       ]);
       if (data?.activeTabId != null) activeTabId = data.activeTabId;
       activeTabBorrowed = data?.activeTabBorrowed === true;
       Object.assign(frameScopes, data?.frameScopes);
+      Object.assign(observedDocuments, data?.observedDocuments);
       activeFrameId = frameScopes[activeTabId] ?? 0;
       if (data?.monitoring) {
         monitoringState.console = !!data.monitoring.console;
@@ -74,12 +81,35 @@ function setActiveFrameId(id) {
   chrome.storage.session?.set({ frameScopes });
 }
 
-// Drop a closed tab's frame scope. The caller has restored the session, so
-// the write cannot replace scopes not yet read back.
-function forgetFrameScope(tabId) {
-  if (!(tabId in frameScopes)) return;
+// Drop every record a closed tab kept. The caller has restored the session, so
+// the write cannot replace records not yet read back.
+function forgetTab(tabId) {
+  if (!(tabId in frameScopes) && !(tabId in observedDocuments)) return;
   delete frameScopes[tabId];
-  chrome.storage.session?.set({ frameScopes });
+  delete observedDocuments[tabId];
+  chrome.storage.session?.set({ frameScopes, observedDocuments });
+}
+
+// The document the agent's last command left `tabId` on, or null.
+function observedDocument(tabId) {
+  return observedDocuments[tabId] ?? null;
+}
+
+// The pinned tab's main-frame document, or null while nothing is pinned.
+async function pinnedDocument() {
+  const tabId = activeTabId;
+  if (tabId == null) return null;
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
+  return frame?.documentId ? { tabId, documentId: frame.documentId } : null;
+}
+
+// Record `document` as the one the agent last saw in its tab, unless that tab
+// is no longer pinned: a closed tab keeps no record.
+function recordObservedDocument(document) {
+  if (!document || document.tabId !== activeTabId) return;
+  if (observedDocuments[document.tabId] === document.documentId) return;
+  observedDocuments[document.tabId] = document.documentId;
+  chrome.storage.session?.set({ observedDocuments });
 }
 
 // Pin the tab commands act on, in its own frame scope. Every pin is the
@@ -229,11 +259,14 @@ export {
   applyHostConfig,
   currentPin,
   ensureRestored,
-  forgetFrameScope,
+  forgetTab,
   monitoringState,
   navigationTimeoutMs,
+  observedDocument,
   pinTab,
+  pinnedDocument,
   pinnedTabOrThrow,
+  recordObservedDocument,
   resolveActiveTab,
   resolveTabForRead,
   restorePin,

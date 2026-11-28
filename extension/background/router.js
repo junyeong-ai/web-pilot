@@ -2,7 +2,7 @@
 // the JS twin of LocalTransport::send, guarded by tests/browser_parity.rs.
 
 import { err, exceptionErr, otherErr, topErr } from "./errors.js";
-import { ensureRestored } from "./session.js";
+import { ensureRestored, pinnedDocument, recordObservedDocument } from "./session.js";
 import { handleAction } from "./action.js";
 import { handleCapture } from "./capture.js";
 import { handleDomGet, handleDomSet, handleEval, handleFetch, handleWait, handleWaitCancel } from "./query.js";
@@ -10,6 +10,19 @@ import { handleConsoleClear, handleConsoleRead, handleConsoleStart, handleCookie
 import { handleFrameList, handleFrameSwitch, handleStatus, handleTabClose, handleTabList, handleTabNew, handleTabSwitch } from "./browser.js";
 
 // ── Command dispatch ───────────────────────────────────────────────────────
+
+// Which document of the pinned tab a command shows the agent, the baseline of
+// `wait navigation`: the headless `observes` twin. "end" reports the page the
+// command leaves the agent on, so a navigation it settled is seen; "start"
+// runs in the page and reports none, so one it set off is still unseen.
+const OBSERVES_END = new Set(["Capture", "Action", "TabNew", "TabSwitch"]);
+const OBSERVES_NOTHING = new Set(["Status", "TabList", "TabClose", "CookieList", "CookieSet", "CookieDelete", "WaitCancel", "Ping"]);
+
+function observes(command) {
+  if (command.type === "Wait") return command.condition?.until === "navigation" ? "end" : "start";
+  if (OBSERVES_END.has(command.type)) return "end";
+  return OBSERVES_NOTHING.has(command.type) ? null : "start";
+}
 
 async function processCommand(id, command, port) {
   // Reply to the port that delivered this request, not the mutable global
@@ -34,8 +47,10 @@ async function processCommand(id, command, port) {
     });
     return;
   }
+  const observed = observes(command);
+  const startDocument = observed === "start" ? await pinnedDocument() : null;
+  let result;
   try {
-    let result;
     switch (command.type) {
       case "Capture":
         result = await handleCapture(command);
@@ -148,11 +163,11 @@ async function processCommand(id, command, port) {
       default:
         result = topErr(otherErr(`Unknown command: ${command.type}`));
     }
-
-    send(result);
   } catch (e) {
-    send(topErr(exceptionErr(e)));
+    result = topErr(exceptionErr(e));
   }
+  recordObservedDocument(observed === "end" ? await pinnedDocument() : startDocument);
+  send(result);
 }
 
 export { processCommand };

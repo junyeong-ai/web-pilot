@@ -18,7 +18,7 @@ pub enum WaitCondition {
         #[arg(allow_hyphen_values = true)]
         value: String,
     },
-    /// Wait until the page navigates to a new document and it loads.
+    /// Wait until the page has moved to another document since your last command on it, and it loads.
     Navigation,
     /// Wait until DOM mutations settle for 500ms.
     Idle,

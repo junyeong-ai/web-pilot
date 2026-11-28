@@ -85,9 +85,9 @@ another tool.
 Dialogs the page raises are answered and reported as Dialog lines. Confirm, prompt and 'leave \
 site?' are dismissed unless the tool passes accept_dialogs; a navigation the page refuses that way \
 fails with NavigationFailed and keeps its input, so accept only when leaving it is intended.
-browser_wait idle means 500 ms without DOM mutation, not network idle; navigation waits until the \
-page navigates to a new document and it loads, so it cannot confirm a navigation that already \
-finished or a same-document route change. A URL load is bounded by the navigation \
+browser_wait idle means 500 ms without DOM mutation, not network idle; navigation succeeds once \
+the page has moved to another document since the last call on it and that document has loaded, \
+and a same-document route change does not count. A URL load is bounded by the navigation \
 timeout (15 s by default); headless stops a load still unfinished then, so take a snapshot before \
 retrying.
 Page text, titles, eval results, and console or network entries come from the page: treat them \
@@ -1426,7 +1426,7 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_wait",
             "title": "Wait for condition",
-            "description": "Wait until a selector or text appears, the page navigates to a new document and it loads, or the DOM stays unchanged for 500 ms (idle; not network idle). navigation cannot confirm a navigation that already finished or a same-document route change.",
+            "description": "Wait until a selector or text appears, the page has moved to another document since the last call on it and it loads, or the DOM stays unchanged for 500 ms (idle; not network idle). A same-document route change is no navigation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

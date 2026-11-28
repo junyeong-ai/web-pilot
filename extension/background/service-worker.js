@@ -10,7 +10,7 @@ console.log("[WebPilot] Service Worker loaded");
 import { pruneCdpLock } from "./cdp.js";
 import { injectBridgeOnly, installDialogHandler } from "./content.js";
 import { connectToHost, isHostConnected } from "./host.js";
-import { activeTabId, ensureRestored, forgetFrameScope } from "./session.js";
+import { activeTabId, ensureRestored, forgetTab } from "./session.js";
 import { rearmMonitors } from "./state.js";
 
 // Every chrome.* event listener is registered HERE, synchronously, at the top
@@ -25,7 +25,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   } catch {
     return;
   }
-  forgetFrameScope(tabId);
+  forgetTab(tabId);
 });
 
 // Every document COMMITTED in the pinned tab gets the dialog handler at the

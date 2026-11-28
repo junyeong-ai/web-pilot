@@ -31,6 +31,11 @@ The single `webpilot` binary. `main.rs` branches by role at startup: **CLI**
       `reconcile_binding` (which page, resolved from the pin; `bind_target` is the
       single "make this page the bound one" step, shared with `tab switch`),
       `ensure_download_behavior`, `ensure_device_emulation`, `ensure_monitor_hooks`.
+      `observes` classifies which document each command shows the agent: the
+      one a page-reporting command ends on, or the one an `eval`-like command
+      ran in. `send` records that main-frame loader
+      (`TabRecord::ObservedDocument`), and `wait navigation` settles on any other
+      document once it loads, so a navigation between two commands is not lost.
       The bound page is its window's active tab: `attach_to_page`, which every
       bind passes, activates it before priming, and `reconcile_binding`
       re-activates a page held across commands, since headless Chrome can hold a

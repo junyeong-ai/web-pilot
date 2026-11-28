@@ -41,6 +41,7 @@ use tokio::sync::Mutex;
 use webpilot::dirs;
 use webpilot::protocol::{Command, ResponseData};
 use webpilot::types::{DomSnapshot, Download, DownloadOutcome, PolicyKey};
+use webpilot::wait::WaitCondition;
 use webpilot::{WebPilotError, WireError};
 
 use crate::cdp::{CdpClient, CdpSession, DialogDesk};
@@ -237,7 +238,7 @@ impl LocalTransport {
         // live tree and returns the reset, `frame main` / a fresh `frame switch`
         // replace it — so the agent is never silently retargeted on open.
         let restored_active =
-            read_persisted_active_frame(browser_context_id.as_deref(), &target_id);
+            TabRecord::ActiveFrame.read(browser_context_id.as_deref(), &target_id);
 
         // Restore the armed-monitor state across CLI invocations: `network
         // start` in one process must keep recording through navigations run
@@ -1082,12 +1083,12 @@ impl LocalTransport {
     /// frame.
     pub(super) async fn load_frame_scope(&self) {
         *self.active_frame_id.lock().await =
-            read_persisted_active_frame(self.persisted_context_key(), &self.target_id);
+            TabRecord::ActiveFrame.read(self.persisted_context_key(), &self.target_id);
     }
 
     /// Scope the bound tab's commands to `frame_id`, in memory and on disk.
     pub(super) async fn set_active_frame(&self, frame_id: &str) -> std::io::Result<()> {
-        write_persisted_active_frame(self.persisted_context_key(), &self.target_id, frame_id)?;
+        TabRecord::ActiveFrame.write(self.persisted_context_key(), &self.target_id, frame_id)?;
         *self.active_frame_id.lock().await = Some(frame_id.to_string());
         Ok(())
     }
@@ -1096,7 +1097,40 @@ impl LocalTransport {
     /// command does not restore an iframe context the page has left.
     pub(super) async fn clear_active_frame(&self) {
         *self.active_frame_id.lock().await = None;
-        clear_persisted_active_frame(self.persisted_context_key(), &self.target_id);
+        TabRecord::ActiveFrame.clear(self.persisted_context_key(), &self.target_id);
+    }
+
+    /// The loader of the document the bound tab's main frame holds, or `None`
+    /// while the page is held or when `Page.getFrameTree` fails or outlasts
+    /// `limit`.
+    pub(super) async fn main_document(&self, limit: std::time::Duration) -> Option<String> {
+        if self.page_held {
+            return None;
+        }
+        let tree = tokio::time::timeout(limit, self.page.send("Page.getFrameTree", None))
+            .await
+            .ok()?
+            .ok()?;
+        tree.pointer("/frameTree/frame/loaderId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    /// Record `loader` as the document the agent last saw in the bound tab
+    /// (`observes`), so a later `wait navigation` counts a navigation after it.
+    /// A probe that came back empty, held or failed, keeps the previous record.
+    fn record_observed_document(&self, loader: &str) {
+        let context = self.persisted_context_key();
+        let record = TabRecord::ObservedDocument;
+        if record.read(context, &self.target_id).as_deref() == Some(loader) {
+            return;
+        }
+        if let Err(e) = record.write(context, &self.target_id, loader) {
+            tracing::warn!(
+                "could not record the document tab {} holds: {e}",
+                self.target_id
+            );
+        }
     }
 
     /// Whether `target_id` is absent from the live target list — the tab-gone
@@ -1225,7 +1259,14 @@ pub(super) fn unconfirmed_effect(
 /// Per-probe time box: a context busy with an in-flight renderer swap can stall
 /// an evaluate, so each readiness check is bounded and the caller's deadline
 /// governs the overall wait.
-const PROBE: std::time::Duration = std::time::Duration::from_secs(2);
+pub(super) const PROBE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long recording the document a command leaves behind may wait on
+/// `Page.getFrameTree`. Unheld, it answers within milliseconds. A load still
+/// waiting on its server holds it, and until that load commits the document is
+/// the one already recorded, so the command keeps that record rather than
+/// taking on the load's wait.
+const OBSERVE_PROBE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Whether the navigation WebPilot issued has committed on `page` and the
 /// document has parsed. Committed = the main frame carries our `loader_id` (set
@@ -1519,7 +1560,12 @@ impl Transport for LocalTransport {
             self.ensure_monitor_hooks().await;
         }
 
-        match command {
+        let observes = observes(&command);
+        let start_document = match observes {
+            Observes::Start => self.main_document(OBSERVE_PROBE).await,
+            Observes::End | Observes::Nothing => None,
+        };
+        let result = match command {
             Command::Capture {
                 include,
                 opts,
@@ -1616,55 +1662,91 @@ impl Transport for LocalTransport {
             Command::SessionExport => self.do_session_export().await,
             Command::SessionImport { data } => self.do_session_import(&data).await,
             Command::Ping => Ok(ResponseData::Pong),
+        };
+        let observed = match observes {
+            Observes::End => self.main_document(OBSERVE_PROBE).await,
+            Observes::Start => start_document,
+            Observes::Nothing => None,
+        };
+        if let Some(loader) = observed {
+            self.record_observed_document(&loader);
         }
+        result
     }
 }
 
 // ── Active-frame persistence (survives across CLI invocations) ────────────
 //
-// One record per tab: a tab keeps the frame an agent switched into while
-// another tab is driven, so returning to it acts in that frame again. One file
-// each, rather than a shared map, so two processes scoping different tabs never
-// overwrite each other's record. The tab id is a live target id (`tab switch`
-// checks it first), a hex string safe in a file name.
-
-fn active_frame_prefix(browser_context_id: Option<&str>) -> String {
-    format!("active_frame_{}_", browser_context_id.unwrap_or("default"))
+/// What a tab keeps between commands, one file per tab rather than a shared
+/// map, so two processes driving different tabs never overwrite each other's
+/// record. The tab id is a live target id (`tab switch` checks it first), a hex
+/// string safe in a file name.
+#[derive(Clone, Copy)]
+pub(super) enum TabRecord {
+    /// The frame an agent switched into, so returning to the tab acts in it
+    /// again while another tab is driven.
+    ActiveFrame,
+    /// The main-frame loader the last command left the tab on: the baseline
+    /// `wait navigation` compares the page against.
+    ObservedDocument,
 }
 
-fn active_frame_file(browser_context_id: Option<&str>, tab_id: &str) -> PathBuf {
-    dirs::runtime_dir().join(format!(
-        "{}{tab_id}.json",
-        active_frame_prefix(browser_context_id)
-    ))
-}
+impl TabRecord {
+    const ALL: [Self; 2] = [Self::ActiveFrame, Self::ObservedDocument];
 
-fn read_persisted_active_frame(browser_context_id: Option<&str>, tab_id: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(active_frame_file(browser_context_id, tab_id)).ok()?;
-    serde_json::from_str::<String>(&raw).ok()
-}
+    fn prefix(self, browser_context_id: Option<&str>) -> String {
+        let kind = match self {
+            Self::ActiveFrame => "active_frame",
+            Self::ObservedDocument => "observed_document",
+        };
+        format!("{kind}_{}_", browser_context_id.unwrap_or("default"))
+    }
 
-fn write_persisted_active_frame(
-    browser_context_id: Option<&str>,
-    tab_id: &str,
-    frame_id: &str,
-) -> std::io::Result<()> {
-    let s = serde_json::to_string(frame_id).expect("a frame-id string serializes");
-    dirs::atomic_write(&active_frame_file(browser_context_id, tab_id), s.as_bytes())
-}
+    fn file(self, browser_context_id: Option<&str>, tab_id: &str) -> PathBuf {
+        dirs::runtime_dir().join(format!("{}{tab_id}.json", self.prefix(browser_context_id)))
+    }
 
-pub(super) fn clear_persisted_active_frame(browser_context_id: Option<&str>, tab_id: &str) {
-    let _ = std::fs::remove_file(active_frame_file(browser_context_id, tab_id));
-}
+    pub(super) fn read(self, browser_context_id: Option<&str>, tab_id: &str) -> Option<String> {
+        let raw = std::fs::read_to_string(self.file(browser_context_id, tab_id)).ok()?;
+        serde_json::from_str::<String>(&raw).ok()
+    }
 
-fn clear_persisted_active_frames(browser_context_id: Option<&str>) {
-    let prefix = active_frame_prefix(browser_context_id);
-    let Ok(entries) = std::fs::read_dir(dirs::runtime_dir()) else {
-        return;
-    };
-    for entry in entries.filter_map(|e| e.ok()) {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            let _ = std::fs::remove_file(entry.path());
+    fn write(
+        self,
+        browser_context_id: Option<&str>,
+        tab_id: &str,
+        value: &str,
+    ) -> std::io::Result<()> {
+        let s = serde_json::to_string(value).expect("an id string serializes");
+        dirs::atomic_write(&self.file(browser_context_id, tab_id), s.as_bytes())
+    }
+
+    fn clear(self, browser_context_id: Option<&str>, tab_id: &str) {
+        let _ = std::fs::remove_file(self.file(browser_context_id, tab_id));
+    }
+
+    /// Drop every record a closed tab kept.
+    pub(super) fn clear_tab(browser_context_id: Option<&str>, tab_id: &str) {
+        for record in Self::ALL {
+            record.clear(browser_context_id, tab_id);
+        }
+    }
+
+    /// Drop every record of every tab in a disposed context.
+    fn clear_context(browser_context_id: Option<&str>) {
+        let prefixes = Self::ALL.map(|record| record.prefix(browser_context_id));
+        let Ok(entries) = std::fs::read_dir(dirs::runtime_dir()) else {
+            return;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix.as_str()))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -2040,6 +2122,60 @@ fn command_needs_active_page(command: &Command) -> bool {
     }
 }
 
+/// Which document of the bound tab a command shows the agent: the baseline
+/// `wait navigation` compares the page against (`TabRecord::ObservedDocument`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observes {
+    /// The document the command ends on. It reports the page it leaves the
+    /// agent on (a snapshot, a URL change, the tab), so a navigation it settled
+    /// is one the agent has seen.
+    End,
+    /// The document the command ran in. It reports no page, so a navigation it
+    /// set off, as `eval` running `location.href = …` does, is still unseen.
+    Start,
+    /// None: tab management, health checks and the browser-global cookie jar.
+    Nothing,
+}
+
+/// Listed exhaustively, like `command_needs_active_page`, so a new command
+/// states what it shows the agent. The browser-mode twin is `observes` in
+/// `router.js`.
+fn observes(command: &Command) -> Observes {
+    match command {
+        Command::Capture { .. }
+        | Command::Action { .. }
+        | Command::TabNew { .. }
+        | Command::TabSwitch { .. }
+        | Command::Wait {
+            condition: WaitCondition::Navigation,
+            ..
+        } => Observes::End,
+        Command::Wait { .. }
+        | Command::Eval { .. }
+        | Command::DomSet { .. }
+        | Command::DomGet { .. }
+        | Command::Fetch { .. }
+        | Command::FrameList
+        | Command::FrameSwitch { .. }
+        | Command::ConsoleStart
+        | Command::ConsoleRead { .. }
+        | Command::ConsoleClear
+        | Command::NetworkStart
+        | Command::NetworkRead { .. }
+        | Command::NetworkClear
+        | Command::SessionExport
+        | Command::SessionImport { .. } => Observes::Start,
+        Command::Status
+        | Command::TabList
+        | Command::TabClose { .. }
+        | Command::CookieList { .. }
+        | Command::CookieSet { .. }
+        | Command::CookieDelete { .. }
+        | Command::WaitCancel { .. }
+        | Command::Ping => Observes::Nothing,
+    }
+}
+
 /// Returns `(target_id, vanished_pin)`.
 ///
 /// The persisted pin (`runtime/active_tab_<key>.json`) is the session's page
@@ -2411,12 +2547,12 @@ fn spawn_frame_context_listener(
     })
 }
 
-/// Clear all per-context session state (active tab/frame markers, armed
-/// monitors, device emulation) tied to `browser_context_id`. Callers that
+/// Clear all per-context session state (the active tab, every tab's records,
+/// armed monitors, device emulation) tied to `browser_context_id`. Callers that
 /// dispose the CDP browser context should invoke this so no stale runtime
 /// files remain.
 pub(crate) fn clear_context_state(browser_context_id: &str) {
-    clear_persisted_active_frames(Some(browser_context_id));
+    TabRecord::clear_context(Some(browser_context_id));
     clear_persisted_active_tab(Some(browser_context_id));
     clear_persisted_monitors(Some(browser_context_id));
     // Best-effort here: the whole context is being disposed, so a left-behind
