@@ -12,7 +12,7 @@
     "aria-query": "5.3.2",
     "dom-accessibility-api": "0.7.1",
     "esbuild": "0.28.2",
-    "oxlint": "1.93.0"
+    "oxlint": "1.95.0"
   },
   "allowScripts": {
     "esbuild": false
