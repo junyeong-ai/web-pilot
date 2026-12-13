@@ -19,7 +19,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-jsonschema = { version = "0.63.2", default-features = false }
+jsonschema = { version = "0.64.1", default-features = false }
 serde_plain = "1"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
