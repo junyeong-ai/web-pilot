@@ -125,7 +125,10 @@ impl LocalTransport {
         // Prefer the expression form whenever the code COMPILES as one (so
         // `{a: 1}` is read as an object literal, not a labeled statement);
         // everything else runs as a multi-statement script.
-        let val = self.eval_in_active(&self.eval_form(code).await?).await;
+        let form = self.eval_form(code).await?;
+        // Without a context to run in nothing was sent, so the outcome is known.
+        self.active_context_id().await?;
+        let val = self.eval_in_active(&form).await;
         match val {
             Ok(v) => Ok(ResponseData::Eval {
                 success: true,
@@ -358,6 +361,7 @@ impl LocalTransport {
                 json!({"type": "setAttr", "selector": selector, "attr": name, "value": value})
             }
         };
+        self.bridge_context_id().await?;
         let raw = self
             .invoke_bridge(&msg)
             .await

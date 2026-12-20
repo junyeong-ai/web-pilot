@@ -299,6 +299,8 @@ impl LocalTransport {
             }
             _ => {
                 let action_json = serde_json::to_value(&action)?;
+                // Without a context to act in nothing was sent, so the outcome is known.
+                self.bridge_context_id().await?;
                 let raw = if let Action::Click { index, modifiers } = &action {
                     self.do_click(*index, modifiers, snapshot_id).await?
                 } else if let Action::Type { .. } = &action {

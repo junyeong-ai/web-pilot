@@ -4837,16 +4837,25 @@ fn headless_behavioral_flow() {
     ]));
     assert!(state.contains("paid:true 4242 localhost"), "{state}");
 
-    // A script that never finishes holds the iframe, not the page around it, and
-    // a held frame is not a gone one.
+    // A script that never finishes holds the iframe, not the page around it nor
+    // another iframe there, and a held frame is not a gone one.
     assert_eq!(code(&fx.run(&["eval", HOLD_FOREVER])), 0);
-    let scoped = fx.run(&["capture", "--include", "dom"]);
+    let scoped = fx.run(&["eval", "1"]);
     assert_eq!(code(&scoped), 5, "{}", stdout(&scoped));
+    assert_eq!(code(&fx.run(&["frame", "main"])), 0);
+    let sibling = base.replace("127.0.0.1", "sibling.localhost");
+    let add = format!(
+        "document.body.append(Object.assign(document.createElement('iframe'), {{ src: '{sibling}/framed2' }}))"
+    );
+    assert_eq!(code(&fx.run(&["eval", &add])), 0);
+    assert_eq!(code(&fx.run(&["frame", "url", "sibling."])), 0);
+    let beside = fx.run(&["eval", "location.pathname"]);
+    assert!(stdout(&beside).contains("/framed2"), "{}", stdout(&beside));
     assert_eq!(code(&fx.run(&["frame", "main"])), 0);
     let page = fx.run(&["capture", "--include", "dom"]);
     assert_eq!(code(&page), 0, "{}", stdout(&page));
     let page: serde_json::Value = serde_json::from_str(&stdout(&page)).unwrap();
-    assert_eq!(page["subframes"], 1, "{page}");
+    assert_eq!(page["subframes"], 2, "{page}");
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
 
     // A dialog raised in a document built while no command was attached holds

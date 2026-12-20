@@ -28,6 +28,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 use webpilot::WebPilotError;
 use webpilot::types::FrameInfo;
 
@@ -56,8 +57,9 @@ pub(crate) struct RemoteFrame {
     session: Arc<CdpSession>,
     /// The host of the document that holds this frame's `<iframe>`.
     parent: Host,
-    /// The exchanges its renderer has not finished answering.
-    unfinished: std::sync::Mutex<Vec<AbortHandle>>,
+    /// The exchanges its renderer has not finished answering, oldest first, with
+    /// when each began.
+    unfinished: std::sync::Mutex<Vec<(Instant, AbortHandle)>>,
 }
 
 /// The limit of a send inside [`RemoteFrame::exchange`]: it ends with the answer
@@ -77,32 +79,39 @@ impl RemoteFrame {
         self.session.clone()
     }
 
-    /// Whether the renderer still owes the answer to an earlier exchange. A frame
-    /// has one exchange at a time, so one still unfinished outlasted its wait.
-    pub(super) fn is_held(&self) -> bool {
+    /// When the oldest exchange the renderer has not finished answering began.
+    fn unanswered_since(&self) -> Option<Instant> {
         let mut unfinished = self.unfinished.lock().expect("exchange list lock");
-        unfinished.retain(|exchange| !exchange.is_finished());
-        !unfinished.is_empty()
+        unfinished.retain(|(_, exchange)| !exchange.is_finished());
+        unfinished.first().map(|(began, _)| *began)
     }
 
-    /// Run `work` on this frame's session and return its result, or `None` when
-    /// the renderer does not answer within `PROBE` — at once when it is already
-    /// held. The work goes on either way, so what it sends reaches the renderer,
-    /// in order, once it is free.
+    /// Whether the renderer has left an exchange unanswered for `PROBE`. One whose
+    /// caller stopped waiting sooner says nothing yet.
+    pub(super) fn is_held(&self) -> bool {
+        self.unanswered_since()
+            .is_some_and(|began| began.elapsed() >= super::PROBE)
+    }
+
+    /// Run `work` on this frame's session and return its result, or `None` once the
+    /// renderer has been silent for `PROBE` — at once when it is already held. The
+    /// work goes on either way, so what it sends reaches the renderer, in order,
+    /// once it is free.
     pub(super) async fn exchange<T: Send + 'static>(
         &self,
         work: impl Future<Output = T> + Send + 'static,
     ) -> Option<T> {
-        let held = self.is_held();
+        let began = Instant::now();
+        let silent_since = self.unanswered_since().unwrap_or(began);
         let task = tokio::spawn(work);
         self.unfinished
             .lock()
             .expect("exchange list lock")
-            .push(task.abort_handle());
-        if held {
-            return None;
-        }
-        tokio::time::timeout(super::PROBE, task).await.ok()?.ok()
+            .push((began, task.abort_handle()));
+        tokio::time::timeout_at(silent_since + super::PROBE, task)
+            .await
+            .ok()?
+            .ok()
     }
 }
 
@@ -110,7 +119,7 @@ impl Drop for RemoteFrame {
     /// An unfinished exchange keeps the session attached, so it ends with the
     /// binding that started it.
     fn drop(&mut self) {
-        for exchange in self.unfinished.get_mut().expect("exchange list lock") {
+        for (_, exchange) in self.unfinished.get_mut().expect("exchange list lock") {
             exchange.abort();
         }
     }
@@ -312,6 +321,20 @@ impl LocalTransport {
                 attached.push((id, frame));
             }
         }
+        let present = remotes
+            .iter()
+            .filter_map(|(id, frame)| {
+                let (_, target) = listed.get(id)?;
+                Some(ListedRemote {
+                    id: id.clone(),
+                    url: text(target, "url").unwrap_or_default(),
+                    parent_frame_id: text(target, "parentFrameId"),
+                    frame: frame.clone(),
+                })
+            })
+            .collect();
+        // A command may go on with the frame it needs while another is held.
+        drop(remotes);
         let prepared = attached.iter().map(|(id, frame)| async move {
             let session = frame.session();
             let prepared = frame
@@ -325,21 +348,10 @@ impl LocalTransport {
         });
         for (id, prepared) in futures_util::future::join_all(prepared).await {
             if let Some(Err(_)) = prepared {
-                remotes.remove(*id);
+                self.remote_frames.lock().await.remove(*id);
             }
         }
-        Ok(remotes
-            .iter()
-            .filter_map(|(id, frame)| {
-                let (_, target) = listed.get(id)?;
-                Some(ListedRemote {
-                    id: id.clone(),
-                    url: text(target, "url").unwrap_or_default(),
-                    parent_frame_id: text(target, "parentFrameId"),
-                    frame: frame.clone(),
-                })
-            })
-            .collect())
+        Ok(present)
     }
 
     /// Attach to remote frame `id`, its contexts feeding the shared maps under
@@ -366,6 +378,14 @@ impl LocalTransport {
             .filter(|(_, frame)| frame.is_held())
             .map(|(id, _)| Host::Remote(id.clone()))
             .collect()
+    }
+
+    /// Whether some remote frame still owes an answer.
+    pub(super) async fn awaits_a_frame(&self) -> bool {
+        let remotes = self.remote_frames.lock().await;
+        remotes
+            .values()
+            .any(|frame| frame.unanswered_since().is_some())
     }
 
     /// Evaluate `expression` in every document the page holds and pass each value
@@ -579,6 +599,8 @@ fn in_tree_order(frames: Vec<HostedFrame>) -> Vec<HostedFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cdp::CdpClient;
+    use crate::test_support::{Reply, attach_session, mock_cdp, ok};
 
     fn frame(id: &str, parent: Option<&str>) -> HostedFrame {
         HostedFrame {
@@ -592,6 +614,19 @@ mod tests {
             owner_host: Host::Page,
             held: false,
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_renderer_silent_for_the_whole_wait_is_held() {
+        let answer = |req: &Value| Reply::Send(ok(req, json!({ "sessionId": "MOCK" })));
+        let conn = CdpClient::connect(&mock_cdp(answer).await).await.unwrap();
+        let frame = RemoteFrame::new(attach_session(&Arc::new(conn)).await, Host::Page);
+        let cut_short = frame.exchange(std::future::pending::<()>());
+        let wait = std::time::Duration::from_millis(1);
+        assert!(tokio::time::timeout(wait, cut_short).await.is_err());
+        assert!(!frame.is_held());
+        assert_eq!(frame.exchange(std::future::pending::<()>()).await, None);
+        assert!(frame.is_held());
     }
 
     #[test]

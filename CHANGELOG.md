@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- In headless mode a command in a cross-site iframe no longer waits for another
+  iframe whose script never finishes. It took 2 seconds and often failed with
+  `Timeout`, although its own iframe answered.
+- `eval`, `dom set-*` and actions in an iframe that does not answer report
+  `Timeout` (exit 5) in headless mode. They reported `OutcomeUnknown`, although
+  nothing had been sent.
+
 ## [0.15.4] - 2026-12-20
 
 ### Fixed

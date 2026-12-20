@@ -332,12 +332,12 @@ impl LocalTransport {
             WebPilotError::ConnectionLost {
                 detail: format!("CDP session detached before frame {fid} could be reached"),
             }
-        } else if self.held_hosts().await.is_empty() {
+        } else if self.awaits_a_frame().await {
+            frames::held_frame(fid)
+        } else {
             WebPilotError::FrameNotFound {
                 selector: format!("frame {fid}"),
             }
-        } else {
-            frames::held_frame(fid)
         };
         Err(self.reclassify_if_tab_gone(missing).await.into())
     }
@@ -355,17 +355,8 @@ impl LocalTransport {
         fids: &[&str],
     ) -> Vec<Option<FrameContext>> {
         let deadline = tokio::time::Instant::now() + PROBE;
-        let mut looked = false;
         loop {
-            // What is sent to a held frame's context waits for the script that
-            // holds it.
-            let held = self.held_hosts().await;
-            let found: Vec<_> = {
-                let map = map.lock().await;
-                fids.iter()
-                    .map(|fid| map.get(*fid).filter(|c| !held.contains(&c.host)).cloned())
-                    .collect()
-            };
+            let found = self.usable_contexts(map, fids).await;
             let missing: Vec<&str> = fids
                 .iter()
                 .zip(&found)
@@ -374,16 +365,35 @@ impl LocalTransport {
             if missing.is_empty() || tokio::time::Instant::now() >= deadline {
                 return found;
             }
-            // A busy renderer can hold the frame read; the deadline still ends it.
-            let on_page = tokio::time::timeout_at(deadline, self.holds_any_frame(&missing)).await;
-            if on_page == Ok(false) {
-                return found;
-            }
-            // The first look may have attached the frame, and its contexts with it.
-            if std::mem::replace(&mut looked, true) {
-                tokio::time::sleep(webpilot::settings::timeouts().poll_interval).await;
+            // The look attaches a remote frame, whose context arrives while the look
+            // may still wait for another frame, or for a busy page.
+            let gone = async {
+                while self.holds_any_frame(&missing).await {
+                    tokio::time::sleep(webpilot::settings::timeouts().poll_interval).await;
+                }
+            };
+            let arrived = async {
+                let is_usable = |context: &Option<_>| context.is_some();
+                while !(self.usable_contexts(map, &missing).await.iter()).any(is_usable) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                () = gone => return found,
+                () = arrived => {}
+                () = tokio::time::sleep_until(deadline) => {}
             }
         }
+    }
+
+    /// The context `map` holds for each of `fids`, but for a held frame: what is
+    /// sent there waits for the script that holds it.
+    async fn usable_contexts(&self, map: &ContextMap, fids: &[&str]) -> Vec<Option<FrameContext>> {
+        let held = self.held_hosts().await;
+        let map = map.lock().await;
+        fids.iter()
+            .map(|fid| map.get(*fid).filter(|c| !held.contains(&c.host)).cloned())
+            .collect()
     }
 
     /// Whether the page still holds any of the frames `fids`. The main frame
