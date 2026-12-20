@@ -1,205 +1,90 @@
 # WebPilot
 
-Chrome browser-control tool for AI agents. Single Rust binary, two modes:
-headless (default) and browser. The same engine is also exposed as an **MCP
-server** (`webpilot mcp`, stdio JSON-RPC), reusing the same `Transport` and
-command handlers.
+One Rust binary, `webpilot`, drives Chrome for AI agents: headless over CDP, or the user's own Chrome
+through a Native Messaging (NM) host and `extension/`. Each command has one handler, generic over
+`Transport`; both modes and the MCP server (`webpilot mcp`) go through it.
 
-## Build & Run
+## Check a change
 
 ```bash
-# Every local pass runs the gates CI runs:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked --no-fail-fast
 RUSTDOCFLAGS='-D warnings -D rustdoc::broken-intra-doc-links' cargo doc --workspace --no-deps --locked
-npm ci && npm run lint       # generated semantics + extension lint; Node in .node-version
+npm ci && npm run lint      # Node version in .node-version
 shellcheck scripts/*.sh
-# CI also checks the declared MSRV: cargo +<workspace rust-version> check --workspace --locked
-# After changing accessibility dependencies: npm run build, then npm run lint
-# When dependencies or workflows change, the Audit workflow also runs:
+# after a dependency or workflow change:
 cargo deny check
 npm audit
 GH_TOKEN="$(gh auth token)" zizmor .
-
-# The behavioural suites launch a real Chrome, so they are opt-in (CI runs each in its own job):
-WEBPILOT_CHROME="/path/to/Chrome for Testing" \
-  cargo test -p webpilot-cli --locked --test e2e_headless -- --ignored
-# The same invocation applies to --test e2e_mcp and --test e2e_browser. In an
-# unprivileged container, also set WEBPILOT_CHROME_NO_SANDBOX=1 as CI does.
-
-webpilot capture --include dom --url "https://example.com"   # headless (default)
-webpilot capture --include dom --browser                     # the user's Chrome; --context NAME isolates headless
-webpilot mcp            # MCP server (stdio); honors --browser / --context
-webpilot quit           # stop the headless Chrome and every context in it
 ```
 
-## Architecture
+- `cargo test` skips the suites that drive a real Chrome. Run the one for the surface you changed
+  (`e2e_headless`, `e2e_browser`, `e2e_mcp`); `extension/content/` runs in both modes, so it needs the
+  first two. `npx @puppeteer/browsers install` unpacks a Chrome for Testing into `chrome/`.
+  `WEBPILOT_CHROME="<path to it>" cargo test -p webpilot-cli --locked --test e2e_headless -- --ignored`
+- `webpilot` on PATH is the installed release, and the `webpilot` skill a session loads is the installed
+  copy in `~/.claude/skills`: neither shows your change. Run `target/debug/webpilot`.
+- Run it with `WEBPILOT_HOME` and `WEBPILOT_DATA_HOME` set to a scratch directory. Without them it shares
+  the user's live Chrome session and policy store: `quit` closes their tabs, `policy` rewrites their deny
+  rules. `setup`, `self update` and `self uninstall` change the user's installation whatever those
+  variables say, so run them only when the task is that installation.
+- Pushing a `v*` tag publishes the release that `webpilot self update` installs. A release commit moves the
+  version in `Cargo.toml`, `Cargo.lock` and `extension/manifest.json` together.
 
-```
-   commands/<X>.rs ─┐                ┌─ IpcTransport ──→ Unix socket → NM Host → Extension → bridge.js
-   (CLI surface)    ├─→ Transport ──→│
-   mcp.rs tools ────┘                └─ LocalTransport ─→ CDP WebSocket → bridge.js (injected)
-   (MCP surface; reuses the same handlers)
-```
+## What no check catches
 
-Command handlers are written **once** as `run<T: Transport>`; the two `Transport`
-implementations decide the mode. Headless absorbs the NM Host + Extension infra
-into in-process Rust. `webpilot mcp` layers a stdio JSON-RPC (MCP) adapter over
-the same `Transport`: each tool builds a typed `Command`/`Action` and runs it
-through the same handler, inheriting rendering, policy, and mode — no second
-implementation.
+- **Descriptions of behaviour.** A change to a flag, output line, error, exit code, setting or default
+  updates every text that states it: `README.md`, `README.en.md`, `.claude/skills/webpilot/SKILL.md`,
+  `INSTRUCTIONS` and the tool schemas in `mcp.rs`, clap help, `docs/config.example.toml`,
+  `.github/SECURITY.md`; and adds a `CHANGELOG.md` entry under `[Unreleased]`.
+- **The other mode.** `extension/background/{action,capture,query,state,browser}.js` mirror the same-named
+  files in `transport/local/`. `browser_parity.rs` compares command names, not behaviour: a fix in one half
+  belongs in the other, or the commit says why not.
+- **A new `Command`.** The compiler and `browser_parity.rs` name the arms it needs, except `observes()` in
+  `router.js`, which counts an unlisted command as one that shows the agent the document it started in.
+- **A new headless-only command** has no `Command`, so nothing gates it: call `policy::enforce_key` in its
+  handler, and in `run_headless_mode` so that a denied one does not launch Chrome.
+- **An error code written in JS** that is not a `WebPilotError` variant arrives as `Other`, exit 1.
+- **A setting or path** read past `webpilot::settings` or `webpilot::dirs` ignores `config.toml` and
+  `WEBPILOT_HOME`.
+- **`extension/vendor/semantics.js`** is generated: change `scripts/build-semantics.mjs` or the
+  dependencies, then `npm run build`.
 
-**Two process lifetimes, one browser.** A CLI invocation is a fresh process per
-command; `webpilot mcp` and the NM host are single processes that serve every
-command for a whole session — and Chrome outlives them all. So per-process state
-is only ever right for one of the two: cache something the browser owns and the
-long-lived process believes a setting another process already cleared, while
-work hung off startup or off `LocalTransport::open` runs once and never again.
-Anything a command depends on is re-established **per command**, at the sink
-every command passes (`LocalTransport::send`, the host's request path): which page
-is bound and its frame scope, the download disposition, the device emulation, the monitor hooks — each
-read from what the browser and the persisted record actually say, never from what
-this process set up at launch. `tests/e2e_mcp.rs` drives `webpilot mcp` over its
-stdio JSON-RPC to hold that half of the contract.
+## Invariants
 
-- `crates/webpilot/` — wire types + protocol (see that directory's `CLAUDE.md`)
-- `crates/webpilot-cli/` — the single binary (see that directory's `CLAUDE.md`)
-- `extension/` — the browser-mode extension, plus the page-side scripts both
-  modes inject (headless embeds the same files): `content/bridge.js` (isolated
-  world), `content/dialogs.js` and `content/monitor-*.js` (MAIN world)
+- **State is re-established per command.** A CLI command is a short process, `webpilot mcp` and the NM host
+  live for a session, and Chrome outlives them all. So what a command depends on (bound tab and frame,
+  download behaviour, device emulation, monitor hooks) is read from the browser and the persisted record on
+  every command, in `LocalTransport::send` and the host's request path. Set once at startup or cached in the
+  process, it reverts or goes stale in one of the two lifetimes; `e2e_mcp.rs` covers the long one.
+- **An effect is never sent twice.** When its reply is lost it may have run: it returns `OutcomeUnknown`, and
+  reconnect code does not replay it. A failure after the effect, such as the `--capture` snapshot, is
+  reported beside the success (`capture_error`), never as a failed command. `replaySafe` in `content.js`
+  lists only bridge messages that are safe to send twice.
+- **An effect never lands on a page the agent did not choose.** In browser mode only a read resolves its tab
+  with `resolveTabForRead()`, which borrows the tab the user is viewing; a handler that changes the page uses
+  `resolveActiveTab()`. Every URL load goes through `navigateBoundTab()`, which leaves the user's page alone.
+  A pinned tab or frame that vanished is a typed error, never a fallback the agent is not told about.
+- **The page is hostile.** It can read and forge anything in the MAIN world, so state the agent relies on
+  stays in the bridge's isolated world, and what is read back from MAIN (monitor buffers, dialog records) is
+  checked for shape and never taken as proof. A page-controlled string is clipped with `clip()` when
+  extracted and passes `line_safe` when rendered; otherwise a title can forge a footer line.
+- **A service-worker listener that outlives a request** is registered at the top level of
+  `service-worker.js`. Registered after startup, it does not wake a suspended worker, so the event is lost.
 
-## Adding a command
+## Settled decisions
 
-Most Rust steps below are exhaustive matches, so the compiler flags any missed:
+The threat model is `.github/SECURITY.md`; the CDP session model, page-side monitors and BiDi are
+`docs/cdp-flat-session-migration.md`. Also settled:
 
-1. A `protocol::Command` variant, with arms in `Command::policy_key()` (its gate,
-   or `None` when ungated; reads that return credentials are gated) and
-   `Command::unconfirmed_operation()` (whether a reply lost after dispatch makes
-   it `OutcomeUnknown` or keeps the connection error).
-2. `commands/mod.rs` (`pub mod` + enum variant) and a `commands/<x>.rs` handler.
-3. `cli.rs`: a `Cmd::execution()` classification and a `dispatch_via_transport` arm.
-4. Headless: a `LocalTransport::send` arm with its `do_*` body, and a
-   `command_needs_active_page` arm (does it act on the pinned page?).
-5. Browser: a case in `extension/background/router.js` and its handler in the
-   domain module that mirrors the Rust file (`action`/`capture`/`query`/`state`/
-   `browser`.js ↔ the same-named `.rs`). JS is not compiler-checked:
-   `tests/browser_parity.rs` fails `cargo test` when a `Command` variant lacks a
-   router case, and `oxlint` gates the extension the way `clippy` gates the crates.
-
-Add a `bridge.js` case only for new content-script behavior; MCP exposes a
-curated subset, so a new command is not an MCP change. A headless-only command
-that drives raw CDP has no `Command`: classify its `Cmd` `HeadlessOnly` and gate
-its effect with `policy::enforce_key` in the handler and in `run_headless_mode`.
-
-## DOM Output Format
-
-```
-*[1] input#query role=textbox "Search" type=text autocomplete=search @search
-[2] button "Go" @search
---- Snapshot: ID ---
---- Page: https://example.com "Example" in tab TAB ---
---- Scroll: 25% (0.5 above, 1.2 below) ---
---- 1 iframe(s) not shown — list frames, then switch to one by URL pattern ---
---- 2 elements (from 120 nodes, 5ms) ---
-```
-
-`[index]` with the snapshot ID addresses an observed element: indexed CLI actions
-take `--snapshot-id ID`, indexed MCP tools `snapshot_id`. A newer DOM extraction
-in that frame (including `find`), a different document, a removed or hidden node,
-or a changed accessible name, role, href or input type returns `StaleSnapshot`
-(exit 4). `*` marks an element new since the previous capture of the same
-document; `@landmark` is semantic context. `in tab` names the tab the snapshot
-was taken in (`tab_id`), the id `tab switch` and the MCP `tab` argument take.
-
-| Footer | `DomSnapshot` field | Meaning |
-|---|---|---|
-| `page text clipped` | `text_truncated` | the page has more text than the capture cap |
-| `N iframe(s) not shown` | `subframes` | HTTP iframes nested in the active frame that its capture does not include; enter one with `frame url <pattern>`, or `frame switch <name>` when it has a name |
-| `shadow DOM clipped` | `shadow_truncated` | the shadow-host budget ran out, so controls may be missing from the index |
-| `index shortened` | `elements_truncated` | the page has more elements than `[capture] max_elements` renders |
-| `N offscreen element(s) not listed` | `offscreen_omitted` | an action's follow-up capture (`--capture`, MCP action tools) lists only the viewport and what the action added (`DomSnapshot::omit_offscreen`); a capture lists the whole page |
-
-The last two are render-only: the browser keeps the whole index, so an omitted
-element stays addressable and `find` still matches it. `max_elements` bounds
-every snapshot in `CommandOutput::dom`, and `find` caps its match list with the
-same setting, so no surface emits an unbounded index; the extraction caps (page
-text, element text, option lists, the shadow walk) live in the shared
-`bridge.js`.
-
-## Output Modes
-
-- **Default**: text — the DOM listing and `Content` values (eval, fetch,
-  `dom get-*`, `cookie get`) → stdout; `Ok`, `Data` and `List` renders, notes
-  and errors → stderr, on a terminal and in a pipe alike (an agent's shell tool
-  reads a pipe; the text render is written for it)
-- **`--json`**: the structured form, errors included, on stdout
-
-`CommandOutput` → `output::render()`, a single conversion. `to_json()` supplies
-CLI JSON; `to_agent_text()` the MCP text blocks.
-
-## Error Handling
-
-`WebPilotError::exit_code()` is the exit-code contract and each variant's
-`Display` its guidance; a CLI usage error exits 2 from clap. README.md,
-README.en.md and the skill's exit table render it for their readers, so a new
-variant or code changes all three. `StaleSnapshot` asks for a new capture. `VersionMismatch` means the connected
-extension differs from the version bundled into the running host; after an
-update, reload the extension so a new host process starts.
-
-## Security Model — honest boundaries
-
-- Policy is a **guardrail against a steered agent, not a sandbox against a
-  malicious same-user process**: the store and `webpilot policy` belong to the
-  same user the agent runs as. Protect them externally if that matters.
-- Policy is enforced only where a process reaches the browser:
-  `LocalTransport::send` (headless), the NM host (browser), and the handlers of
-  the headless-only commands that drive raw CDP (`device`, `context close`).
-  `IpcTransport` and the extension only carry commands; `webpilot policy` edits
-  the store locally, with no wire command. The store, its fail-closed reads and
-  each sink: the `policy.rs` module doc; what each key gates: `PolicyKey`.
-- A page load (`navigate`, `capture --url`, `tab new`) takes an `http(s)`,
-  `data:` or `about:blank` URL, and `file:` only with `[chrome]
-  allow_file_urls`: a local file read through the browser bypasses the file
-  permissions the agent's host enforces on its own tools. The check runs in
-  `policy::enforce`, so it holds at both sinks. Browser mode also refuses
-  `data:` in `navigateBoundTab`: Chrome keeps an extension out of `data:` pages.
-- `eval` is the master key: with `eval` allowed, narrower denies (navigate /
-  fetch / cookie_list / session_export) are advisory — page JS reproduces those
-  effects. Deny `eval` first; `policy default deny` + allowlist is the
-  least-privilege mode.
-- The `download` gate is headless-only. In the user's own Chrome,
-  `chrome.downloads` names no initiating tab and cannot block before the
-  transfer: a report would credit the user's browsing to the agent and leak its
-  path, and a deny could only cancel after the bytes landed. A per-tab debugger
-  would scope it only by keeping Chrome's debugging banner up, so browser-mode
-  downloads follow the user's own folder and rules, unreported and ungated.
-- Headless CDP is a `127.0.0.1` WebSocket on a random TCP port, so a same-user
-  process can bypass the in-process gate. Accepted: Chrome's pipe transport
-  cannot serve separate CLI invocations re-attaching to one persistent Chrome,
-  and a broker daemon would add more failure modes than this same-user exposure.
-  Browser mode has no such path: its Chrome is reachable only through the NM
-  host behind a 0600 socket.
-
-## Runtime Paths
-
-Two per-user roots, both mode 0700. The `dirs.rs` module doc gives their
-resolution per platform and what `WEBPILOT_HOME` / `WEBPILOT_DATA_HOME` move.
-
-- **Cache root**, evictable: `runtime/` (sockets, PIDs, locks, and the pin,
-  per-tab records (`TabRecord`), device and monitor state per context), `contexts/`,
-  `logs/` (`host.log` + one rotated predecessor; browser mode only, because
-  Chrome owns the NM host's stdio), `artifacts/` (screenshots, PDFs, sessions,
-  `downloads/<browser-context>/`), `chrome-profile/`, `config.toml`.
-- **Data root**, durable: the unpacked extension, `policy/policies.json` and
-  `skill-install.sha256`. A loaded extension, the deny rules and the skill's
-  provenance digest must survive cache eviction.
-
-Artifacts are swept past `[artifacts] ttl_secs` (7 days), since each is minted
-under a fresh name; the sweep is due at most hourly (`runtime/last-sweep`) and
-runs from the sinks every command passes, as "Two process lifetimes" requires.
-
-Settings resolve through `webpilot::settings` in the process reading them (for
-browser mode, the NM host in Chrome's environment): **defaults < `config.toml` <
-env var**. `config.toml` sits under the cache root (`WEBPILOT_CONFIG` moves it);
-`settings.rs` names each key, its `WEBPILOT_*` variable and what it trades.
+- Headless CDP stays on a loopback TCP port that a same-user process can reach. Chrome's pipe transport
+  cannot serve separate CLI processes re-attaching to one Chrome, and a broker daemon adds more failure modes
+  than it removes.
+- Browser mode neither gates nor reports downloads. `chrome.downloads` names no initiating tab, so a report
+  would credit the user's own downloads to the agent and leak their paths, and it can only cancel a transfer
+  after it has started.
+- Browser mode uses no URL-matched MAIN-world content script, which would reach every tab the user browses,
+  and no session-long debugger attach, which keeps Chrome's debugging banner up.
+- The MCP server speaks JSON-RPC without a protocol crate and exposes page interaction only. Cookies,
+  sessions, device and policy stay CLI-only.

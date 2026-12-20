@@ -1,8 +1,8 @@
 # CDP session model: decisions
 
 Decision record. Headless mode drives every page as a flat-protocol session on
-one browser connection since 0.7.0; the current design is described in
-`crates/webpilot-cli/CLAUDE.md` (`cdp.rs`, `transport/local/`) and in the code.
+one browser connection since 0.7.0; the current design is described in the
+module docs of `cdp.rs` and `transport/local/`.
 This file keeps why it was chosen and the alternatives that were rejected.
 
 ## Flat sessions over one connection (adopted)

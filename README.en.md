@@ -573,7 +573,7 @@ webpilot quit                  # stop headless; the next page command starts Chr
 ## Support
 
 - [GitHub Issues](https://github.com/junyeong-ai/web-pilot/issues)
-- Developer guide: `CLAUDE.md` in the repo (root + per-crate progressive disclosure)
+- Developer guide: `CLAUDE.md` in the repo
 
 ---
 

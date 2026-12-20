@@ -24,7 +24,7 @@
 
 ## Local checks
 
-The list CI gates on is "Build & Run" in `CLAUDE.md`.
+The list CI gates on is "Check a change" in `CLAUDE.md`.
 
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`

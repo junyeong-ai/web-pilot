@@ -558,7 +558,7 @@ webpilot quit                  # 헤드리스 세션 종료; 다음 페이지 �
 ## 지원
 
 - [GitHub Issues](https://github.com/junyeong-ai/web-pilot/issues)
-- 개발자 가이드: 저장소의 `CLAUDE.md` (루트 + 각 크레이트별 progressive disclosure)
+- 개발자 가이드: 저장소의 `CLAUDE.md`
 
 ---
 
