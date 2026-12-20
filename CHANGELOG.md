@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (30 seconds by default), as headless mode does, and reports `Timeout` or
   `TabUnresponsive`. It waited without end, and no other tab could be used until
   the page answered.
+- `device` reaches cross-site iframes. Their scripts read the desktop user agent
+  and no touch support while the page around them was told it runs on a phone, so
+  such an iframe could pick its desktop layout.
 
 ## [0.15.3] - 2026-12-20
 

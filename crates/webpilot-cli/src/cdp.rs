@@ -283,6 +283,19 @@ impl CdpClient {
         .await
     }
 
+    /// Send one CDP command to the session with this id, for a session Chrome
+    /// attached by itself: it has no [`CdpSession`], whose end would detach it.
+    pub async fn send_to(
+        &self,
+        session_id: &str,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value> {
+        let timeout = webpilot::settings::timeouts().cdp_send;
+        self.send_on(Some(session_id), None, method, params, timeout)
+            .await
+    }
+
     /// Send one CDP command, optionally scoped to a flat-protocol session, and
     /// await its response. This is the single dispatch path: connection-level
     /// commands pass `None`, [`CdpSession`] stamps its `sessionId` and its
@@ -717,6 +730,10 @@ impl CdpSession {
                 timeout,
             )
             .await
+    }
+
+    pub fn id(&self) -> &str {
+        &self.session_id
     }
 
     /// Whether Chrome still holds this session: false once it announced the

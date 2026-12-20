@@ -476,6 +476,16 @@ fn mcp_long_lived_transport_flow() {
         "the emulated viewport must follow the bind: {}",
         width_after_bind.text()
     );
+    // A cross-site iframe has it by its first script, where a page picks its layout.
+    let parent = mcp.tool(
+        "browser_navigate",
+        json!({"url": format!("{base}/crossparent")}),
+    );
+    assert!(parent.ok(), "{}", parent.text());
+    let to_frame = json!({"action": "url", "pattern": "/crosschild"});
+    assert!(mcp.tool("browser_frame", to_frame).ok());
+    let first = mcp.tool("browser_eval", json!({"code": "firstUserAgent"}));
+    assert!(first.text().contains(UA), "{}", first.text());
     let reset = session.cli(&["device", "reset"]);
     assert_eq!(code(&reset), 0, "device reset failed: {}", stdout(&reset));
     let ua_after_reset = mcp.tool("browser_eval", json!({"code": "navigator.userAgent"}));
@@ -484,6 +494,7 @@ fn mcp_long_lived_transport_flow() {
         "a device reset from another process must clear the user-agent override this session owns: {}",
         ua_after_reset.text()
     );
+    assert!(mcp.tool("browser_navigate", json!({"url": base})).ok());
     mcp.next_id += 1;
     let wait_id = mcp.next_id;
     let wait = json!({"jsonrpc":"2.0", "id":wait_id, "method":"tools/call", "params":{"name":"browser_wait", "arguments":{"until":"selector", "value":"#missing-cancel-target", "timeout_ms":60000}}});

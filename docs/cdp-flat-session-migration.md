@@ -48,8 +48,12 @@ session detaches and the frame rejoins the parent's tree.
 So every frame has a host session (`transport/local/frames.rs`). Remote
 sessions are attached from the target list when a command needs them, rather
 than by `Target.setAutoAttach`, so the set a command sees is the browser's
-at that moment and needs no event ordering. Browser mode reaches the same
-frames through child sessions the tab's debugger auto-attaches, only when
+at that moment and needs no event ordering. The emulated device is the
+exception: an iframe's first script reads the desktop values unless the
+overrides precede it, which only auto-attach with `waitForDebuggerOnStart`
+allows (measured on Chrome for Testing 159.0.8154.112), so `device_frames.rs`
+attaches sessions of its own while a device is set. Browser mode reaches the
+same frames through child sessions the tab's debugger auto-attaches, only when
 `webNavigation` reports the frame in another process than the main frame.
 
 This was rejected in 0.7 on Chrome for Testing 150, whose headless mode listed

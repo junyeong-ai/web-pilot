@@ -238,14 +238,11 @@ pub const SELF_NAV: &str = r##"<!doctype html><html><head><title>selfnav</title>
 pub const LOAD_FRAME: &str = r#"<!doctype html><html><head><title>loadframe</title></head>
 <body><script>console.log('loadwindow-subframe-marker')</script></body></html>"#;
 
-/// Fires an `alert` a beat after loading — the destination of the iframe a
-/// click handler CREATES (`#mkif`). A dialog from a frame that did not exist
-/// when the action started must still be intercepted (browser mode injects the
-/// override per committed document; headless answers via the CDP responder),
-/// or the native modal wedges every later command on the tab.
 /// The cross-site child of `/crossparent`: a payment widget of the shape that
-/// lives in another site's iframe. `#receipt` loads another document in it.
-pub const CROSS_CHILD: &str = r#"<!doctype html><html><head><title>crosschild</title></head>
+/// lives in another site's iframe. `#receipt` loads another document in it, and
+/// `firstUserAgent` is what its first script was told the browser is.
+pub const CROSS_CHILD: &str = r#"<!doctype html><html><head><title>crosschild</title>
+<script>window.firstUserAgent = navigator.userAgent</script></head>
 <body><button id="pay" onclick="document.title='paid:'+event.isTrusted">Pay</button>
 <input id="card" aria-label="Card number">
 <a id="receipt" href="/framed2">Receipt</a></body></html>"#;
@@ -268,6 +265,11 @@ pub const UNSAVED: &str = r#"<!doctype html><html><head><title>unsaved</title></
 document.getElementById('draft').addEventListener('input', () => { dirty = true; });
 addEventListener('beforeunload', (e) => { if (dirty) e.preventDefault(); });</script></body></html>"#;
 
+/// Fires an `alert` a beat after loading — the destination of the iframe a
+/// click handler CREATES (`#mkif`). A dialog from a frame that did not exist
+/// when the action started must still be intercepted (browser mode injects the
+/// override per committed document; headless answers via the CDP responder),
+/// or the native modal wedges every later command on the tab.
 pub const LATE_ALERT: &str = r#"<!doctype html><html><head><title>late-alert</title></head>
 <body><script>setTimeout(function(){alert('late')},400)</script></body></html>"#;
 

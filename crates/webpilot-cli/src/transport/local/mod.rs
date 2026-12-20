@@ -21,10 +21,12 @@
 //!   - `state`   — cookies, console + network monitoring, session
 //!   - `browser` — tab list/switch/new/close, frame list/switch, status
 //!   - `frames`  — the frame forest across renderer processes
+//!   - `device_frames` — the emulated device in cross-site iframes
 
 mod action;
 mod browser;
 mod capture;
+mod device_frames;
 mod frames;
 mod query;
 mod state;
@@ -46,6 +48,7 @@ use webpilot::{WebPilotError, WireError};
 
 use crate::cdp::{CdpClient, CdpSession, DialogDesk};
 use crate::session;
+use device_frames::DeviceFrames;
 use frames::{FrameContext, Host, RemoteFrame};
 
 use super::Transport;
@@ -121,6 +124,8 @@ pub struct LocalTransport {
     /// from one another process has changed under it. A cache, not authority: the
     /// persisted record decides, and a stale entry costs one idempotent re-apply.
     device_applied: Option<DeviceState>,
+    /// The emulation of `device_applied` in the page's cross-site iframes.
+    device_frames: Option<DeviceFrames>,
     /// Whether the console / network monitors are armed. Their hooks live on
     /// `window` and are wiped by every full-document navigation, so an armed
     /// monitor rides on [`Self::monitor_hooks`] rather than on any one document.
@@ -260,6 +265,7 @@ impl LocalTransport {
             remote_frames: Mutex::new(HashMap::new()),
             active_frame_id: Arc::new(Mutex::new(restored_active)),
             device_applied: None,
+            device_frames: None,
             console_monitoring: Arc::new(AtomicBool::new(console_armed)),
             network_monitoring: Arc::new(AtomicBool::new(network_armed)),
             _context_lock: context_lock,
@@ -708,10 +714,7 @@ impl LocalTransport {
         if desired == self.device_applied {
             return;
         }
-        let applied = match &desired {
-            Some(dev) => dev.apply(&self.page).await,
-            None => DeviceState::clear(&self.page).await,
-        };
+        let applied = self.emulate(desired.as_ref()).await;
         // Failing must not be SILENT — the agent set this emulation (UA/viewport
         // are identity-shaping) and a session quietly running without it would lie
         // about what the page sees — and must not fail the command either, which
@@ -725,6 +728,19 @@ impl LocalTransport {
                  device reset` to clear the persisted emulation"
             ),
         }
+    }
+
+    /// Put `device`, or none, on the bound page and its cross-site iframes.
+    async fn emulate(&mut self, device: Option<&DeviceState>) -> Result<()> {
+        if let Some(frames) = self.device_frames.take() {
+            frames.detach(&self.page).await?;
+        }
+        let Some(device) = device else {
+            return DeviceState::clear(&self.page).await;
+        };
+        device.apply(&self.page).await?;
+        self.device_frames = Some(DeviceFrames::attach(&self.browser, &self.page, device).await?);
+        Ok(())
     }
 
     /// Point Chrome's downloads at this context's artifact directory, or refuse
@@ -1094,6 +1110,7 @@ impl LocalTransport {
         // then puts the persisted device on this page — before `tab new`'s own load
         // runs, so that load carries the emulated identity rather than the real one.
         self.device_applied = None;
+        self.device_frames = None;
         if !self.page_held {
             self.ensure_device_emulation().await;
         }
@@ -1839,29 +1856,9 @@ impl DeviceState {
                 })),
             )
             .await?;
-            // Touch is a separate override from the metrics `mobile` flag: without
-            // it a mobile preset still reports `navigator.maxTouchPoints === 0`, so
-            // a page's touch detection serves the desktop layout. Match touch to
-            // the device — enabled (multi-touch) for mobile, off for desktop.
-            page.send(
-                "Emulation.setTouchEmulationEnabled",
-                Some(json!({
-                    "enabled": self.mobile,
-                    "maxTouchPoints": 5,
-                })),
-            )
-            .await?;
-            // Always set the UA override, like the metrics and touch above: a
-            // `device set` defines the WHOLE device, so an absent `--user-agent`
-            // means the default UA and must CLEAR any prior override (`""` clears
-            // it, the same value `device reset` sends) — not silently leave a stale
-            // one. Going from a UA-bearing preset back to one without it would
-            // otherwise keep the old UA active, contradicting the new device.
-            page.send(
-                "Emulation.setUserAgentOverride",
-                Some(json!({"userAgent": self.user_agent.as_deref().unwrap_or("")})),
-            )
-            .await?;
+            for (method, params) in self.identity() {
+                page.send(method, Some(params)).await?;
+            }
             Ok(())
         }
         .await;
@@ -1891,6 +1888,31 @@ impl DeviceState {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// The overrides a script reads the device from. Each session sets them for its
+    /// own documents, where the page's metrics hold in every frame.
+    fn identity(&self) -> [(&'static str, Value); 2] {
+        [
+            // Touch is a separate override from the metrics `mobile` flag: without
+            // it a mobile preset still reports `navigator.maxTouchPoints === 0`, so
+            // a page's touch detection serves the desktop layout. Match touch to
+            // the device — enabled (multi-touch) for mobile, off for desktop.
+            (
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": self.mobile, "maxTouchPoints": 5 }),
+            ),
+            // Always set the UA override, like the metrics and touch above: a
+            // `device set` defines the WHOLE device, so an absent `--user-agent`
+            // means the default UA and must CLEAR any prior override (`""` clears
+            // it, the same value `device reset` sends) — not silently leave a stale
+            // one. Going from a UA-bearing preset back to one without it would
+            // otherwise keep the old UA active, contradicting the new device.
+            (
+                "Emulation.setUserAgentOverride",
+                json!({ "userAgent": self.user_agent.as_deref().unwrap_or("") }),
+            ),
+        ]
     }
 
     /// Return a page session to no emulation at all — the counterpart of `apply`,
