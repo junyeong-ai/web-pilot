@@ -61,10 +61,9 @@ webpilot capture                                           # 4. 결과 확인
 
 ```mermaid
 flowchart LR
-    A["읽기<br/>capture · find"] -- "번호 + 스냅샷 ID" --> B["동작<br/>action · find --click"]
-    B --> C["확인<br/>--capture · wait"]
-    C -- "새 번호 + 새 ID" --> B
-    B -. "StaleSnapshot" .-> A
+    A["1. 읽기<br/>capture · find<br/>번호와 ID를 얻음"] --> B["2. 동작<br/>action · find --click<br/>번호와 ID를 넘김"]
+    B --> C["3. 확인<br/>--capture · wait<br/>새 번호와 ID를 얻음"]
+    C --> B
 ```
 
 번호로 동작하고 결과까지 한 번에 보려면 이렇게 씁니다.
@@ -73,7 +72,7 @@ flowchart LR
 webpilot action click 4 --snapshot-id ID --capture
 ```
 
-- **ID는 항상 최신 것을 씁니다.** `capture`와 `find`는 실행할 때마다 새 ID를 만듭니다.
+- **ID는 항상 최신 것을 씁니다.** `capture`와 `find`는 실행할 때마다 새 ID를 만듭니다. `StaleSnapshot`이 나오면 페이지가 바뀐 것이니 다시 읽으세요.
 - **ID가 업무 대상까지 보증하지는 않습니다.** 결제나 삭제 전에는 버튼 주변의 내용도 확인하세요.
 - **`Capture failed (the action itself succeeded)`가 나오면 동작을 반복하지 마세요.** 동작은 이미 끝났으니 `capture`로 결과만 확인합니다.
 - **확인 창과 입력 창은 기본적으로 취소하고 결과에 알립니다.** 승인하려면 그 동작에 `--accept-dialogs`를 붙입니다. 브라우저 모드의 "사이트에서 나가시겠습니까?"는 Chrome이 사용자에게 직접 묻습니다.

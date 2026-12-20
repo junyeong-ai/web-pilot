@@ -61,10 +61,9 @@ Step 1 prints:
 
 ```mermaid
 flowchart LR
-    A["Read<br/>capture · find"] -- "number + snapshot ID" --> B["Act<br/>action · find --click"]
-    B --> C["Check<br/>--capture · wait"]
-    C -- "new numbers + new ID" --> B
-    B -. "StaleSnapshot" .-> A
+    A["1. Read<br/>capture · find<br/>get numbers and an ID"] --> B["2. Act<br/>action · find --click<br/>pass a number and the ID"]
+    B --> C["3. Check<br/>--capture · wait<br/>get new numbers and an ID"]
+    C --> B
 ```
 
 To act by number and see the result in one step:
@@ -73,7 +72,7 @@ To act by number and see the result in one step:
 webpilot action click 4 --snapshot-id ID --capture
 ```
 
-- **Always use the newest ID.** Every `capture` and `find` creates a new one.
+- **Always use the newest ID.** Every `capture` and `find` creates a new one. `StaleSnapshot` means the page changed, so read it again.
 - **An ID does not tell you which record a button affects.** Check what surrounds it before a payment or a deletion.
 - **Do not repeat an action after `Capture failed (the action itself succeeded)`.** It already ran; use `capture` to see the result.
 - **Confirm and prompt dialogs are dismissed and reported by default.** Add `--accept-dialogs` to an action to accept them. In browser mode, Chrome asks you "Leave site?" itself.
