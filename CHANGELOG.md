@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.4] - 2026-12-20
+
 ### Fixed
 
 - A document that loads inside a cross-site iframe can be captured and acted on.
