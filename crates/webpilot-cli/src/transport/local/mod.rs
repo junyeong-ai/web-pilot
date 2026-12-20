@@ -2414,6 +2414,23 @@ async fn fetch_main_frame_id(page: &CdpSession) -> Result<String> {
         })
 }
 
+/// Register the scripts every document of `session` carries, the current one
+/// included: the bridge and the dialog handler. The page's session and each
+/// remote frame's go through here, so a frame in a process of its own is set up
+/// as the page is.
+///
+/// Chrome runs a registered script in a later document only while the session's
+/// Page domain is enabled; otherwise the document gets the bridge's world empty.
+/// The domain is therefore enabled here, within `PROBE`, so a renderer that does
+/// not answer costs no more than that.
+async fn install_document_scripts(session: &CdpSession) -> Result<()> {
+    session
+        .send_with_timeout("Page.enable", None, PROBE)
+        .await?;
+    install_bridge_world(session).await?;
+    state::install_dialog_handler(session).await
+}
+
 /// Register `bridge.js` to auto-load into the `BRIDGE_WORLD` isolated world on
 /// every document, the current one included (`runImmediately`). The browser
 /// content script's declarative injection, expressed for headless — so the
@@ -2443,7 +2460,7 @@ async fn install_bridge_world(page: &CdpSession) -> Result<()> {
 /// touching the transport's bound state. Returns the new MAIN-world and bridge
 /// context maps plus the main frame id, so a caller can commit the pin
 /// **atomically** only after priming succeeds: a priming failure (a tab that
-/// closed mid-switch, so `install_bridge_world`/`fetch_main_frame_id` errors)
+/// closed mid-switch, so `install_document_scripts`/`fetch_main_frame_id` errors)
 /// drops the half-attached page and leaves the current pin intact — never a
 /// silent retarget onto a page with no bridge world. `open` and `do_tab_switch`
 /// share this so the two priming paths cannot drift.
@@ -2466,8 +2483,7 @@ async fn prime_page(
         bridge_contexts.clone(),
     );
     page.track(listener);
-    install_bridge_world(page).await?;
-    state::install_dialog_handler(page).await?;
+    install_document_scripts(page).await?;
     let main_frame_id = fetch_main_frame_id(page).await?;
     reemit_execution_contexts(page).await;
     Ok((frame_contexts, bridge_contexts, main_frame_id))

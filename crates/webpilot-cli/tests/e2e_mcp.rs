@@ -364,7 +364,43 @@ fn mcp_long_lived_transport_flow() {
         named.text()
     );
 
-    // 6. Device emulation is one record with two lifetimes: the metrics override
+    // 6. A cross-site iframe renders in a process of its own, whose session this
+    //    server holds for as long as the tab stays bound. A document that loads
+    //    in that frame later has to carry the bridge too, or every call after
+    //    the load fails in it.
+    let parent = mcp.tool(
+        "browser_navigate",
+        json!({"url": format!("{base}/crossparent"), "tab": second}),
+    );
+    assert!(parent.ok(), "{}", parent.text());
+    let entered = mcp.tool(
+        "browser_frame",
+        json!({"action": "url", "pattern": "/crosschild"}),
+    );
+    assert!(entered.ok(), "{}", entered.text());
+    let receipt = mcp.tool("browser_find", json!({"role": "link", "text": "Receipt"}));
+    let (index, snapshot_id) = found_match(&receipt.text());
+    let loaded = mcp.tool(
+        "browser_click",
+        json!({"index": index, "snapshot_id": snapshot_id}),
+    );
+    assert!(
+        loaded.ok() && loaded.text().contains("on framed2"),
+        "the click must return the document it loaded in the frame: {}",
+        loaded.text()
+    );
+    let again = mcp.tool("browser_snapshot", json!({}));
+    assert!(
+        again.ok() && again.text().contains("on framed2"),
+        "later calls must reach that document: {}",
+        again.text()
+    );
+    assert!(
+        mcp.tool("browser_frame", json!({"action": "main"})).ok(),
+        "back to the main frame for the case below"
+    );
+
+    // 7. Device emulation is one record with two lifetimes: the metrics override
     //    outlives the CDP client that set it while the user-agent override reverts
     //    with it. A session that established the device once would drift into a
     //    mobile viewport behind a desktop identity — so the emulation answers to

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A document that loads inside a cross-site iframe can be captured and acted on.
+  In headless mode the click that loaded it reported `Capture failed`, and
+  `webpilot mcp` failed every later call in that iframe with
+  `__webpilot_handle is not defined`.
+
 ## [0.15.3] - 2026-12-20
 
 ### Changed

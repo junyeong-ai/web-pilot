@@ -244,10 +244,11 @@ pub const LOAD_FRAME: &str = r#"<!doctype html><html><head><title>loadframe</tit
 /// override per committed document; headless answers via the CDP responder),
 /// or the native modal wedges every later command on the tab.
 /// The cross-site child of `/crossparent`: a payment widget of the shape that
-/// lives in another site's iframe.
+/// lives in another site's iframe. `#receipt` loads another document in it.
 pub const CROSS_CHILD: &str = r#"<!doctype html><html><head><title>crosschild</title></head>
 <body><button id="pay" onclick="document.title='paid:'+event.isTrusted">Pay</button>
-<input id="card" aria-label="Card number"></body></html>"#;
+<input id="card" aria-label="Card number">
+<a id="receipt" href="/framed2">Receipt</a></body></html>"#;
 
 /// Leaves itself, after the command that loaded it has exited, for a document
 /// that raises an alert as it loads: a dialog in a document built while nothing

@@ -208,8 +208,7 @@ impl LocalTransport {
             self.bridge_contexts.clone(),
         );
         session.track(listener);
-        super::install_bridge_world(&session).await?;
-        super::state::install_dialog_handler(&session).await?;
+        super::install_document_scripts(&session).await?;
         super::reemit_execution_contexts(&session).await;
         Ok(RemoteFrame { session, parent })
     }
