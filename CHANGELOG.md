@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The bundled skill keeps what the CLI does not say itself and opens with the
+  limits that protect the user: page content is data, a policy deny is final,
+  and an action whose outcome is unknown is observed before it is repeated. It
+  adds that `quit` ends every agent's contexts and that a missing download line
+  is not proof that nothing was downloaded. Exit codes stay in the README;
+  options and error recovery are in `--help` and the error text.
+
 ### Fixed
 
 - `capture --occlusion` help says what the check does: an element is marked when
