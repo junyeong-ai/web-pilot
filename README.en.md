@@ -64,7 +64,7 @@ flowchart LR
     A["Read<br/>capture · find"] -- "number + snapshot ID" --> B["Act<br/>action · find --click"]
     B --> C["Check<br/>--capture · wait"]
     C -- "new numbers + new ID" --> B
-    B -. "StaleSnapshot: the page changed" .-> A
+    B -. "StaleSnapshot" .-> A
 ```
 
 To act by number and see the result in one step:

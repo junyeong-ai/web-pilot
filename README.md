@@ -64,7 +64,7 @@ flowchart LR
     A["읽기<br/>capture · find"] -- "번호 + 스냅샷 ID" --> B["동작<br/>action · find --click"]
     B --> C["확인<br/>--capture · wait"]
     C -- "새 번호 + 새 ID" --> B
-    B -. "StaleSnapshot: 페이지가 바뀜" .-> A
+    B -. "StaleSnapshot" .-> A
 ```
 
 번호로 동작하고 결과까지 한 번에 보려면 이렇게 씁니다.
