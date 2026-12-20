@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.5] - 2026-12-20
+
 ### Fixed
 
 - In headless mode a command in a cross-site iframe no longer waits for another
