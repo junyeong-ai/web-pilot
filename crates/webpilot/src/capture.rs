@@ -33,7 +33,7 @@ pub struct CaptureOpts {
     #[serde(default)]
     pub full_page: bool,
 
-    /// Detect occluded elements (center-point coverage check).
+    /// Mark elements that another element covers at a majority of five sampled points.
     #[arg(long)]
     #[serde(default)]
     pub occlusion: bool,

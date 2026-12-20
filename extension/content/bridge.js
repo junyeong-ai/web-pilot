@@ -968,6 +968,8 @@
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     let point = null;
     let inViewport = false;
+    // One rect per layout fragment, never the bounding box: the box around a link
+    // wrapped over two lines can have its centre in the gap, off the link.
     for (const [fragment_index, rect] of Array.from(el.getClientRects()).entries()) {
       const left = Math.max(0, rect.left);
       const right = Math.min(innerWidth, rect.right);

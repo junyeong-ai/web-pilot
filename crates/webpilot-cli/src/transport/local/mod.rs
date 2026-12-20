@@ -2054,18 +2054,11 @@ async fn resolve_target(
     }
 }
 
-/// Pick the active page target. A still-live persisted active tab
-/// (`runtime/active_tab_<key>.json`) is the pin and wins. A persisted pin whose
-/// page has since closed is a typed `TabNotFound`, never a silent retarget onto
-/// some other tab — the same contract browser mode enforces; the agent must
-/// `tab switch`/`tab new` to choose a new one. With NO pin (a fresh attach), the
-/// context anchor or the first page in scope is taken.
 /// Whether a command ACTS on the active page target (vs only needing the browser
 /// connection). After the pinned tab vanished the transport attaches to a
 /// fallback; these must NOT run on it (that is the silent retarget the pin
 /// contract forbids). Tab management (list/new/switch/close) and status read only
-/// the browser, so they proceed and let the agent re-pin. A new command defaults
-/// to needing the page — the safe choice (fail loud) until classified otherwise.
+/// the browser, so they proceed and let the agent re-pin.
 fn command_needs_active_page(command: &Command) -> bool {
     match command {
         // Tab management and status resolve via the target list / browser
@@ -2185,8 +2178,8 @@ fn observes(command: &Command) -> Observes {
 /// derivation picks from `Target.getTargets`, which orders pages by Chrome's own
 /// map over random target GUIDs (measured: creating a third tab moved it to the
 /// front). Two consecutive commands could bind different pages. Browser mode
-/// persists the tab it derives for the same reason (`resolveActiveTab`'s
-/// `setActiveTabId`).
+/// persists its pin too (`pinTab` in `session.js`) but derives one only for a
+/// read, since its tabs are the user's.
 ///
 /// `vanished_pin` is `Some(dead_id)` when the pin's page has since closed. The
 /// transport still attaches to a fallback survivor so pin-independent commands

@@ -6,9 +6,10 @@
 //!   - `IpcTransport`   → Unix socket → Native Messaging Host → Extension.
 //!   - `LocalTransport` → CDP WebSocket → headless Chrome.
 //!
-//! With this abstraction, command handlers are written exactly once. Adding
-//! a new command means: extend `protocol::Command`, handle it in the `cmd`
-//! module, and add the matching arm to each `Transport` impl.
+//! With this abstraction, command handlers are written exactly once, in
+//! `commands`. What a new `protocol::Command` still needs per mode is the effect
+//! itself: an arm in `LocalTransport::send` and a case in the extension's
+//! `router.js`. `IpcTransport` only carries it.
 
 pub mod ipc;
 pub mod local;

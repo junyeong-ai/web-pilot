@@ -430,6 +430,8 @@ async function dispatchClick(tabId, action, snapshot_id) {
         const modifiers = (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0) | (m.shift ? 8 : 0);
         const params = { x: pageX, y: pageY, button: "left", clickCount: 1, modifiers };
         await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", x: pageX, y: pageY, modifiers });
+        // Arriving can itself move the target or cover it (a `:hover` rule, a menu
+        // that opens), so geometry and hit target are read again before the press.
         const verified = await prepare();
         if (verified.success === false) return verified;
         const geometry = await cdpSend(tid, "DOM.getContentQuads", { objectId }, session);

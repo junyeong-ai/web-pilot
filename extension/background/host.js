@@ -56,9 +56,9 @@ function connectToHost() {
 }
 
 // Commands execute strictly in arrival order. The worker's state — the pinned
-// tab, the active frame, every commit watch — is one set of globals by design
-// (browser mode is single-agent), so concurrency here would interleave that
-// state across commands: one command's navigation flipping another's commit
+// tab, the active frame, every commit watch — is one set of globals by design,
+// shared by every agent on the one pin, so concurrency here would interleave
+// that state across commands: one command's navigation flipping another's commit
 // watch, a click's re-pin retargeting a sibling's auto-capture. The queue makes
 // the documented serial model an enforced one.
 let commandQueue = Promise.resolve();

@@ -379,12 +379,12 @@ async function handleFrameSwitch(selector) {
   }
 
   if (matched) {
-    // A cross-origin OOPIF has no execution context in this tab's CDP session, so
-    // it never resolves — committing the switch would return success, then fail
-    // every later eval/capture with FrameNotFound (after a per-command probe). For
-    // Url/Name, confirm the MAIN context resolves AT THE SWITCH and fail loud if
-    // not (the predicate path already resolved its match's context, so it is
-    // exempt). Headless does the same via its in-memory frame-context map.
+    // A frame whose context never resolves — removed since the listing, or still
+    // without a document — would fail every later eval/capture with FrameNotFound
+    // (after a per-command probe), so committing the switch would report a success
+    // nothing can use. For Url/Name, confirm the MAIN context resolves AT THE
+    // SWITCH and fail loud if not (the predicate path already evaluated in its
+    // match, so it is exempt). Headless does the same via its frame-context map.
     if (selector.by !== "predicate") {
       const resolvable = await withCdp(tab.id, async (tid) => {
         await cdpEnableRuntime(tid);

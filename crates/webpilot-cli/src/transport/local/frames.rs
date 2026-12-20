@@ -272,7 +272,8 @@ impl LocalTransport {
 }
 
 /// The element at `(x, y)` of `session`'s viewport, as `DOM.getNodeForLocation`
-/// reports it (`backendNodeId`, `frameId`).
+/// reports it (`backendNodeId`, `frameId`). That call takes document coordinates
+/// where quads and input events use viewport ones, hence the scroll offset.
 pub(super) async fn node_at(session: &CdpSession, x: f64, y: f64) -> Result<Value> {
     let metrics = session.send("Page.getLayoutMetrics", None).await?;
     let scroll = |key: &str| {

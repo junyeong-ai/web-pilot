@@ -2,6 +2,8 @@
 // host-pushed config — persisted across MV3 suspensions and restored before
 // any command runs. Mirrors the persisted-pin state in transport/local/mod.rs.
 
+// A module cycle (session -> state -> session), safe because `rearmMonitors` is a
+// hoisted function declaration that is only called after both modules evaluated.
 import { rearmMonitors } from "./state.js";
 
 // The pinned tab's frame scope. Each tab keeps its own in `frameScopes`, so a
@@ -201,7 +203,8 @@ const PROBE_MS = 2000;
 // `tab switch` / a tab a URL load or the acted-on page opened, and `tab close`
 // on it releases it. A tab that vanishes any other way is a typed
 // TabNotFound — never a silent retarget to whatever tab is focused. One pin per
-// extension by design: multi-agent isolation is a headless `--context` feature.
+// extension by design: agents that share it name their tab on each MCP call, and
+// separate cookies and storage are a headless `--context` feature.
 // The pin lives as long as the browser session (storage.session): tab ids mean
 // nothing across a restart, so a fresh session starts unpinned like a first run.
 

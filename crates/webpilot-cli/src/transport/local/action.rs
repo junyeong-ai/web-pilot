@@ -606,6 +606,9 @@ impl LocalTransport {
             let (page_x, page_y) = boundaries.iter().fold((x, y), |(x, y), b| (x + b.origin.0, y + b.origin.1));
             let params = json!({"x":page_x,"y":page_y,"button":"left","clickCount":1,"modifiers":modifier_mask(modifiers)});
             self.page.send("Input.dispatchMouseEvent", Some(json!({"type":"mouseMoved", "x":page_x, "y":page_y, "modifiers":modifier_mask(modifiers)}))).await?;
+            // Arriving can itself move the target or cover it (a `:hover` rule, a
+            // menu that opens), so geometry and hit target are read again before
+            // the press.
             let verified = Self::parse_bridge_response(self.invoke_bridge(&json!({"type":"prepareClick", "index":index, "snapshot_id":snapshot_id})).await?)?;
             let geometry = session.send("DOM.getContentQuads", Some(json!({"objectId":object_id}))).await?;
             let current_quad: Vec<f64> = serde_json::from_value(geometry["quads"][fragment].clone()).map_err(|_| WebPilotError::InvalidArgument { detail:"Click target has no content quad after pointer positioning".into() })?;

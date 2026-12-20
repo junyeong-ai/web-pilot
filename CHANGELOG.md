@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `capture --occlusion` help says what the check does: an element is marked when
+  another element covers it at a majority of five sampled points. It described
+  the single centre-point check that the sampling replaced.
+
 ## [0.15.2] - 2026-11-28
 
 ### Fixed

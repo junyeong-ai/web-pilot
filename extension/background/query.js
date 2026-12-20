@@ -152,7 +152,8 @@ async function frameBoundaries(tid, resolved) {
 }
 
 // The element at `(x, y)` of a session's viewport, as DOM.getNodeForLocation
-// reports it (`backendNodeId`, `frameId`).
+// reports it (`backendNodeId`, `frameId`). That call takes document coordinates
+// where quads and input events use viewport ones, hence the scroll offset.
 async function nodeAt(tid, sessionId, x, y) {
   const metrics = await cdpSend(tid, "Page.getLayoutMetrics", {}, sessionId);
   return cdpSend(tid, "DOM.getNodeForLocation", {
