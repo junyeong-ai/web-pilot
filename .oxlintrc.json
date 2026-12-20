@@ -6,8 +6,25 @@
     "webextensions": true
   },
   "rules": {
-    "no-undef": "error"
+    "no-undef": "error",
+    "no-restricted-properties": [
+      "error",
+      {
+        "property": "executeScript",
+        "message": "It never settles while a frame is held by a script; use inject or askFrames from inject.js."
+      },
+      {
+        "property": "sendCommand",
+        "message": "It never settles while a renderer is held by a script; use cdpSend from cdp.js."
+      }
+    ]
   },
+  "overrides": [
+    {
+      "files": ["extension/background/inject.js", "extension/background/cdp.js"],
+      "rules": { "no-restricted-properties": "off" }
+    }
+  ],
   "globals": {
     "WebPilotSemantics": "readonly"
   },

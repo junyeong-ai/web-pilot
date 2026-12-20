@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   In headless mode the click that loaded it reported `Capture failed`, and
   `webpilot mcp` failed every later call in that iframe with
   `__webpilot_handle is not defined`.
+- A cross-site iframe whose script never finishes no longer holds up the page
+  around it. In browser mode one such iframe made every later command fail, each
+  after 60 seconds; in `webpilot mcp` each snapshot took 60 seconds. A command now
+  waits for it 2 seconds at most, and browser mode and `webpilot mcp` wait only
+  once. `frame` still lists it, and a command that needs it fails with `Timeout`
+  (exit 5) instead of `FrameNotFound`.
+- Browser mode gives up on a page that does not answer after `cdp_send_ms`
+  (30 seconds by default), as headless mode does, and reports `Timeout` or
+  `TabUnresponsive`. It waited without end, and no other tab could be used until
+  the page answered.
 
 ## [0.15.3] - 2026-12-20
 

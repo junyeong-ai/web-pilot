@@ -151,6 +151,19 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// What `promise` settles to, or a typed Timeout naming `kind` once `limitMs` has
+// passed. Only the wait ends: what it waited for goes on.
+function within(promise, limitMs, kind) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`${kind} timed out after ${limitMs}ms`);
+      reject(Object.assign(error, { code: "Timeout", data: { kind, elapsed_ms: limitMs } }));
+    }, limitMs);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
 // Resolved host settings, pushed alongside every Pong — an MV3 worker is
 // routinely suspended and restarted with empty state, and re-Pings on wake,
 // which re-delivers this. The defaults here equal the host's own defaults, so
@@ -160,18 +173,25 @@ function sleep(ms) {
 // Defaults match the headless settings defaults; the host overwrites them on
 // connect (and after an SW restart) with the operator's resolved settings, so a
 // single source of truth tunes both modes.
-const hostConfig = { acceptDialogs: false, navigationTimeoutMs: 15000, annotationPaintMs: 200 };
+const hostConfig = { acceptDialogs: false, navigationTimeoutMs: 15000, cdpSendMs: 30000, annotationPaintMs: 200 };
 
 function applyHostConfig(cfg) {
   if (typeof cfg?.accept_dialogs === "boolean") hostConfig.acceptDialogs = cfg.accept_dialogs;
   const nav = cfg?.timeouts?.navigation_ms;
   if (Number.isFinite(nav) && nav > 0) hostConfig.navigationTimeoutMs = nav;
+  const send = cfg?.timeouts?.cdp_send_ms;
+  if (Number.isFinite(send) && send > 0) hostConfig.cdpSendMs = send;
   const paint = cfg?.timeouts?.annotation_paint_ms;
   if (Number.isFinite(paint) && paint >= 0) hostConfig.annotationPaintMs = paint;
 }
 
 function navigationTimeoutMs() {
   return hostConfig.navigationTimeoutMs;
+}
+
+// How long one debugger command may go unanswered.
+function cdpSendMs() {
+  return hostConfig.cdpSendMs;
 }
 
 // Time to let the annotation overlay paint before the screenshot — the same
@@ -260,6 +280,7 @@ export {
   activeTabId,
   annotationPaintMs,
   applyHostConfig,
+  cdpSendMs,
   currentPin,
   ensureRestored,
   forgetTab,
@@ -278,4 +299,5 @@ export {
   sleep,
   unpinTab,
   viewedTab,
+  within,
 };

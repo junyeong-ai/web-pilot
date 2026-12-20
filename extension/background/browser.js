@@ -1,9 +1,10 @@
 // Browser-level commands: tabs, frames, status.
 // Mirrors transport/local/browser.rs.
 
-import { err, exceptionErr, lineSafeClip, noPageErr, topErr } from "./errors.js";
-import { activeFrameId, activeTabBorrowed, activeTabId, ensureRestored, pinTab, resolveActiveTab, resolveTabForRead, setActiveFrameId, unpinTab, viewedTab } from "./session.js";
+import { err, exceptionErr, heldFrameErr, lineSafeClip, noPageErr, topErr } from "./errors.js";
+import { PROBE_MS, activeFrameId, activeTabBorrowed, activeTabId, ensureRestored, pinTab, resolveActiveTab, resolveTabForRead, setActiveFrameId, unpinTab, viewedTab } from "./session.js";
 import { cdpEnableRuntime, withCdp } from "./cdp.js";
+import { askFrames } from "./inject.js";
 import { cdpEval, resolveFrameWorld } from "./query.js";
 import { navigateBoundTab } from "./navigation.js";
 import { rearmMonitors } from "./state.js";
@@ -231,10 +232,11 @@ async function handleFrameList() {
     is_main: f.frameId === 0,
   }));
 
-  await Promise.allSettled(all.map(async (f, idx) => {
-    if (f.frameId === 0 || !f.url?.startsWith("http")) return;
-    frames[idx].name = await readFrameName(tab.id, f.frameId);
-  }));
+  const named = all.filter((f) => f.frameId !== 0 && f.url?.startsWith("http"));
+  const names = await askFrames(tab.id, named, [FRAME_NAME]);
+  named.forEach((f, i) => {
+    frames[all.indexOf(f)].name = names[i].result || null;
+  });
 
   // A persisted active-frame id can outlive its frame — the page changed while
   // the MV3 service worker was suspended, so the restored scope points at a frame
@@ -250,19 +252,10 @@ async function handleFrameList() {
   return { type: "Frames", frames, active_frame_id: activeFrameIdWire() };
 }
 
-// Read a frame's `window.name` with a PRECOMPILED injected function: no
+// Reads a frame's `window.name` with a PRECOMPILED injected function: no
 // dynamic code, so neither the page's CSP nor the extension's can refuse it,
 // and no debugger attach is needed for a plain property read.
-async function readFrameName(tabId, frameId) {
-  return chrome.scripting
-    .executeScript({
-      target: { tabId, frameIds: [frameId] },
-      world: "MAIN",
-      func: () => window.name,
-    })
-    .then((r) => r?.[0]?.result || null)
-    .catch(() => null);
-}
+const FRAME_NAME = { world: "MAIN", func: () => window.name };
 
 // A frame selector that matched more than one frame is ambiguous: switching
 // into whichever came first would silently scope every later command to a
@@ -312,12 +305,14 @@ async function handleFrameSwitch(selector) {
   const httpFrames = frames.filter((f) => f.frameId !== 0 && f.url?.startsWith("http"));
 
   let matched = null;
+  // Why a frame could not be judged, reported when no other matched.
+  let unjudged = null;
 
   if (selector.by === "name") {
-    const hits = [];
-    for (const f of httpFrames) {
-      if ((await readFrameName(tab.id, f.frameId)) === selector.value) hits.push(f);
-    }
+    const names = await askFrames(tab.id, httpFrames, [FRAME_NAME]);
+    const hits = httpFrames.filter((_, i) => names[i].result === selector.value);
+    const held = httpFrames.find((_, i) => !names[i].answered);
+    if (held) unjudged = heldFrameErr(tab.id, held.frameId, PROBE_MS);
     // The frame name is page-controlled — sanitize/cap it via lineSafeClip (the
     // line_safe twin) so a hostile name can't spoof or flood this error.
     const ambiguous = ambiguousFrameSwitch(hits, `name "${lineSafeClip(selector.value)}"`);
@@ -341,10 +336,10 @@ async function handleFrameSwitch(selector) {
       let error = null;
       const frames = [];
       for (const f of httpFrames) {
-        const frame = await resolveFrameWorld(tid, tab.id, f.frameId, "MAIN");
-        if (frame == null) continue;
         let r;
         try {
+          const frame = await resolveFrameWorld(tid, tab.id, f.frameId, "MAIN");
+          if (frame == null) continue;
           r = await cdpEval(tid, selector.js, frame);
         } catch (e) {
           // The eval itself faulted (not a clean false). Remember it and surface
@@ -373,9 +368,10 @@ async function handleFrameSwitch(selector) {
       };
     }
     matched = probe.frames[0] || null;
-    if (!matched && probe.error) {
-      return { type: "FrameSwitched", success: false, frame_id: activeFrameIdWire(), error: probe.error };
-    }
+    unjudged = probe.error;
+  }
+  if (!matched && unjudged) {
+    return { type: "FrameSwitched", success: false, frame_id: activeFrameIdWire(), error: unjudged };
   }
 
   if (matched) {
@@ -389,7 +385,10 @@ async function handleFrameSwitch(selector) {
       const resolvable = await withCdp(tab.id, async (tid) => {
         await cdpEnableRuntime(tid);
         return (await resolveFrameWorld(tid, tab.id, matched.frameId, "MAIN")) != null;
-      }).catch(() => false);
+      }).catch((e) => {
+        if (e?.code === "Timeout") throw e;
+        return false;
+      });
       if (!resolvable) {
         const sel = JSON.stringify(selector);
         return {
@@ -408,7 +407,7 @@ async function handleFrameSwitch(selector) {
       // Resolve the frame's name from the live document (headless reads it from
       // the frame tree): the switch response carries it so `frame switch by name`
       // is discoverable, and so both modes return the same shape.
-      name: (await readFrameName(tab.id, matched.frameId)) || null,
+      name: (await askFrames(tab.id, [matched], [FRAME_NAME]))[0].result || null,
       url: matched.url,
     };
   }

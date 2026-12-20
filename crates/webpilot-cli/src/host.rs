@@ -257,9 +257,9 @@ fn process_nm_message(
         // an MV3 worker is routinely suspended and restarted with empty state;
         // re-Pinging on wake is exactly when it needs the config again. The
         // payload carries only values whose defaults already agree across
-        // modes (today: the navigation timeout), so applying it never changes
-        // untuned behaviour; the schema is versioned and unknown fields are
-        // ignored so future tunables can ride the same channel.
+        // modes, so applying it never changes untuned behaviour; the schema is
+        // versioned and unknown fields are ignored so future tunables can ride
+        // the same channel.
         let config = serde_json::json!({
             "result": {
                 "type": "Config",
@@ -268,6 +268,8 @@ fn process_nm_message(
                 "timeouts": {
                     "navigation_ms":
                         webpilot::settings::timeouts().navigation.as_millis() as u64,
+                    "cdp_send_ms":
+                        webpilot::settings::timeouts().cdp_send.as_millis() as u64,
                     "annotation_paint_ms":
                         webpilot::settings::timeouts().annotation_paint.as_millis() as u64,
                 },

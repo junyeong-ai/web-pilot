@@ -372,7 +372,8 @@ impl LocalTransport {
             }
             let mut uncommitted = false;
             for (frame_id, owner_host) in &tally.initial {
-                if self.owner_names_http_url(frame_id, owner_host).await {
+                let named = self.owner_names_http_url(frame_id, owner_host);
+                if tokio::time::timeout_at(deadline, named).await == Ok(true) {
                     uncommitted = true;
                     break;
                 }

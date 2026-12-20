@@ -1,6 +1,8 @@
 // Debugger transport: per-tab attach serialisation and command send.
 // Mirrors crates/webpilot-cli/src/cdp.rs.
 
+import { cdpSendMs, within } from "./session.js";
+
 const CDP_VERSION = "1.3";
 
 const cdpLocks = new Map();
@@ -25,9 +27,11 @@ async function withCdp(tabId, fn) {
 
 // `sessionId` addresses a child session the tab's debugger attached — a
 // cross-site iframe rendered in a process of its own; without it the command
-// goes to the tab's own session.
-async function cdpSend(tabId, method, params = {}, sessionId) {
-  return chrome.debugger.sendCommand(sessionId ? { tabId, sessionId } : { tabId }, method, params);
+// goes to the tab's own session. A renderer held by a script never answers, and a
+// wait without a limit would hold every later command (inject.js).
+async function cdpSend(tabId, method, params = {}, sessionId, limitMs = cdpSendMs()) {
+  const target = sessionId ? { tabId, sessionId } : { tabId };
+  return within(chrome.debugger.sendCommand(target, method, params), limitMs, method);
 }
 
 // The protocol error a command was answered with: `chrome.debugger` rejects with
@@ -51,9 +55,9 @@ function isStaleContext(error) {
 // An effect whose command was rejected either never ran — the browser answered
 // with a protocol error — or may have: no answer arrived, or the document was torn
 // down mid-call (headless `unconfirmed_effect`). Only the second is OutcomeUnknown.
-async function cdpSendEffect(tabId, method, params, operation, sessionId) {
+async function cdpSendEffect(tabId, method, params, operation, sessionId, limitMs) {
   try {
-    return await cdpSend(tabId, method, params, sessionId);
+    return await cdpSend(tabId, method, params, sessionId, limitMs);
   } catch (error) {
     const answered = protocolError(error);
     const cutOff = /Execution context was destroyed|Inspected target navigated or closed/.test(answered?.message ?? "");
@@ -73,9 +77,7 @@ async function cdpSendEffect(tabId, method, params, operation, sessionId) {
 // headless `reemit_execution_contexts` / the connect-time prime in mod.rs, so the
 // discard-before-enable invariant holds in BOTH modes.
 async function cdpEnableRuntime(tabId, sessionId) {
-  try {
-    await cdpSend(tabId, "Runtime.discardConsoleEntries", {}, sessionId);
-  } catch {}
+  cdpSend(tabId, "Runtime.discardConsoleEntries", {}, sessionId).catch(() => {});
   await cdpSend(tabId, "Runtime.enable", {}, sessionId);
 }
 

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use common::{code, spawn_server, stdout, wait_for};
+use common::{HOLD_FOREVER, code, spawn_server, stdout, wait_for};
 
 const BIN: &str = env!("CARGO_BIN_EXE_webpilot");
 
@@ -1758,7 +1758,21 @@ fn browser_behavioral_flow() {
         "[document.title, document.getElementById('card').value, location.hostname].join(' ')",
     ]));
     assert!(state.contains("paid:true 4242 localhost"), "{state}");
-    let _ = fx.run(&["frame", "main"]);
+
+    // 6b'''. A script that never finishes holds the iframe, not the page around it
+    //        nor the command queue, and a held frame is not a gone one.
+    assert_eq!(code(&fx.run(&["eval", HOLD_FOREVER])), 0);
+    assert_eq!(code(&fx.run(&["frame", "main"])), 0);
+    let page = fx.run(&["capture", "--include", "dom"]);
+    assert_eq!(code(&page), 0, "{}", stdout(&page));
+    let page: serde_json::Value = serde_json::from_str(&stdout(&page)).unwrap();
+    assert_eq!(page["subframes"], 1, "{page}");
+    let top = page["elements"][0]["index"].to_string();
+    let clicked = fx.run(&["action", "click", &top, "--accept-dialogs"]);
+    assert_eq!(code(&clicked), 0, "{}", stdout(&clicked));
+    let held = fx.run(&["frame", "url", "/crosschild"]);
+    assert_eq!(code(&held), 5, "{}", stdout(&held));
+    assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
 
     // 6c. `tab new` honesty (headless parity): a URL that doesn't parse is a
     //     typed InvalidArgument (7), not a generic chrome.tabs.create throw

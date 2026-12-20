@@ -5,6 +5,7 @@ import { err, exceptionErr, noPageErr, otherErr } from "./errors.js";
 import { PROBE_MS, acceptDialogs, activeFrameId, pinTab, resolveActiveTab, setActiveFrameId, sleep, navigationTimeoutMs, viewedTab } from "./session.js";
 import { cdpSend, cdpSendEffect, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, installDialogHandler, sendToContent } from "./content.js";
+import { inject, tabFrames } from "./inject.js";
 import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl, waitActiveFrameSettled, waitHistoryTraversed, waitNavigationSettled, watchMainFrameCommit } from "./navigation.js";
 import { frameBoundaries, nodeAt, resolveFrameWorld } from "./query.js";
 import { countHttpSubframes } from "./capture.js";
@@ -34,7 +35,7 @@ async function handleAction(command) {
     return { type: "Action", success: false, error: noPageErr() };
   }
   if (tab) {
-    await installDialogHandler(tab.id, { allFrames: true }, command.accept_dialogs || acceptDialogs());
+    await installDialogHandler(tab.id, await tabFrames(tab.id), command.accept_dialogs || acceptDialogs());
   }
 
   // Viewport-coordinate actions (`hover`, `drag`) cannot target an iframe: their
@@ -108,15 +109,29 @@ async function handleAction(command) {
       const dir = action.kind;
       const before = tab.url || "";
       const watch = watchMainFrameCommit(tab.id);
-      await chrome.scripting.executeScript({
-        target: { tabId: tab.id, frameIds: [0] },
-        world: "MAIN",
-        func: (d) => {
-          if (d === "back") history.back();
-          else history.forward();
-        },
-        args: [dir],
-      });
+      try {
+        await inject({
+          target: { tabId: tab.id, frameIds: [0] },
+          world: "MAIN",
+          func: (d) => {
+            if (d === "back") history.back();
+            else history.forward();
+          },
+          args: [dir],
+        });
+      } catch (e) {
+        watch.dispose();
+        if (e.code !== "Timeout") throw e;
+        // The page has the call and may still run it.
+        return {
+          type: "Action",
+          success: false,
+          error: err("OutcomeUnknown", `Execution outcome unknown for ${dir}; observe before retrying`, {
+            operation: dir,
+            reason: e.message,
+          }),
+        };
+      }
       if (!(await waitHistoryTraversed(watch, tab.id, before))) {
         watch.dispose();
         return {
@@ -171,7 +186,7 @@ async function handleAction(command) {
   // setting's answer (headless `restore_dialog_answer`).
   if (tab) {
     const dialogs = await takeDialogs(tab.id);
-    if (command.accept_dialogs) await installDialogHandler(tab.id, { allFrames: true });
+    if (command.accept_dialogs) await installDialogHandler(tab.id, await tabFrames(tab.id));
     if (result?.success && dialogs.length) result.dialogs = dialogs;
   }
 
@@ -470,7 +485,7 @@ async function dispatchClick(tabId, action, snapshot_id) {
         }
         return prep;
       } finally {
-        await cdpSend(tid, "Runtime.releaseObject", { objectId }, session).catch(() => {});
+        cdpSend(tid, "Runtime.releaseObject", { objectId }, session).catch(() => {});
       }
     });
   } finally {
@@ -695,7 +710,7 @@ async function handleUpload(tabId, action, snapshot_id) {
         try {
           await cdpSendEffect(tid, "DOM.setFileInputFiles", { objectId, files: [action.path] }, "upload", frame.sessionId);
         } finally {
-          await cdpSend(tid, "Runtime.releaseObject", { objectId }, frame.sessionId).catch(() => {});
+          cdpSend(tid, "Runtime.releaseObject", { objectId }, frame.sessionId).catch(() => {});
         }
         return { success: true };
       });

@@ -4,6 +4,7 @@
 import { err, exceptionErr, noPageErr, otherErr, topErr } from "./errors.js";
 import { activeFrameId, monitoringState, resolveActiveTab, resolveTabForRead, saveMonitoringState } from "./session.js";
 import { ensureBridge, frameVanishedError, sendToContent } from "./content.js";
+import { askFrames, inject, tabFrames } from "./inject.js";
 
 // The recorders, injected from this extension's own package — the same files
 // headless embeds, so what a monitor records cannot change in one mode and not
@@ -77,7 +78,7 @@ async function rearmMonitors(tabId) {
 // MAIN world because the hooks must see the PAGE's own `console`/`fetch`, and
 // `frameIds: [0]` because only the main frame's buffer is ever read.
 async function injectMonitor(tabId, file) {
-  await chrome.scripting.executeScript({
+  await inject({
     target: { tabId, frameIds: [0] },
     world: "MAIN",
     files: [file],
@@ -278,7 +279,7 @@ async function handleConsoleRead(since) {
   const tab = await resolveTabForRead();
   if (!tab) return topErr(noPageErr());
   try {
-    const r = await chrome.scripting.executeScript({
+    const r = await inject({
       target: { tabId: tab.id, frameIds: [0] },
       world: "MAIN",
       args: [since || 0, ["log", "warn", "error", "info", "debug"], ["console", "exception", "rejection"]],
@@ -362,7 +363,7 @@ async function handleConsoleClear() {
     // `eval` deny suppressed the re-arm), and the read's hook-absent guard —
     // which keys on `undefined` — would then report an empty success while
     // the monitor is in fact off.
-    const [hit] = await chrome.scripting.executeScript({
+    const [hit] = await inject({
       target: { tabId: tab.id, frameIds: [0] },
       world: "MAIN",
       func: () => {
@@ -408,7 +409,7 @@ async function handleNetworkRead(since) {
   const tab = await resolveTabForRead();
   if (!tab) return topErr(noPageErr());
   try {
-    const r = await chrome.scripting.executeScript({
+    const r = await inject({
       target: { tabId: tab.id, frameIds: [0] },
       world: "MAIN",
       // Filter by `timestamp >= since` AND sanitize to the same shape headless
@@ -485,7 +486,7 @@ async function handleNetworkClear() {
   if (!tab) return topErr(noPageErr());
   try {
     // Sentinel-preserving — see handleConsoleClear.
-    const [hit] = await chrome.scripting.executeScript({
+    const [hit] = await inject({
       target: { tabId: tab.id, frameIds: [0] },
       world: "MAIN",
       func: () => {
@@ -763,29 +764,35 @@ async function handleSessionImport(rawData) {
   }
 }
 
+// Dialog records taken from a tab's documents and not yet reported, by tab.
+const takenDialogs = new Map();
+
 // The dialogs every document of the tab answered since the last take, cleared
 // as they are taken. The record is a page global the page can write into, so
 // only well-formed entries are kept, and a `beforeunload` there could only be
-// forged (headless `TAKE_DIALOGS_JS`).
+// forged (headless `TAKE_DIALOGS_JS`). The record of a held frame arrives late and
+// is kept for the next take.
 async function takeDialogs(tabId) {
-  try {
-    const frames = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      world: "MAIN",
-      func: () => {
-        const log = window.__webpilot_dialogs;
-        if (!Array.isArray(log)) return [];
-        window.__webpilot_dialogs = [];
-        return log
-          .filter((d) => d && ["alert", "confirm", "prompt"].includes(d.type)
-            && typeof d.message === "string" && typeof d.accepted === "boolean")
-          .map((d) => ({ type: d.type, message: d.message.slice(0, 2000), accepted: d.accepted }));
-      },
-    });
-    return frames.flatMap((frame) => (Array.isArray(frame.result) ? frame.result : []));
-  } catch {
-    return [];
-  }
+  const taken = takenDialogs.get(tabId) ?? [];
+  takenDialogs.set(tabId, taken);
+  const record = {
+    world: "MAIN",
+    func: () => {
+      const log = window.__webpilot_dialogs;
+      if (!Array.isArray(log)) return [];
+      window.__webpilot_dialogs = [];
+      return log
+        .filter((d) => d && ["alert", "confirm", "prompt"].includes(d.type)
+          && typeof d.message === "string" && typeof d.accepted === "boolean")
+        .map((d) => ({ type: d.type, message: d.message.slice(0, 2000), accepted: d.accepted }));
+    },
+  };
+  await askFrames(tabId, await tabFrames(tabId), [record], {
+    onAnswer: (log) => {
+      if (Array.isArray(log)) taken.push(...log);
+    },
+  });
+  return taken.splice(0);
 }
 
 export { handleConsoleClear, handleConsoleRead, handleConsoleStart, handleCookieDelete, handleCookieList, handleCookieSet, handleNetworkClear, handleNetworkRead, handleNetworkStart, handleSessionExport, handleSessionImport, rearmMonitors, setMonitorPolicy, takeDialogs };

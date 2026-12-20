@@ -15,7 +15,7 @@ mod common;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use common::{code, spawn_server, stdout, wait_for};
+use common::{HOLD_FOREVER, code, spawn_server, stdout, wait_for};
 
 const BIN: &str = env!("CARGO_BIN_EXE_webpilot");
 
@@ -4836,7 +4836,18 @@ fn headless_behavioral_flow() {
         "[document.title, document.getElementById('card').value, location.hostname].join(' ')",
     ]));
     assert!(state.contains("paid:true 4242 localhost"), "{state}");
+
+    // A script that never finishes holds the iframe, not the page around it, and
+    // a held frame is not a gone one.
+    assert_eq!(code(&fx.run(&["eval", HOLD_FOREVER])), 0);
+    let scoped = fx.run(&["capture", "--include", "dom"]);
+    assert_eq!(code(&scoped), 5, "{}", stdout(&scoped));
     assert_eq!(code(&fx.run(&["frame", "main"])), 0);
+    let page = fx.run(&["capture", "--include", "dom"]);
+    assert_eq!(code(&page), 0, "{}", stdout(&page));
+    let page: serde_json::Value = serde_json::from_str(&stdout(&page)).unwrap();
+    assert_eq!(page["subframes"], 1, "{page}");
+    assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
 
     // A dialog raised in a document built while no command was attached holds
     // its tab for good. The tab reports as unresponsive and a page command fails

@@ -930,46 +930,36 @@ impl LocalTransport {
 
     /// Set how dialogs are answered from here on: by the browser-side responder
     /// and by the handler in every document the page holds now. A document built
-    /// later starts from the setting.
+    /// later starts from the setting. A held frame is told too: it must not go on
+    /// accepting once it is free.
     async fn answer_dialogs(&self, accept: bool) {
         self.dialogs
             .accept
             .store(accept, std::sync::atomic::Ordering::Release);
-        let contexts: Vec<_> = self.frame_contexts.lock().await.values().cloned().collect();
         let expression = format!("window.__webpilot_accept_dialogs = {accept}");
-        for context in contexts {
-            let _ = self
-                .eval_in_context(&expression, Some(&context), true)
-                .await;
-        }
+        self.eval_in_every_document(&expression, false, |_| {})
+            .await;
     }
 
     /// The dialogs answered since the last take — each document's record and
-    /// the browser-side responder's — cleared as they are taken.
+    /// the browser-side responder's — cleared as they are taken. The record of a
+    /// held frame arrives late and stays on the desk for the next take.
     pub(super) async fn take_dialogs(&self) -> Vec<Dialog> {
-        let contexts: Vec<_> = self.frame_contexts.lock().await.values().cloned().collect();
-        let mut taken = Vec::new();
-        for context in contexts {
-            let Ok(reply) = self
-                .eval_in_context(TAKE_DIALOGS_JS, Some(&context), true)
-                .await
-            else {
-                continue;
-            };
-            if let Some(record) = reply
+        let desk = self.dialogs.answered.clone();
+        let responder = std::mem::take(&mut *desk.lock().expect("dialog record lock"));
+        let records = desk.clone();
+        self.eval_in_every_document(TAKE_DIALOGS_JS, true, move |reply| {
+            let record = reply
                 .get("value")
-                .and_then(|value| serde_json::from_value::<Vec<Dialog>>(value.clone()).ok())
-            {
-                taken.extend(record);
-            }
-        }
-        taken.extend(
-            self.dialogs
-                .answered
+                .and_then(|value| serde_json::from_value::<Vec<Dialog>>(value.clone()).ok());
+            records
                 .lock()
                 .expect("dialog record lock")
-                .drain(..),
-        );
+                .extend(record.unwrap_or_default());
+        })
+        .await;
+        let mut taken = std::mem::take(&mut *desk.lock().expect("dialog record lock"));
+        taken.extend(responder);
         taken
     }
 

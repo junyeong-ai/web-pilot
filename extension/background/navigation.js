@@ -2,6 +2,7 @@
 // Mirrors the navigation half of transport/local/mod.rs.
 
 import { PROBE_MS, activeTabBorrowed, currentPin, navigationTimeoutMs, pinTab, pinnedTabOrThrow, restorePin, setActiveFrameId, sleep } from "./session.js";
+import { inject } from "./inject.js";
 import { rearmMonitors } from "./state.js";
 
 // ── Navigation settle ───────────────────────────────────────────────────────
@@ -116,27 +117,12 @@ async function settledActionUrl(tabId, beforeUrl, watch, navHint) {
   return settled?.url || beforeUrl;
 }
 
-// Read the main frame's readyState, bounded by `limitMs` (PROBE_MS unless the
-// caller's deadline is nearer). A renderer wedged by a parser-blocking script
-// (`<script>while(true){}</script>` running before DOMContentLoaded) queues the
-// injected probe function forever, so an unbounded `executeScript` would hang
-// the await — and since the settle loop only re-checks its deadline BETWEEN
-// probes, the navigation deadline would never fire and the command would never
-// settle. Headless bounds the identical `document.readyState` read with its
-// PROBE timeout (mod.rs). Returns the readyState string, or null on a probe
-// timeout / failure / renderer swap (the caller retries on the next poll).
+// Read a frame's readyState, or null when no answer comes within `limitMs` or the
+// renderer is swapped; the caller retries on the next poll.
 async function probeReadyState(target, limitMs = PROBE_MS) {
-  let timer;
-  const probe = chrome.scripting
-    .executeScript({ target, func: () => document.readyState })
+  return inject({ target, func: () => document.readyState }, limitMs)
     .then((r) => r?.[0]?.result ?? null)
     .catch(() => null);
-  return Promise.race([
-    probe,
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve(null), limitMs);
-    }),
-  ]).finally(() => clearTimeout(timer));
 }
 
 async function waitNavigationSettled(tabId, beforeUrl, watch, url) {
@@ -341,10 +327,9 @@ async function waitActiveFrameSettled(tabId, frameId, beforeDocId) {
     const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null);
     const f = frames?.find((x) => x.frameId === frameId);
     if (f && f.documentId !== beforeDocId) {
-      const [probe] = await chrome.scripting
-        .executeScript({ target: { tabId, frameIds: [frameId] }, func: () => document.readyState })
-        .catch(() => []);
-      if (probe?.result && probe.result !== "loading") return;
+      const limitMs = Math.min(PROBE_MS, deadline - Date.now());
+      const ready = await probeReadyState({ tabId, frameIds: [frameId] }, limitMs);
+      if (ready && ready !== "loading") return;
     }
     await sleep(50);
   }

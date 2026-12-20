@@ -256,6 +256,9 @@ pub const CROSS_CHILD: &str = r#"<!doctype html><html><head><title>crosschild</t
 pub const EXPIRING: &str = r#"<!doctype html><html><head><title>expiring</title></head>
 <body><script>setTimeout(function () { location.href = "/expired"; }, 800);</script></body></html>"#;
 
+/// Holds the document it is evaluated in, after the evaluation has returned.
+pub const HOLD_FOREVER: &str = "setTimeout(() => { for (;;); }, 0); 1";
+
 pub const EXPIRED: &str = r#"<!doctype html><html><head><title>expired</title></head>
 <body><script>alert('Your session has expired');</script></body></html>"#;
 

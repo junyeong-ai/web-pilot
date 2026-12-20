@@ -4,27 +4,24 @@
 // isolated world; ensureBridge just guarantees it is injected.
 
 import { acceptDialogs, sleep } from "./session.js";
-import { err } from "./errors.js";
+import { askFrames, inject } from "./inject.js";
+import { err, heldFrameErr, thrown } from "./errors.js";
 
 // Put the page-side dialog handler (`content/dialogs.js`, which headless runs
-// too) into the target frames, answering as `accept` says. Best-effort: a frame
-// that refuses injection keeps its native dialogs.
-async function installDialogHandler(tabId, target, accept = acceptDialogs()) {
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId, ...target },
-      world: "MAIN",
-      files: ["content/dialogs.js"],
-    });
-    await chrome.scripting.executeScript({
-      target: { tabId, ...target },
+// too) into `frames`, answering as `accept` says. Best-effort: a frame that
+// refuses injection keeps its native dialogs. A held frame is told too: it must
+// not go on accepting once it is free.
+async function installDialogHandler(tabId, frames, accept = acceptDialogs()) {
+  await askFrames(tabId, frames, [
+    { world: "MAIN", files: ["content/dialogs.js"] },
+    {
       world: "MAIN",
       func: (answer) => {
         window.__webpilot_accept_dialogs = answer;
       },
       args: [accept],
-    });
-  } catch {}
+    },
+  ], { skipHeld: false });
 }
 
 // A bridge call (capture, wait, dom get/set) routed to a since-vanished iframe
@@ -59,13 +56,15 @@ async function frameVanishedError(tabId, frameId, frames = null) {
 }
 
 async function ensureBridge(tabId, frameId = 0) {
+  const start = Date.now();
+  let held = false;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      await Promise.race([
-        chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: ["vendor/semantics.js", "content/bridge.js"] }),
-        new Promise((_, r) => setTimeout(() => r(new Error("inject timeout")), 3000)),
-      ]);
-    } catch {}
+      await injectBridge(tabId, frameId);
+      held = false;
+    } catch (e) {
+      held = e.code === "Timeout";
+    }
 
     await sleep(50 + attempt * 100);
     try {
@@ -82,9 +81,10 @@ async function ensureBridge(tabId, frameId = 0) {
   // navigates away) — and then every inject/ping above failed for a reason
   // that is NOT infra. Re-probe at the failure point, tab first (a gone tab
   // makes any frame answer moot): a closed tab is TabNotFound and a gone
-  // frame is FrameNotFound (both exit 4 → recover), reserving
-  // BridgeUnavailable (exit 3 → infra) for a page that exists but won't
-  // answer — the same split the headless transport makes.
+  // frame is FrameNotFound (both exit 4 → recover). One that exists and does not
+  // run the injection is held (exit 5), which leaves BridgeUnavailable (exit 3 →
+  // infra) for one that ran it and still has no bridge — the same split the
+  // headless transport makes.
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab) {
     const te = new Error(`Tab not found: ${tabId}`);
@@ -93,26 +93,20 @@ async function ensureBridge(tabId, frameId = 0) {
     throw te;
   }
   const gone = await frameVanishedError(tabId, frameId);
-  if (gone) {
-    // Carry the err's wire fields generically — frameVanishedError can now
-    // return TabNotFound (tab_id) as well as FrameNotFound (selector).
-    const { code, message, ...data } = gone;
-    const fe = new Error(message);
-    fe.code = code;
-    fe.data = data;
-    throw fe;
-  }
+  if (gone) throw thrown(gone);
+  if (held) throw thrown(heldFrameErr(tabId, frameId, Date.now() - start));
   const e = new Error("Page is not responding — try reloading the page");
   e.code = "BridgeUnavailable";
   throw e;
 }
 
+function injectBridge(tabId, frameId) {
+  return inject({ target: { tabId, frameIds: [frameId] }, files: ["vendor/semantics.js", "content/bridge.js"] }, 3000);
+}
+
 async function injectBridgeOnly(tabId, frameId = 0) {
   try {
-    await Promise.race([
-      chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: ["vendor/semantics.js", "content/bridge.js"] }),
-      new Promise((_, r) => setTimeout(() => r(new Error("inject timeout")), 3000)),
-    ]);
+    await injectBridge(tabId, frameId);
   } catch {}
 }
 

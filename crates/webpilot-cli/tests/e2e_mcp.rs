@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
-use common::{code, spawn_server, stdout};
+use common::{code, spawn_server, stdout, wait_for};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_webpilot");
@@ -395,6 +395,36 @@ fn mcp_long_lived_transport_flow() {
         "later calls must reach that document: {}",
         again.text()
     );
+
+    // 6b. A held frame costs this session one short wait, not one per command, and
+    //     once free it is usable again and its dialogs are reported.
+    let busy = mcp.tool(
+        "browser_eval",
+        json!({"code": "setTimeout(() => { alert('held'); const end = Date.now() + 5000; while (Date.now() < end); }, 0); 1"}),
+    );
+    assert!(busy.ok(), "{}", busy.text());
+    assert!(mcp.tool("browser_frame", json!({"action": "main"})).ok());
+    assert!(mcp.tool("browser_snapshot", json!({})).ok());
+    let started = std::time::Instant::now();
+    assert!(mcp.tool("browser_snapshot", json!({})).ok());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "waited again: {:?}",
+        started.elapsed()
+    );
+    let to_frame = json!({"action": "url", "pattern": "/framed2"});
+    let held = mcp.tool("browser_frame", to_frame.clone());
+    assert_eq!(held.code().as_deref(), Some("Timeout"), "{}", held.text());
+    wait_for(
+        std::time::Duration::from_secs(15),
+        "the dialog of the frame that was held",
+        || {
+            let text = mcp.tool("browser_snapshot", json!({})).text();
+            text.contains("\"held\"").then_some(())
+        },
+    );
+    let free = mcp.tool("browser_frame", to_frame);
+    assert!(free.ok(), "{}", free.text());
     assert!(
         mcp.tool("browser_frame", json!({"action": "main"})).ok(),
         "back to the main frame for the case below"

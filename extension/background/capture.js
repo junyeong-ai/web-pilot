@@ -6,6 +6,7 @@ import { activeFrameId, annotationPaintMs, resolveTabForRead, sleep } from "./se
 import { cdpSend, withCdp } from "./cdp.js";
 import { resolveFrameWorld } from "./query.js";
 import { ensureBridge, frameVanishedError, sendToContent } from "./content.js";
+import { inject, tabFrames } from "./inject.js";
 import { navigateBoundTab } from "./navigation.js";
 import { takeDialogs } from "./state.js";
 
@@ -107,9 +108,7 @@ async function handleCapture(command) {
   // in ANY mode whose target frame has since been removed is a FrameNotFound, not
   // a stale-context success: every pass (DOM, screenshot, PDF, AX) checks the
   // scope through this one tree.
-  // `|| []` coalesces the tab-gone `null` resolve (not a rejection) so the frame
-  // check and the subframe count below both see an array, never null.
-  const frames = (await chrome.webNavigation.getAllFrames({ tabId }).catch(() => [])) || [];
+  const frames = await tabFrames(tabId);
   const frameGone = await frameVanishedError(tabId, activeFrameId, frames);
   if (frameGone) return topErr(frameGone);
 
@@ -309,7 +308,7 @@ async function handleCapture(command) {
       // an untitled page Chrome synthesizes a tab title (≈ the URL), which
       // would paper over the honest "" headless reports (it reads
       // document.title the same way).
-      const [hit] = await chrome.scripting.executeScript({
+      const [hit] = await inject({
         target: { tabId, frameIds: [activeFrameId] },
         func: () => [location.href, document.title],
       });

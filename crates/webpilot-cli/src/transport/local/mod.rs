@@ -322,14 +322,16 @@ impl LocalTransport {
         if let Some(context) = self.await_contexts(map, &[fid]).await.pop().flatten() {
             return Ok(context);
         }
-        let missing = if self.page.is_alive() {
+        let missing = if !self.page.is_alive() {
+            WebPilotError::ConnectionLost {
+                detail: format!("CDP session detached before frame {fid} could be reached"),
+            }
+        } else if self.held_hosts().await.is_empty() {
             WebPilotError::FrameNotFound {
                 selector: format!("frame {fid}"),
             }
         } else {
-            WebPilotError::ConnectionLost {
-                detail: format!("CDP session detached before frame {fid} could be reached"),
-            }
+            frames::held_frame(fid)
         };
         Err(self.reclassify_if_tab_gone(missing).await.into())
     }
@@ -349,9 +351,14 @@ impl LocalTransport {
         let deadline = tokio::time::Instant::now() + PROBE;
         let mut looked = false;
         loop {
+            // What is sent to a held frame's context waits for the script that
+            // holds it.
+            let held = self.held_hosts().await;
             let found: Vec<_> = {
                 let map = map.lock().await;
-                fids.iter().map(|fid| map.get(*fid).cloned()).collect()
+                fids.iter()
+                    .map(|fid| map.get(*fid).filter(|c| !held.contains(&c.host)).cloned())
+                    .collect()
             };
             let missing: Vec<&str> = fids
                 .iter()
@@ -362,8 +369,8 @@ impl LocalTransport {
                 return found;
             }
             // A busy renderer can hold the frame read; the deadline still ends it.
-            let held = tokio::time::timeout_at(deadline, self.holds_any_frame(&missing)).await;
-            if held == Ok(false) {
+            let on_page = tokio::time::timeout_at(deadline, self.holds_any_frame(&missing)).await;
+            if on_page == Ok(false) {
                 return found;
             }
             // The first look may have attached the frame, and its contexts with it.
@@ -387,10 +394,7 @@ impl LocalTransport {
                 return true;
             }
             match self.frame_forest().await {
-                Ok(forest)
-                    if !forest
-                        .iter()
-                        .any(|f| fids.contains(&f.info.frame_id.as_str())) => {}
+                Ok(forest) if fids.iter().all(|fid| frames::rules_out(&forest, fid)) => {}
                 _ => return true,
             }
         }
@@ -422,9 +426,14 @@ impl LocalTransport {
         reemit_execution_contexts(&self.page).await;
         let remotes: Vec<Arc<RemoteFrame>> =
             self.remote_frames.lock().await.values().cloned().collect();
-        for remote in remotes {
-            remote.reemit_execution_contexts().await;
-        }
+        let reemits = remotes
+            .iter()
+            .filter(|remote| !remote.is_held())
+            .map(|remote| {
+                let session = remote.session();
+                remote.exchange(async move { reemit_execution_contexts(&session).await })
+            });
+        futures_util::future::join_all(reemits).await;
         for _ in 0..20 {
             let all_present = {
                 let map = self.frame_contexts.lock().await;
@@ -473,30 +482,12 @@ impl LocalTransport {
         by_value: bool,
         timeout: std::time::Duration,
     ) -> Result<Value> {
-        let mut params = json!({
-            "expression": expression,
-            "returnByValue": by_value,
-            "awaitPromise": true,
-        });
         let host = context.map_or(&Host::Page, |c| &c.host);
-        if let Some(context) = context {
-            params["uniqueContextId"] = context.unique_id.as_str().into();
-        }
         let Some(session) = self.host_session(host).await else {
             return Err(crate::cdp::ContextGone.into());
         };
-        let result = session
-            .send_with_timeout("Runtime.evaluate", Some(params), timeout)
-            .await?;
-        if let Some(exception) = result.get("exceptionDetails") {
-            let msg = exception
-                .pointer("/exception/description")
-                .or_else(|| exception.pointer("/text"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("JS exception");
-            anyhow::bail!("{msg}");
-        }
-        Ok(result.get("result").cloned().unwrap_or(Value::Null))
+        let context_id = context.map(|c| c.unique_id.as_str());
+        evaluate(&session, expression, context_id, by_value, timeout).await
     }
 
     /// Evaluate a page expression in the active MAIN-world context (`eval`,
@@ -2357,6 +2348,37 @@ async fn reemit_execution_contexts(page: &CdpSession) {
     let _ = page.send("Runtime.enable", None).await;
 }
 
+/// Evaluate `expression` on `session`, in the context `context_id` names (the
+/// default one when `None`); see [`LocalTransport::eval_in_context`].
+async fn evaluate(
+    session: &CdpSession,
+    expression: &str,
+    context_id: Option<&str>,
+    by_value: bool,
+    limit: std::time::Duration,
+) -> Result<Value> {
+    let mut params = json!({
+        "expression": expression,
+        "returnByValue": by_value,
+        "awaitPromise": true,
+    });
+    if let Some(id) = context_id {
+        params["uniqueContextId"] = id.into();
+    }
+    let result = session
+        .send_with_timeout("Runtime.evaluate", Some(params), limit)
+        .await?;
+    if let Some(exception) = result.get("exceptionDetails") {
+        let msg = exception
+            .pointer("/exception/description")
+            .or_else(|| exception.pointer("/text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("JS exception");
+        anyhow::bail!("{msg}");
+    }
+    Ok(result.get("result").cloned().unwrap_or(Value::Null))
+}
+
 /// Whether a CDP target belongs to the given browser context. An isolated
 /// `--context` matches its own created id; the default (`None`) matches every
 /// target NOT in a created context (the `created` ids come from
@@ -2421,11 +2443,11 @@ async fn fetch_main_frame_id(page: &CdpSession) -> Result<String> {
 ///
 /// Chrome runs a registered script in a later document only while the session's
 /// Page domain is enabled; otherwise the document gets the bridge's world empty.
-/// The domain is therefore enabled here, within `PROBE`, so a renderer that does
-/// not answer costs no more than that.
-async fn install_document_scripts(session: &CdpSession) -> Result<()> {
+/// The domain is therefore enabled here, and `limit` bounds that first call: a
+/// renderer that answers it answers the rest.
+async fn install_document_scripts(session: &CdpSession, limit: std::time::Duration) -> Result<()> {
     session
-        .send_with_timeout("Page.enable", None, PROBE)
+        .send_with_timeout("Page.enable", None, limit)
         .await?;
     install_bridge_world(session).await?;
     state::install_dialog_handler(session).await
@@ -2483,7 +2505,7 @@ async fn prime_page(
         bridge_contexts.clone(),
     );
     page.track(listener);
-    install_document_scripts(page).await?;
+    install_document_scripts(page, PROBE).await?;
     let main_frame_id = fetch_main_frame_id(page).await?;
     reemit_execution_contexts(page).await;
     Ok((frame_contexts, bridge_contexts, main_frame_id))

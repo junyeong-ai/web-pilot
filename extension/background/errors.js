@@ -10,7 +10,17 @@ const otherErr = (msg) => err("Other", msg);
 // collapsing every exception to Other (exit 1).
 const exceptionErr = (e) =>
   e?.code ? err(e.code, e.message || String(e), e.data) : otherErr(e?.message || String(e));
+// The exception `exceptionErr` turns back into `error`.
+function thrown({ code, message, ...data }) {
+  return Object.assign(new Error(message), { code, data });
+}
 const timeoutErr = (kind, elapsed_ms) => err("Timeout", `${kind} timed out`, { kind, elapsed_ms });
+// A frame that does not answer is not gone (headless `held_frame`). The main frame
+// holds its whole tab.
+const heldFrameErr = (tabId, frameId, elapsed_ms) =>
+  frameId === 0
+    ? err("TabUnresponsive", `Tab ${tabId} is not responding`, { tab_id: String(tabId) })
+    : timeoutErr(`frame ${frameId}, held by an unfinished script or dialog,`, elapsed_ms);
 const noPageErr = () => err("NoPage", "No web page open");
 
 function topErr(error) {
@@ -41,4 +51,4 @@ function lineSafeClip(s) {
   return safe.length > 200 ? safe.slice(0, 200).join("") + "…" : safe.join("");
 }
 
-export { err, exceptionErr, lineSafeClip, noPageErr, otherErr, timeoutErr, topErr };
+export { err, exceptionErr, heldFrameErr, lineSafeClip, noPageErr, otherErr, thrown, timeoutErr, topErr };

@@ -44,7 +44,7 @@ chrome.webNavigation.onCommitted.addListener(async (details) => {
     return;
   }
   if (details.tabId !== activeTabId) return;
-  await installDialogHandler(details.tabId, { frameIds: [details.frameId] });
+  await installDialogHandler(details.tabId, [details]);
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

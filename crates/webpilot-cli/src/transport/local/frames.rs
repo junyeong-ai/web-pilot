@@ -16,12 +16,18 @@
 //! known context names — and live as long as the page binding. A dialog a
 //! remote frame raises still reaches the page's session, whose responder
 //! answers it.
+//!
+//! A script that never finishes holds a remote frame's renderer while the page
+//! goes on. A command that asks every frame something, without needing that one,
+//! asks through [`RemoteFrame::exchange`], which waits for it only once.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{Value, json};
+use tokio::task::AbortHandle;
 use webpilot::WebPilotError;
 use webpilot::types::FrameInfo;
 
@@ -47,14 +53,66 @@ pub(crate) struct FrameContext {
 
 /// A cross-site iframe rendered in a process of its own.
 pub(crate) struct RemoteFrame {
-    session: CdpSession,
+    session: Arc<CdpSession>,
     /// The host of the document that holds this frame's `<iframe>`.
     parent: Host,
+    /// The exchanges its renderer has not finished answering.
+    unfinished: std::sync::Mutex<Vec<AbortHandle>>,
 }
 
+/// The limit of a send inside [`RemoteFrame::exchange`]: it ends with the answer
+/// or with the session, so a frame that answers late is still heard.
+pub(super) const UNTIL_ANSWERED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 impl RemoteFrame {
-    pub(super) async fn reemit_execution_contexts(&self) {
-        super::reemit_execution_contexts(&self.session).await;
+    fn new(session: CdpSession, parent: Host) -> Self {
+        Self {
+            session: Arc::new(session),
+            parent,
+            unfinished: std::sync::Mutex::default(),
+        }
+    }
+
+    pub(super) fn session(&self) -> Arc<CdpSession> {
+        self.session.clone()
+    }
+
+    /// Whether the renderer still owes the answer to an earlier exchange. A frame
+    /// has one exchange at a time, so one still unfinished outlasted its wait.
+    pub(super) fn is_held(&self) -> bool {
+        let mut unfinished = self.unfinished.lock().expect("exchange list lock");
+        unfinished.retain(|exchange| !exchange.is_finished());
+        !unfinished.is_empty()
+    }
+
+    /// Run `work` on this frame's session and return its result, or `None` when
+    /// the renderer does not answer within `PROBE` — at once when it is already
+    /// held. The work goes on either way, so what it sends reaches the renderer,
+    /// in order, once it is free.
+    pub(super) async fn exchange<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        let held = self.is_held();
+        let task = tokio::spawn(work);
+        self.unfinished
+            .lock()
+            .expect("exchange list lock")
+            .push(task.abort_handle());
+        if held {
+            return None;
+        }
+        tokio::time::timeout(super::PROBE, task).await.ok()?.ok()
+    }
+}
+
+impl Drop for RemoteFrame {
+    /// An unfinished exchange keeps the session attached, so it ends with the
+    /// binding that started it.
+    fn drop(&mut self) {
+        for exchange in self.unfinished.get_mut().expect("exchange list lock") {
+            exchange.abort();
+        }
     }
 }
 
@@ -62,6 +120,31 @@ impl RemoteFrame {
 pub(super) struct HostedFrame {
     pub(super) info: FrameInfo,
     pub(super) owner_host: Host,
+    /// The frame's renderer does not answer: it is listed from the browser's
+    /// record of it, without its name or the frames its own process renders.
+    pub(super) held: bool,
+}
+
+/// Whether `forest` shows that frame `id` is gone; a held frame may have it below.
+pub(super) fn rules_out(forest: &[HostedFrame], id: &str) -> bool {
+    !forest.iter().any(|f| f.held || f.info.frame_id == id)
+}
+
+/// The failure of a command that needs frame `id` while it, or a frame it may be
+/// below, does not answer.
+pub(super) fn held_frame(id: &str) -> WebPilotError {
+    WebPilotError::Timeout {
+        kind: format!("frame {id}, held by an unfinished script or dialog,"),
+        elapsed_ms: super::PROBE.as_millis() as u64,
+    }
+}
+
+/// A remote frame as the browser's target list names it.
+struct ListedRemote {
+    id: String,
+    url: String,
+    parent_frame_id: Option<String>,
+    frame: Arc<RemoteFrame>,
 }
 
 /// The `<iframe>` of a remote frame, seen from the document that holds it.
@@ -130,35 +213,71 @@ impl LocalTransport {
         if let Some(root) = tree.get("frameTree") {
             collect_hosted(root, &Host::Page, &Host::Page, 0, &mut frames);
         }
-        for (id, remote) in self.sync_remote_frames().await? {
-            // A frame that went away since the target list was read lists nothing.
-            let Ok(tree) = remote.session.send("Page.getFrameTree", None).await else {
-                continue;
-            };
-            if let Some(root) = tree.get("frameTree") {
-                collect_hosted(root, &Host::Remote(id), &remote.parent, 0, &mut frames);
+        let read = self
+            .sync_remote_frames()
+            .await?
+            .into_iter()
+            .map(|remote| async {
+                let tree = if remote.frame.is_held() {
+                    None
+                } else {
+                    let session = remote.frame.session();
+                    remote
+                        .frame
+                        .exchange(async move {
+                            session
+                                .send_with_timeout("Page.getFrameTree", None, UNTIL_ANSWERED)
+                                .await
+                        })
+                        .await
+                };
+                (remote, tree)
+            });
+        for (remote, tree) in futures_util::future::join_all(read).await {
+            match tree {
+                Some(Ok(tree)) => {
+                    if let Some(root) = tree.get("frameTree") {
+                        let parent = &remote.frame.parent;
+                        collect_hosted(root, &Host::Remote(remote.id), parent, 0, &mut frames);
+                    }
+                }
+                // A frame that went away since the target list was read.
+                Some(Err(_)) => {}
+                None => frames.push(HostedFrame {
+                    info: FrameInfo {
+                        frame_id: remote.id,
+                        url: remote.url,
+                        name: None,
+                        parent_frame_id: remote.parent_frame_id,
+                        is_main: false,
+                    },
+                    owner_host: remote.frame.parent.clone(),
+                    held: true,
+                }),
             }
         }
         Ok(in_tree_order(frames))
     }
 
     /// Attach each remote frame below the bound page that the binding does not
-    /// hold yet, and drop the ones that went away; returns those held. Chrome's
+    /// hold yet, and drop the ones that went away; returns the rest. Chrome's
     /// target list decides: an `iframe` target belongs to this page when its
     /// chain of parent targets reaches the page.
-    pub(super) async fn sync_remote_frames(&self) -> Result<Vec<(String, Arc<RemoteFrame>)>> {
+    async fn sync_remote_frames(&self) -> Result<Vec<ListedRemote>> {
         let targets = self.browser.get_targets().await?;
-        let parents: HashMap<&str, &str> = targets
+        let text =
+            |target: &Value, key: &str| target.get(key).and_then(Value::as_str).map(str::to_owned);
+        let listed: HashMap<String, (String, &Value)> = targets
             .iter()
             .filter(|t| t.get("type").and_then(Value::as_str) == Some("iframe"))
-            .filter_map(|t| Some((t.get("targetId")?.as_str()?, t.get("parentId")?.as_str()?)))
+            .filter_map(|t| Some((text(t, "targetId")?, (text(t, "parentId")?, t))))
             .collect();
         let below_page = |id: &str| {
             let mut current = id;
             for _ in 0..=MAX_FRAME_DEPTH {
-                match parents.get(current) {
-                    Some(&parent) if parent == self.target_id => return true,
-                    Some(&parent) => current = parent,
+                match listed.get(current) {
+                    Some((parent, _)) if *parent == self.target_id => return true,
+                    Some((parent, _)) => current = parent,
                     None => return false,
                 }
             }
@@ -175,30 +294,57 @@ impl LocalTransport {
             remotes.remove(id);
             self.forget_host_contexts(&Host::Remote(id.clone())).await;
         }
-        for (&id, &parent) in &parents {
+        let mut attached = Vec::new();
+        for (id, (parent, _)) in &listed {
             if remotes.contains_key(id) || !below_page(id) {
                 continue;
             }
-            let parent = if parent == self.target_id {
+            let parent = if *parent == self.target_id {
                 Host::Page
             } else {
-                Host::Remote(parent.to_owned())
+                Host::Remote(parent.clone())
             };
             // A frame that went away between the list and the attach has nothing
             // to attach to.
             if let Ok(frame) = self.attach_remote_frame(id, parent).await {
-                remotes.insert(id.to_owned(), Arc::new(frame));
+                let frame = Arc::new(frame);
+                remotes.insert(id.clone(), frame.clone());
+                attached.push((id, frame));
+            }
+        }
+        let prepared = attached.iter().map(|(id, frame)| async move {
+            let session = frame.session();
+            let prepared = frame
+                .exchange(async move {
+                    super::install_document_scripts(&session, UNTIL_ANSWERED).await?;
+                    super::reemit_execution_contexts(&session).await;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await;
+            (id, prepared)
+        });
+        for (id, prepared) in futures_util::future::join_all(prepared).await {
+            if let Some(Err(_)) = prepared {
+                remotes.remove(*id);
             }
         }
         Ok(remotes
             .iter()
-            .map(|(id, frame)| (id.clone(), frame.clone()))
+            .filter_map(|(id, frame)| {
+                let (_, target) = listed.get(id)?;
+                Some(ListedRemote {
+                    id: id.clone(),
+                    url: text(target, "url").unwrap_or_default(),
+                    parent_frame_id: text(target, "parentFrameId"),
+                    frame: frame.clone(),
+                })
+            })
             .collect())
     }
 
-    /// Attach to remote frame `id` and prime it as the page is primed: its
-    /// contexts feed the shared maps under its own host, and its documents get
-    /// the bridge world and the dialog handler.
+    /// Attach to remote frame `id`, its contexts feeding the shared maps under
+    /// its own host. `sync_remote_frames` then sets its documents up as the
+    /// page's are.
     async fn attach_remote_frame(&self, id: &str, parent: Host) -> Result<RemoteFrame> {
         let mut session = self.browser.attach(id).await?;
         let listener = super::spawn_frame_context_listener(
@@ -208,9 +354,78 @@ impl LocalTransport {
             self.bridge_contexts.clone(),
         );
         session.track(listener);
-        super::install_document_scripts(&session).await?;
-        super::reemit_execution_contexts(&session).await;
-        Ok(RemoteFrame { session, parent })
+        Ok(RemoteFrame::new(session, parent))
+    }
+
+    /// The remote frames the binding holds whose renderer does not answer.
+    pub(super) async fn held_hosts(&self) -> Vec<Host> {
+        self.remote_frames
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, frame)| frame.is_held())
+            .map(|(id, _)| Host::Remote(id.clone()))
+            .collect()
+    }
+
+    /// Evaluate `expression` in every document the page holds and pass each value
+    /// to `on_value`, late ones of a held frame included. `skip_held` leaves out a
+    /// frame already known to be held.
+    pub(super) async fn eval_in_every_document(
+        &self,
+        expression: &str,
+        skip_held: bool,
+        on_value: impl Fn(Value) + Clone + Send + 'static,
+    ) {
+        let contexts: Vec<FrameContext> =
+            self.frame_contexts.lock().await.values().cloned().collect();
+        let (own, remote): (Vec<_>, Vec<_>) =
+            contexts.into_iter().partition(|c| c.host == Host::Page);
+        for context in &own {
+            if let Ok(value) = self.eval_in_context(expression, Some(context), true).await {
+                on_value(value);
+            }
+        }
+        let remotes: Vec<(Host, Arc<RemoteFrame>)> = self
+            .remote_frames
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, frame)| !(skip_held && frame.is_held()))
+            .map(|(id, frame)| (Host::Remote(id.clone()), frame.clone()))
+            .collect();
+        let evaluations = remotes.iter().map(|(host, frame)| {
+            let ids: Vec<String> = remote
+                .iter()
+                .filter(|c| c.host == *host)
+                .map(|c| c.unique_id.clone())
+                .collect();
+            let (session, expression) = (frame.session(), expression.to_owned());
+            let on_value = on_value.clone();
+            async move {
+                if ids.is_empty() {
+                    return;
+                }
+                frame
+                    .exchange(async move {
+                        for id in ids {
+                            let value = super::evaluate(
+                                &session,
+                                &expression,
+                                Some(&id),
+                                true,
+                                UNTIL_ANSWERED,
+                            )
+                            .await;
+                            if let Ok(value) = value {
+                                on_value(value);
+                            }
+                        }
+                    })
+                    .await;
+            }
+        });
+        futures_util::future::join_all(evaluations).await;
     }
 
     /// Drop every known context `host` reached.
@@ -320,6 +535,7 @@ fn collect_hosted(
             } else {
                 host.clone()
             },
+            held: false,
         });
     }
     for child in node
@@ -374,6 +590,7 @@ mod tests {
                 is_main: parent.is_none(),
             },
             owner_host: Host::Page,
+            held: false,
         }
     }
 

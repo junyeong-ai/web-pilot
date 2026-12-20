@@ -383,12 +383,7 @@ impl LocalTransport {
     // ── Frames ───────────────────────────────────────────────────────────
 
     pub(super) async fn do_frame_list(&self) -> Result<ResponseData> {
-        let frames: Vec<FrameInfo> = self
-            .frame_forest()
-            .await?
-            .into_iter()
-            .map(|f| f.info)
-            .collect();
+        let forest = self.frame_forest().await?;
         let mut active_frame_id = self.active_frame_id.lock().await.clone();
         // A persisted active-frame id can outlive its frame — a prior process
         // switched into it, then the page dropped it. `frame list` is the recovery
@@ -397,13 +392,13 @@ impl LocalTransport {
         // retargeted. Mirrors browser `handleFrameList`; the open-time restore
         // deliberately keeps a vanished id so a scoped command FrameNotFounds first.
         if let Some(fid) = &active_frame_id
-            && !frames.iter().any(|f| &f.frame_id == fid)
+            && super::frames::rules_out(&forest, fid)
         {
             self.clear_active_frame().await;
             active_frame_id = None;
         }
         Ok(ResponseData::Frames {
-            frames,
+            frames: forest.into_iter().map(|f| f.info).collect(),
             active_frame_id,
         })
     }
@@ -422,12 +417,7 @@ impl LocalTransport {
             });
         }
 
-        let all: Vec<FrameInfo> = self
-            .frame_forest()
-            .await?
-            .into_iter()
-            .map(|f| f.info)
-            .collect();
+        let forest = self.frame_forest().await?;
 
         // Only HTTP(S) subframes are switch targets — the same scheme filter
         // browser mode applies and the same one `count_http_subframes` uses to
@@ -435,10 +425,15 @@ impl LocalTransport {
         // matches the set it is told about, and headless and browser agree:
         // a named `about:blank` / `srcdoc` / `data:` / `file:` iframe is not a
         // frame-switch target in either mode.
-        let candidates: Vec<&FrameInfo> = all
-            .iter()
-            .filter(|f| !f.is_main && f.url.starts_with("http"))
-            .collect();
+        let subframes = || {
+            forest
+                .iter()
+                .filter(|f| !f.info.is_main && f.info.url.starts_with("http"))
+        };
+        // A held frame gives neither its name nor an answer to a predicate.
+        let candidates: Vec<&FrameInfo> =
+            subframes().filter(|f| !f.held).map(|f| &f.info).collect();
+        let held: Vec<&FrameInfo> = subframes().filter(|f| f.held).map(|f| &f.info).collect();
 
         let matched: Option<&FrameInfo> = match &selector {
             FrameSelector::Main => unreachable!("handled above"),
@@ -462,6 +457,7 @@ impl LocalTransport {
             FrameSelector::Url { pattern } => {
                 let hits: Vec<&FrameInfo> = candidates
                     .iter()
+                    .chain(&held)
                     .copied()
                     .filter(|f| webpilot::url_glob::matches(pattern, &f.url))
                     .collect();
@@ -549,6 +545,22 @@ impl LocalTransport {
                 matches.pop().copied()
             }
         };
+
+        // The frame meant is held, or may be one that could not be asked.
+        let held = match (&selector, matched) {
+            (_, Some(frame)) => held.into_iter().find(|f| f.frame_id == frame.frame_id),
+            (FrameSelector::Url { .. }, None) => None,
+            (_, None) => held.into_iter().next(),
+        };
+        if let Some(frame) = held {
+            return Ok(ResponseData::FrameSwitched {
+                success: false,
+                frame_id: None,
+                name: None,
+                url: None,
+                error: Some(super::frames::held_frame(&frame.frame_id)),
+            });
+        }
 
         match matched {
             Some(frame) => {

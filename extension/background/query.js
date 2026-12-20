@@ -1,11 +1,12 @@
 // Page queries: eval (debugger-routed, CSP-immune), wait, dom get/set, fetch.
 // Mirrors transport/local/query.rs.
 
-import { err, exceptionErr, lineSafeClip, noPageErr, otherErr, timeoutErr } from "./errors.js";
+import { err, exceptionErr, heldFrameErr, lineSafeClip, noPageErr, otherErr, thrown, timeoutErr } from "./errors.js";
 import { PROBE_MS, activeFrameId, activeTabId, navigationTimeoutMs, observedDocument, resolveActiveTab, resolveTabForRead, sleep } from "./session.js";
 import { probeReadyState } from "./navigation.js";
 import { cdpSend, cdpSendEffect, cdpEnableRuntime, cdpReemitContexts, isStaleContext, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, sendToContent, sendToContentOnce } from "./content.js";
+import { inject } from "./inject.js";
 
 // ── Eval ───────────────────────────────────────────────────────────────────
 
@@ -53,13 +54,14 @@ async function resolveFrameWorld(tid, tabId, frameId, world) {
     // Toggle the domain so existing contexts re-announce into our listener.
     await cdpReemitContexts(tid);
     try {
-      await chrome.scripting.executeScript({
+      await inject({
         target: { tabId, frameIds: [frameId] },
         world,
         func: (k, n) => { window[k] = n; },
         args: [key, nonce],
-      });
-    } catch {
+      }, PROBE_MS);
+    } catch (e) {
+      if (e.code === "Timeout") throw thrown(heldFrameErr(tabId, frameId, PROBE_MS));
       // The frame was removed (or its world is unreachable) before we could
       // stamp it — surface as FrameNotFound (null → handleEval), matching the
       // headless boundary, rather than letting the raw scripting error escape
@@ -73,10 +75,10 @@ async function resolveFrameWorld(tid, tabId, frameId, world) {
     const probed = new Set();
     while (Date.now() < deadline) {
       // A child attached since the last pass attaches its own children and
-      // announces its contexts.
+      // announces its contexts. It is not waited for: it may be held.
       for (const sessionId of attached.splice(0)) {
-        await cdpSend(tid, "Target.setAutoAttach", AUTO_ATTACH, sessionId).catch(() => {});
-        await cdpEnableRuntime(tid, sessionId).catch(() => {});
+        cdpSend(tid, "Target.setAutoAttach", AUTO_ATTACH, sessionId).catch(() => {});
+        cdpEnableRuntime(tid, sessionId).catch(() => {});
       }
       const matches = [];
       for (const { context: c, sessionId } of contexts) {
@@ -89,7 +91,7 @@ async function resolveFrameWorld(tid, tabId, frameId, world) {
           expression: `window[${JSON.stringify(key)}]`,
           uniqueContextId: c.uniqueId,
           returnByValue: true,
-        }, sessionId).catch(() => null);
+        }, sessionId, deadline - Date.now()).catch(() => null);
         // Return the uniqueContextId, not the reusable integer id: it stays
         // valid across a renderer swap and can never resolve to a different
         // context that reused the integer.
@@ -109,7 +111,7 @@ async function resolveFrameWorld(tid, tabId, frameId, world) {
     return null;
   } finally {
     chrome.debugger.onEvent.removeListener(onEvent);
-    chrome.scripting.executeScript({
+    inject({
       target: { tabId, frameIds: [frameId] },
       world,
       func: (k) => { delete window[k]; },
@@ -170,32 +172,6 @@ async function nodeAt(tid, sessionId, x, y) {
 // Debugger-routed evaluation is not subject to the page's CSP, so a hardened
 // page (`script-src 'self'`) keeps full eval in any frame — headless parity.
 // Requires Runtime enabled on the session.
-// Sentinel that distinguishes "the eval deadline fired" from any real evaluate
-// result (a CDP response is always an object, never this symbol).
-const EVAL_DEADLINE_REACHED = Symbol("eval-deadline-reached");
-
-// Run a `Runtime.evaluate` that AWAITS a page promise, bounded by the navigation
-// deadline. A page promise that never settles (a hung `fetch()`, a bare
-// `new Promise(()=>{})`) would otherwise hang inside `withCdp` forever — wedging
-// the per-tab CDP lock and, through the global command queue, every later
-// command. On deadline `withCdp` returns normally, so its `finally` detaches and
-// frees the lock. Already executed effects and scheduled page work are not
-// rolled back; late settlement is ignored. Headless bounds the identical evaluate via
-// `send_with_timeout(cdp_send)`. Only an awaitPromise evaluate needs this — every
-// other cdpSend settles promptly. Returns the CDP response, or the deadline
-// sentinel.
-async function evaluateAwaitingPromise(tid, params, operation = "eval", sessionId) {
-  const evalCall = cdpSendEffect(tid, "Runtime.evaluate", params, operation, sessionId);
-  evalCall.catch(() => {});
-  let timer;
-  return Promise.race([
-    evalCall,
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve(EVAL_DEADLINE_REACHED), navigationTimeoutMs());
-    }),
-  ]).finally(() => clearTimeout(timer));
-}
-
 // `frame` is a resolved frame world (`resolveFrameWorld`), or undefined for the
 // tab's default context.
 async function cdpEval(tid, code, frame) {
@@ -209,15 +185,12 @@ async function cdpEval(tid, code, frame) {
     persistScript: false,
   });
   const form = compiled.exceptionDetails ? code : `(()=>(${code}))()`;
-  const ev = await evaluateAwaitingPromise(tid, {
+  const ev = await cdpSendEffect(tid, "Runtime.evaluate", {
     expression: form,
     returnByValue: true,
     awaitPromise: true,
     ...(frame ? { uniqueContextId: frame.contextId } : {}),
-  }, "eval", frame?.sessionId);
-  if (ev === EVAL_DEADLINE_REACHED) {
-    return { success: false, error: err("OutcomeUnknown", "Eval outcome is unknown; observe before retrying", { operation: "eval", reason: `response deadline reached after ${navigationTimeoutMs()}ms` }) };
-  }
+  }, "eval", frame?.sessionId, navigationTimeoutMs());
   if (ev.exceptionDetails) {
     const msg = ev.exceptionDetails.exception?.description || ev.exceptionDetails.text || "JS exception";
     return { success: false, error: otherErr(msg) };
@@ -537,15 +510,9 @@ async function handleFetch(command) {
   try {
     const r = await withCdp(tab.id, async (tid) => {
       const code = fetchExpression(command);
-      const ev = await evaluateAwaitingPromise(tid, {
+      const ev = await cdpSendEffect(tid, "Runtime.evaluate", {
         expression: code, awaitPromise: true, returnByValue: true,
-      }, "fetch");
-      // A `fetch()` to a host that accepts the connection but never responds
-      // (or a body stream that never ends) would otherwise hang this evaluate
-      // inside `withCdp` forever, wedging the tab's CDP queue. Bounded like
-      // `eval`: the deadline leaves execution unconfirmed and the detach frees the
-      // lock. Headless bounds the identical evaluate at the cdp_send timeout.
-      if (ev === EVAL_DEADLINE_REACHED) return { __timeout: true };
+      }, "fetch", undefined, navigationTimeoutMs());
       // The IIFE catches a rejected fetch itself and returns `{ neterror }`, so
       // a surfacing eval exception here is an UNEXPECTED engine-level failure
       // (not the request failing) — raise it rather than returning `undefined`
@@ -560,13 +527,6 @@ async function handleFetch(command) {
       }
       return ev.result?.value;
     });
-    if (r?.__timeout) {
-      return {
-        type: "FetchResult",
-        success: false,
-        error: err("OutcomeUnknown", "Fetch outcome is unknown; observe before retrying", { operation: "fetch", reason: `response deadline reached after ${navigationTimeoutMs()}ms` }),
-      };
-    }
     // A network-level failure (refused/unresolved host, blocked request, CORS
     // denial) caught inside the IIFE. Surface the browser's opaque reason
     // sanitized — never the raw V8 message-with-stack — and keep it the same
