@@ -152,7 +152,7 @@ impl LocalTransport {
     /// (a genuinely dead Chrome stays ConnectionLost; a removed iframe on a
     /// living tab stays FrameNotFound). The browser-mode twin is
     /// `frameVanishedError`'s tab-first split.
-    async fn reclassify_if_tab_gone(&self, err: WebPilotError) -> WebPilotError {
+    pub(super) async fn reclassify_if_tab_gone(&self, err: WebPilotError) -> WebPilotError {
         if matches!(
             err,
             WebPilotError::ConnectionLost { .. } | WebPilotError::FrameNotFound { .. }

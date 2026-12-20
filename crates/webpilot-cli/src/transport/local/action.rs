@@ -375,7 +375,8 @@ impl LocalTransport {
         //      active-frame settle below), or a top-frame pushState that left the
         //      iframe intact. A same-document URL change is not a new document, so
         //      resetting on `url_changed` here would wrongly drop a live frame.
-        let frame_vanished = !self.active_frame_still_present().await;
+        let frame_vanished =
+            self.active_frame_id.lock().await.is_some() && !self.holds_scoped_frame().await;
         if frame_vanished {
             self.clear_active_frame().await;
         }

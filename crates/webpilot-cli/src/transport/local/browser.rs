@@ -486,27 +486,19 @@ impl LocalTransport {
                 let candidate_ids: Vec<String> =
                     candidates.iter().map(|f| f.frame_id.clone()).collect();
                 self.settle_frame_contexts(&candidate_ids).await;
-                // Resolve every candidate's context CONCURRENTLY under one
-                // shared PROBE budget. `settle` already waited 500ms best-effort;
-                // a still-missing candidate is a frame churning slower than that
-                // budget (live — its context WILL land) or one that has no
-                // document to evaluate in. Waiting per-candidate SERIALLY would
-                // pay PROBE (2s) for EACH missing one — a page with many frames
-                // would stall N×2s. Racing them together bounds the whole resolve
-                // at one PROBE: a live-but-slow frame is judged rather than
-                // silently missed (a false-negative `FrameNotFound`), one with no
-                // context still times out to a clean skip (treated like a
-                // non-match).
-                let resolved: Vec<_> =
-                    futures_util::future::join_all(candidates.iter().map(|f| async move {
-                        self.await_context(&self.frame_contexts, &f.frame_id)
-                            .await
-                            .ok()
-                            .map(|cid| (f, cid))
-                    }))
-                    .await
-                    .into_iter()
-                    .flatten()
+                // Resolve every candidate under one wait. `settle` already waited
+                // 500ms best-effort; a still-missing candidate is a frame churning
+                // slower than that budget (live — its context WILL land) or one
+                // that has no document to evaluate in. Waiting for all of them
+                // together judges a live-but-slow frame rather than silently
+                // missing it (a false-negative `FrameNotFound`); one with no
+                // context is skipped, like a non-match.
+                let ids: Vec<&str> = candidate_ids.iter().map(String::as_str).collect();
+                let contexts = self.await_contexts(&self.frame_contexts, &ids).await;
+                let resolved: Vec<_> = candidates
+                    .iter()
+                    .zip(contexts)
+                    .filter_map(|(f, context)| Some((f, context?)))
                     .collect();
                 let mut matches: Vec<&_> = Vec::new();
                 let mut predicate_error = None;

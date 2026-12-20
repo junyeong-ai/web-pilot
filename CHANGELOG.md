@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A headless page no longer stops drawing while another `--context` has a page
   open. Chrome 159 hid a page whose window another context's window covered, and
   a click on it took 5 seconds.
+- A headless command no longer waits for a frame or a tab that is gone. With an
+  iframe selected, a click on a `target="_top"` link took 4 seconds and any
+  command after the iframe was removed took 2; a click that closes its own
+  popup took 19 and reported the URL of another tab as `url_changed`.
 
 ## [0.15.2] - 2026-11-28
 

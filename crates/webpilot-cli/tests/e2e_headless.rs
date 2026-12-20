@@ -1702,10 +1702,13 @@ fn headless_behavioral_flow() {
     //         never a current-frame nav. Pre-fix the iframe-scoped hint mis-classed
     //         it (`navigates:false`, `frame_navigates:true`), so the click returned
     //         success with no `url_changed` and waited the wrong frame. The click
-    //         must land the TOP on /second.
+    //         must land the TOP on /second. It also destroys the frame the command
+    //         is scoped to, and a frame that is gone must not be waited for.
     let top_cap = fx.run(&["capture", "--include", "dom"]);
     let topnav_idx = index_of(&top_cap, "topnav");
+    let started = std::time::Instant::now();
     let topnav_click = fx.run(&["action", "click", &topnav_idx]);
+    let topnav_elapsed = started.elapsed();
     assert_eq!(
         code(&topnav_click),
         0,
@@ -1721,6 +1724,10 @@ fn headless_behavioral_flow() {
         "a _top link clicked inside a switched iframe must navigate the TOP frame \
          and report url_changed=/second, not settle the active frame: {}",
         stdout(&topnav_click)
+    );
+    assert!(
+        topnav_elapsed < std::time::Duration::from_secs(3),
+        "a click that destroys its own frame must not wait for that frame, took {topnav_elapsed:?}"
     );
     // Restore: the _top nav left the top on /second with no iframe — return to base
     // and re-enter /frame so the iframe-internal nav test below runs in context.
@@ -2545,6 +2552,43 @@ fn headless_behavioral_flow() {
          capture a log emitted in the new document (open re-applies armed monitors)"
     );
     // Restore the working page for the steps below.
+    assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
+
+    // 4-close. A click can close its own tab, as an OAuth popup's "Allow" does.
+    //     The page is gone, so nothing is left to settle, and the tab that
+    //     survives is not where the click led.
+    let cap = fx.run(&["capture", "--include", "dom"]);
+    assert_eq!(
+        code(&fx.run(&["action", "click", &index_of(&cap, "pop")])),
+        0
+    );
+    assert_eq!(
+        code(&fx.run(&[
+            "eval",
+            "document.body.innerHTML = '<button id=selfclose onclick=\"window.close()\">Allow</button>'",
+        ])),
+        0
+    );
+    let cap = fx.run(&["capture", "--include", "dom"]);
+    let started = std::time::Instant::now();
+    let closed = fx.run(&["action", "click", &index_of(&cap, "selfclose")]);
+    let closed_elapsed = started.elapsed();
+    assert_eq!(code(&closed), 0, "self-closing click: {}", stdout(&closed));
+    let closed_json: serde_json::Value = serde_json::from_str(&stdout(&closed)).expect("json");
+    assert!(
+        closed_json["url_changed"].is_null(),
+        "a closed tab went nowhere; another tab's URL is not its destination: {}",
+        stdout(&closed)
+    );
+    assert!(
+        closed_elapsed < std::time::Duration::from_secs(3),
+        "a click that closes its tab must not wait for the page, took {closed_elapsed:?}"
+    );
+    assert_eq!(
+        code(&fx.run(&["eval", "1"])),
+        4,
+        "the next page command must report the closed tab"
+    );
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
 
     // 4. A click-opened tab (`rel=noopener`, so correlation cannot rely on

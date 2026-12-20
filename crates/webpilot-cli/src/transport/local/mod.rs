@@ -306,34 +306,95 @@ impl LocalTransport {
     /// typed `FrameNotFound` if it never appears rather than silently routing a
     /// bridge call into the page's main world.
     async fn bridge_context_id(&self) -> Result<FrameContext> {
-        let active = self.active_frame_id.lock().await.clone();
-        let fid = active.unwrap_or_else(|| self.main_frame_id.clone());
+        let fid = self.scoped_frame().await;
         self.await_context(&self.bridge_contexts, &fid).await
     }
 
-    /// Poll `map` for frame `fid`'s context until it appears or `PROBE` elapses —
-    /// the contexts populate asynchronously as the listeners observe
-    /// `executionContextCreated`, so a just-navigated frame may not be mapped the
-    /// instant a command fires. A subframe no known context names may render in
-    /// a process of its own that this process has not attached yet, so the
-    /// remote frames are brought in first.
+    /// The frame commands act in: the switched one, else the main frame.
+    async fn scoped_frame(&self) -> String {
+        let active = self.active_frame_id.lock().await.clone();
+        active.unwrap_or_else(|| self.main_frame_id.clone())
+    }
+
+    /// Frame `fid`'s context, as [`Self::await_contexts`] resolves it, or the
+    /// typed reason it has none.
     async fn await_context(&self, map: &ContextMap, fid: &str) -> Result<FrameContext> {
-        if fid != self.main_frame_id && !map.lock().await.contains_key(fid) {
-            self.sync_remote_frames().await?;
+        if let Some(context) = self.await_contexts(map, &[fid]).await.pop().flatten() {
+            return Ok(context);
         }
-        let deadline = std::time::Instant::now() + PROBE;
+        let missing = if self.page.is_alive() {
+            WebPilotError::FrameNotFound {
+                selector: format!("frame {fid}"),
+            }
+        } else {
+            WebPilotError::ConnectionLost {
+                detail: format!("CDP session detached before frame {fid} could be reached"),
+            }
+        };
+        Err(self.reclassify_if_tab_gone(missing).await.into())
+    }
+
+    /// The context `map` holds for each of `fids`, in order. The contexts
+    /// populate asynchronously as the listeners observe
+    /// `executionContextCreated`, so a just-navigated frame may not be mapped the
+    /// instant a command fires: one still missing is polled for, up to `PROBE`,
+    /// while the page holds its frame. A frame that is gone gets no context, so
+    /// it is not waited for. Looking for a frame also attaches the remote frames,
+    /// whose contexts no other session announces.
+    pub(super) async fn await_contexts(
+        &self,
+        map: &ContextMap,
+        fids: &[&str],
+    ) -> Vec<Option<FrameContext>> {
+        let deadline = tokio::time::Instant::now() + PROBE;
+        let mut looked = false;
         loop {
-            if let Some(cid) = map.lock().await.get(fid).cloned() {
-                return Ok(cid);
+            let found: Vec<_> = {
+                let map = map.lock().await;
+                fids.iter().map(|fid| map.get(*fid).cloned()).collect()
+            };
+            let missing: Vec<&str> = fids
+                .iter()
+                .zip(&found)
+                .filter_map(|(fid, context)| context.is_none().then_some(*fid))
+                .collect();
+            if missing.is_empty() || tokio::time::Instant::now() >= deadline {
+                return found;
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(WebPilotError::FrameNotFound {
-                    selector: format!("frame {fid}"),
-                }
-                .into());
+            // A busy renderer can hold the frame read; the deadline still ends it.
+            let held = tokio::time::timeout_at(deadline, self.holds_any_frame(&missing)).await;
+            if held == Ok(false) {
+                return found;
             }
-            tokio::time::sleep(webpilot::settings::timeouts().poll_interval).await;
+            // The first look may have attached the frame, and its contexts with it.
+            if std::mem::replace(&mut looked, true) {
+                tokio::time::sleep(webpilot::settings::timeouts().poll_interval).await;
+            }
         }
+    }
+
+    /// Whether the page still holds any of the frames `fids`. The main frame
+    /// lasts as long as the page's session. An unreadable forest counts as
+    /// holding them: an uncertain read never declares a frame gone.
+    async fn holds_any_frame(&self, fids: &[&str]) -> bool {
+        // A frame moving into its parent's process can be missed by one read,
+        // which asks the page before the browser, so two in a row decide.
+        for _ in 0..2 {
+            if !self.page.is_alive() {
+                return false;
+            }
+            if fids.contains(&self.main_frame_id.as_str()) {
+                return true;
+            }
+            match self.frame_forest().await {
+                Ok(forest)
+                    if !forest
+                        .iter()
+                        .any(|f| fids.contains(&f.info.frame_id.as_str())) => {}
+                _ => return true,
+            }
+        }
+        false
     }
 
     /// Force the Runtime to re-emit `executionContextCreated` for every existing
@@ -575,7 +636,7 @@ impl LocalTransport {
         }
         let deadline = std::time::Instant::now() + webpilot::settings::timeouts().navigation;
         loop {
-            if std::time::Instant::now() >= deadline {
+            if std::time::Instant::now() >= deadline || !self.holds_scoped_frame().await {
                 return;
             }
             if let Ok(cid) = self.bridge_context_id().await {
@@ -608,7 +669,7 @@ impl LocalTransport {
     async fn await_live_active_frame_context(&self, before: Option<String>) {
         let deadline = std::time::Instant::now() + webpilot::settings::timeouts().navigation;
         loop {
-            if std::time::Instant::now() >= deadline {
+            if std::time::Instant::now() >= deadline || !self.holds_scoped_frame().await {
                 return;
             }
             if let Ok(cid) = self.bridge_context_id().await
@@ -883,20 +944,15 @@ impl LocalTransport {
         };
         let loader = loader_id.as_deref();
         loop {
-            if let Some((target_id, target_url)) = self.bound_target().await {
-                if target_id != self.target_id {
-                    // The tab being navigated is gone (closed by another process
-                    // mid-navigation) and `bound_target` fell back to an UNRELATED
-                    // sole sibling. A cross-tab id never names this navigation's
-                    // result, so rebinding to it would silently retarget the agent
-                    // — fail loud instead. (A same-tab nav, even cross-process,
-                    // keeps its target id, so the live navigation never trips this.)
+            // An unreadable target list is read again on the next poll.
+            if let Ok(target) = self.bound_target().await {
+                let Some(target_url) = target else {
                     return Err(WebPilotError::NavigationFailed {
                         url: before_url.to_string(),
                         reason: "the tab being navigated was closed".into(),
                     }
                     .into());
-                }
+                };
                 if target_url != before_url {
                     // Cross-site or cross-page navigation: the renderer process
                     // may have swapped, but the flat session is attached to the
@@ -954,11 +1010,10 @@ impl LocalTransport {
                     // load): the main frame stopped without committing, so the
                     // PREVIOUS document is live and capturable — return success on
                     // it, not a 15s spin to a false NavigationFailed.
-                    let moved = if let Some((tid, turl)) = self.bound_target().await {
-                        tid == self.target_id && turl != before_url
-                    } else {
-                        false
-                    };
+                    let moved = matches!(
+                        self.bound_target().await,
+                        Ok(Some(url)) if url != before_url
+                    );
                     if moved {
                         aborted = false;
                         settle_by = deadline;
@@ -1149,57 +1204,30 @@ impl LocalTransport {
         )
     }
 
-    /// Whether the switched-into frame is still in the forest. `true` when no
-    /// frame is active (nothing to lose) or it is still present; `false` only
-    /// when a frame was switched and the document that held it is gone — so the
-    /// caller resets the scope instead of resolving a dead context. An unreadable
-    /// forest returns `true`: don't tear down a live scope on an uncertain read.
-    async fn active_frame_still_present(&self) -> bool {
-        let Some(fid) = self.active_frame_id.lock().await.clone() else {
-            return true;
-        };
-        match self.frame_forest().await {
-            Ok(forest) => forest.iter().any(|f| f.info.frame_id == fid),
-            Err(_) => true,
-        }
+    /// Whether the frame commands act in can still be reached.
+    async fn holds_scoped_frame(&self) -> bool {
+        self.holds_any_frame(&[&self.scoped_frame().await]).await
     }
 
-    /// `(target_id, url)` of the page WebPilot is bound to — the target it just
-    /// navigated, identified by `self.target_id`. If that exact target is gone
-    /// (a swap replaced it), it falls back to the context's page ONLY when that
-    /// page is unique: with several pages, which one is this navigation's result
-    /// is unknowable, so it returns `None` rather than rebind to a sibling tab.
-    async fn bound_target(&self) -> Option<(String, String)> {
-        let targets = self.browser.get_targets().await.ok()?;
-        let exact = targets
+    /// The URL of the page WebPilot is bound to, or `None` when Chrome no longer
+    /// lists it: the tab closed. A navigation keeps its tab's target id, even
+    /// across processes, so no other page can stand in for it.
+    async fn bound_target(&self) -> Result<Option<String>> {
+        let targets = self.browser.get_targets().await?;
+        Ok(targets
             .iter()
-            .find(|t| t.get("targetId").and_then(|v| v.as_str()) == Some(&self.target_id));
-        let pick = match exact {
-            Some(t) => t,
-            None => {
-                // The exact target vanished — fall back to the sole page in our
-                // context. The created-context list is read only here (the fast
-                // path never needs it) and fails closed: a read error means scope
-                // can't be determined, so don't guess a sibling tab.
-                let created = self.browser.get_browser_contexts().await.ok()?;
-                sole_page_in_context(&targets, self.browser_context_id.as_deref(), &created)?
-            }
-        };
-        Some((
-            pick.get("targetId").and_then(|v| v.as_str())?.to_string(),
-            pick.get("url")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
-        ))
+            .find(|t| t.get("targetId").and_then(|v| v.as_str()) == Some(&self.target_id))
+            .map(|t| {
+                t.get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            }))
     }
 
-    /// URL of the bound page target (empty if it can't be read).
+    /// URL of the bound page target (empty if it closed or can't be read).
     pub(super) async fn bound_target_url(&self) -> String {
-        self.bound_target()
-            .await
-            .map(|(_, url)| url)
-            .unwrap_or_default()
+        self.bound_target().await.ok().flatten().unwrap_or_default()
     }
 }
 
@@ -2348,27 +2376,6 @@ pub(super) fn target_in_context(
         Some(id) => target_ctx == Some(id),
         None => target_ctx.is_none_or(|c| !created.iter().any(|x| x == c)),
     }
-}
-
-/// The *sole* page in the browsing context, or `None` when there are zero or
-/// more than one. `bound_target` uses this only as a fallback after its exact
-/// target id has vanished: with exactly one page left it is unambiguously the
-/// navigation's result, but with several there is no way to tell which is — so
-/// it refuses to guess rather than silently rebind to a sibling tab.
-fn sole_page_in_context<'a>(
-    targets: &'a [Value],
-    browser_context_id: Option<&str>,
-    created: &[String],
-) -> Option<&'a Value> {
-    let mut pages = targets.iter().filter(|t| {
-        t.get("type").and_then(|v| v.as_str()) == Some("page")
-            && target_in_context(t, browser_context_id, created)
-    });
-    let only = pages.next()?;
-    if pages.next().is_some() {
-        return None;
-    }
-    Some(only)
 }
 
 pub(super) fn action_success(dom: Option<DomSnapshot>) -> ResponseData {
