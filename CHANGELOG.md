@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `capture --occlusion` help says what the check does: an element is marked when
   another element covers it at a majority of five sampled points. It described
   the single centre-point check that the sampling replaced.
+- A headless page no longer stops drawing while another `--context` has a page
+  open. Chrome 159 hid a page whose window another context's window covered, and
+  a click on it took 5 seconds.
 
 ## [0.15.2] - 2026-11-28
 

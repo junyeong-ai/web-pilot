@@ -314,6 +314,10 @@ pub async fn launch_chrome() -> Result<(u32, String)> {
         // behind a popup its click opened.
         "--disable-renderer-backgrounding",
         "--disable-background-timer-throttling",
+        // Each browser context has a window of its own, and Chrome hides a page whose
+        // window another one covers. A hidden page draws no frame, and Chrome holds a
+        // pointer move for the next frame, so a click there took 5s (measured).
+        "--disable-backgrounding-occluded-windows",
         "--disable-component-update",
         "--disable-default-apps",
         "--disable-popup-blocking",
