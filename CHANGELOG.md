@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.3] - 2026-12-20
+
 ### Changed
 
 - The bundled skill keeps what the CLI does not say itself and opens with the

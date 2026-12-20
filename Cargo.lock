@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "webpilot"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "base64",
  "clap",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "webpilot-cli"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "anyhow",
  "base64",
