@@ -5,567 +5,313 @@
 
 > **[English](README.en.md)** | **한국어**
 
-**AI 에이전트를 위한 Chrome 브라우저 제어 CLI.** 페이지를 읽고(DOM·스크린샷·텍스트), 클릭·입력하고, 네트워크·콘솔을 관찰하고, 세션·쿠키를 다루는 일을 브라우저를 직접 띄우지 않고 한 줄 명령으로 수행합니다. 별도 설정 없이 Chrome이 자동으로 뜹니다.
+**AI 에이전트가 Chrome을 조작하는 CLI이자 MCP 서버입니다.**
+페이지를 번호가 붙은 요소 목록으로 읽고, 그 번호로 클릭하고 입력합니다.
+
+- **바로 시작** — 첫 명령이 Chrome을 띄우고, 다음 명령부터는 같은 Chrome에 다시 연결합니다.
+- **짧은 출력** — HTML 전체 대신 조작할 수 있는 요소만 보여 줍니다.
+- **로그인된 Chrome** — `--browser`를 붙이면 평소 쓰는 Chrome을 SSO 로그인 상태 그대로 조작합니다.
+- **오조작 방지** — 페이지가 바뀌면 예전 번호를 거절하고, 정책으로 동작별 허용과 차단을 정합니다.
+
+[빠른 시작](#빠른-시작) · [모드 선택](#모드-선택) · [명령어](#명령어) · [MCP](#mcp-서버) · [안전 정책](#안전-정책) · [설치와 관리](#설치와-관리) · [설정](#설정) · [문제 해결](#문제-해결)
 
 ---
 
-## 왜 WebPilot인가?
+## 빠른 시작
 
-- **설정 제로** — 첫 명령 한 줄이면 끝. `webpilot capture --include dom --url URL` 하면 Chrome이 알아서 뜹니다.
-- **AI 친화적 출력** — 페이지를 토큰 효율적인 **인덱스 요소 목록**으로 압축해서 보여주고, 의미 기반 검색(`find`)과 가이드가 담긴 타입 에러를 제공합니다.
-- **헤드리스 + SSO** — 기본은 헤드리스. `--browser`를 붙이면 로그인된 **실제 Chrome**(SSO 세션 포함)을 그대로 제어합니다.
-- **세션 유지** — Chrome은 한 번 떠서 계속 살아 있고, 이후 명령은 매번 재접속합니다(기동 비용은 처음 한 번만).
-- **단일 바이너리 · MCP 내장** — CLI / Native Messaging 호스트 / **MCP 서버**(`webpilot mcp`)가 하나의 바이너리에 들어 있고, 셋 다 같은 엔진을 공유합니다.
-
----
-
-## 빠른 시작 — 5분 따라하기
-
-macOS 또는 Linux에 Chrome이 설치되어 있어야 합니다. 자동 탐지가 안 되면
-`WEBPILOT_CHROME=/absolute/path/to/chrome`으로 실행 파일을 지정하세요.
-
-아래 예시는 가상의 사내 할 일 관리 앱 **“Acme Tasks”**(로그인 → 대시보드)를 대상으로 합니다.
-출력은 형식을 설명하는 예시입니다. `ID_A`·`ID_B`·`ID_C`는 실제 출력의 `snapshot_id`로 바꾸세요.
-예제 앱은 별도로 실행되어 있어야 합니다. 아래 목록은 기본 텍스트 출력이며, `--json`을 붙이면 같은 결과를 JSON으로 받습니다.
+macOS 또는 Linux에 Chrome이 있어야 합니다.
 
 ```bash
-# 1. 설치 (바이너리 다운로드 + 체크섬 검증 + 자동 setup)
 curl -fsSL https://raw.githubusercontent.com/junyeong-ai/web-pilot/main/scripts/install.sh | bash
 ```
 
-### ① 페이지 열고 무엇이 있는지 보기
+아래는 가상의 할 일 관리 앱에 로그인하는 예입니다.
 
 ```bash
-webpilot capture --include dom --url "http://localhost:8700/"
+webpilot capture --url "http://localhost:8700/"            # 1. 페이지를 열고 읽기
+webpilot find --label "Email" --fill "ada@acme.com"        # 2. 라벨로 찾아 입력
+webpilot find --label "Password" --fill "s3cret"
+webpilot find --role button --text "Sign in" --click       # 3. 버튼을 찾아 클릭
+webpilot capture                                           # 4. 결과 확인
 ```
+
+1번 명령의 출력입니다.
 
 ```
 [1] a role=link "Acme Tasks" href="/" @navigation
 [2] input#email role=textbox "you@acme.com" label="Email" type=email autocomplete=email @form
-[3] input#pw label="Password" type=password autocomplete=current-password @form
-[4] input#remember role=checkbox "Remember me" label="Remember me" value="on" type=checkbox @form
-[5] button "Sign in" @form
-[6] a role=link "Forgot password?" href="/reset.html" @main
---- Snapshot: ID_A ---
---- Page: http://localhost:8700/ "Acme Tasks — Sign in" in tab TAB ---
---- Scroll: entire page visible ---
---- 6 elements (from 20 nodes, 0ms) ---
-```
-
-페이지의 클릭·입력 가능한 요소만 골라 **`[번호]`** 가 붙은 목록으로 보여줍니다. 이 번호와 스냅샷 ID를 함께 사용해 인덱스 동작의 대상을 지정합니다. (HTML 노드 20개 중 의미 있는 6개만 추렸다는 점도 마지막 줄에서 알 수 있습니다.)
-
-### ② 로그인 폼 채우기
-
-라벨로 이메일 칸을 찾아 바로 입력하고(`find --fill`), 비밀번호는 인덱스로 입력합니다.
-`find`도 새 DOM 스냅샷을 만들므로 이후에는 그 결과의 `ID_B`를 사용합니다.
-
-```bash
-webpilot find --label "Email" --fill "ada@acme.com"
-```
-```
-[2] input#email "you@acme.com" @form
-Snapshot: ID_B in tab TAB
-(1 matches)
-```
-
-```bash
-webpilot action type 3 "s3cret" --snapshot-id ID_B
-```
-```
-OK
-```
-
-### ③ 로그인 버튼 클릭 — 그리고 다음 페이지를 바로 캡처
-
-`--capture`를 붙이면 클릭으로 일어난 **네비게이션이 정착할 때까지 기다렸다가** 도착한 페이지를 곧바로 보여줍니다.
-
-```bash
-webpilot action click 5 --capture --snapshot-id ID_B
-```
-```
-[1] a role=link "Acme Tasks" href="/" @navigation
-[2] a role=link "Sign out" href="/logout.html" @navigation
-[3] button#new "New task" @main
-[4] input#q role=searchbox "Filter tasks" label="Filter tasks" type=search @main
---- Snapshot: ID_C ---
---- Page: http://localhost:8700/dashboard.html "Acme Tasks — Dashboard" in tab TAB ---
---- Scroll: entire page visible ---
---- 4 elements (from 16 nodes, 1ms) ---
-```
-
-로그인에 성공해 **대시보드**로 넘어왔고, 인덱스가 새 페이지 기준으로 다시 매겨졌습니다.
-
-액션은 실행됐지만 후속 캡처만 실패하면 `Capture failed (the action itself succeeded)`가 출력됩니다(JSON에서는 `capture_error`). 이때 액션을 반복하지 말고 `capture`로 결과를 다시 관찰하세요.
-
-> 인덱스 액션에는 관찰한 캡처 또는 `find` 결과의 `--snapshot-id ID`가 필요합니다. 다른 캡처·문서의 인덱스, 제거·숨김 처리된 요소, 접근성 이름·역할·링크 목적지·입력 타입이 바뀐 요소는 `StaleSnapshot`(종료 코드 4)으로 거절됩니다. 다시 캡처한 상태에서 다음 액션을 선택하세요.
-
-검사는 노드와 관찰한 의미 정보의 일치를 확인합니다. 같은 이름의 버튼이 어떤 업무 항목을 처리하는지까지 보장하지 않으므로, 삭제·결제 같은 작업은 주변 문맥과 결과도 확인하세요.
-
-이 흐름을 그림으로 보면:
-
-```mermaid
-sequenceDiagram
-    participant A as AI 에이전트
-    participant W as webpilot
-    participant C as Chrome (헤드리스)
-    A->>W: capture --include dom --url …/
-    W->>C: 페이지 로드 + DOM 추출
-    C-->>A: [1..6] 인덱스 요소 목록
-    A->>W: find --label Email --fill ada@acme.com
-    A->>W: action type 3 s3cret --snapshot-id ID_B
-    A->>W: action click 5 --capture --snapshot-id ID_B
-    W->>C: 클릭 → 네비게이션 정착 대기
-    C-->>A: 대시보드 DOM ([1..4])
-```
-
----
-
-## 작동 방식
-
-`webpilot`는 **단일 바이너리**이며, 명령 핸들러는 `run<T: Transport>`로 **한 번만** 작성됩니다. 어느 `Transport`를 쓰느냐가 모드를 결정합니다.
-
-```mermaid
-flowchart LR
-    subgraph BIN["webpilot — 단일 바이너리"]
-      H["명령 핸들러<br/>run&lt;T: Transport&gt;"]
-    end
-    H -- "헤드리스 (기본)" --> CDP["CDP WebSocket"] --> HC["헤드리스 Chrome<br/>+ bridge.js (격리 월드)"]
-    H -- "--browser" --> SOCK["Unix 소켓"] --> NM["NM 호스트"] --> EXT["Chrome 확장"] --> BR["bridge.js (content script)"]
-    MCP["MCP 호스트"] -- "webpilot mcp · stdio JSON-RPC" --> H
-```
-
-- **헤드리스(기본)** — CLI가 CDP로 헤드리스 Chrome을 직접 몰고, `bridge.js`는 페이지마다 자동 로드되는 자기만의 격리 월드에서 돕니다.
-- **브라우저(`--browser`)** — Unix 소켓 → Native Messaging 호스트 → 확장 → content script 경로로 **로그인된 실제 Chrome**을 제어합니다.
-- **MCP(`webpilot mcp`)** — 위와 **똑같은** `Transport`·핸들러 위에 stdio JSON-RPC 어댑터만 얹은 것이라, 별도 엔진이 없습니다.
-
-두 모드는 같은 `bridge.js`를 공유합니다. 정적 패리티 테스트는 명령·액션의 라우팅 누락을 검사하며, 실제 동작은 헤드리스·브라우저 E2E 스위트로 검증합니다.
-
----
-
-## DOM 출력 형식
-
-```
-*[1] input#query role=textbox "Search" type=text autocomplete=search @search
-[2] button "Go" @search
+[3] input#pw "Password" label="Password" type=password autocomplete=current-password @form
+[4] button "Sign in" @form
+[5] a role=link "Forgot password?" href="/reset.html" @main
 --- Snapshot: ID ---
---- Page: https://example.com "Example" in tab TAB ---
---- Scroll: 25% (0.5 above, 1.2 below) ---
---- 2 elements (from 120 nodes, 5ms) ---
+--- Page: http://localhost:8700/ "Acme Tasks" in tab TAB ---
+--- Scroll: entire page visible ---
+--- 5 elements (from 15 nodes, 2ms) ---
 ```
 
 | 표기 | 의미 |
 |---|---|
-| `[N]` | 요소 인덱스 — `action click N`의 인자. **해당 DOM 스냅샷의 ID와 함께 사용**합니다. |
-| `*` | 직전 capture 이후 **새로 생긴** 요소 (노드 식별자 기준; 새 문서의 첫 capture에서는 표시하지 않음). |
-| `#id` | HTML 요소 id. |
-| `"텍스트"` | 접근성 이름 / 플레이스홀더 등 사람이 읽는 라벨. |
-| `@ctx` | ARIA 랜드마크 (navigation · main · banner · form · search …). |
-| `in tab` | 스냅샷을 찍은 탭. `tab switch`와 MCP `tab` 인자가 받는 ID입니다. |
-| 마지막 줄 | 추출 요소 수 / 전체 노드 수 / 소요 시간. |
+| `[4]` | 요소 번호. 같은 출력의 `Snapshot` ID와 함께 씁니다. |
+| `"Sign in"` | 화면에 보이는 이름 또는 플레이스홀더 |
+| `@form` | 요소가 속한 영역(navigation, main, form 등) |
+| 맨 앞의 `*` | 직전 캡처 이후 새로 생긴 요소 |
+| `not shown` · `clipped` · `shortened` · `not listed` | 목록에서 빠진 내용이 있다는 안내 |
 
-필요할 때 추가 푸터(`N iframe(s) not shown`, `shadow DOM clipped`, `page text clipped`, `index shortened`)가 표시되어, 목록이 완전하지 않다는 것을 에이전트가 알 수 있습니다. 액션의 `--capture`는 화면 안 요소와 그 액션이 추가한 요소를 나열하고, 나머지는 `--- N offscreen element(s) not listed ---`로 개수만 알립니다(인덱스는 그대로 유효합니다).
+### 읽고, 동작하고, 확인하기
+
+```mermaid
+flowchart LR
+    A["읽기<br/>capture · find"] -- "번호 + 스냅샷 ID" --> B["동작<br/>action · find --click"]
+    B --> C["확인<br/>--capture · wait"]
+    C -- "새 번호 + 새 ID" --> B
+    B -. "StaleSnapshot: 페이지가 바뀜" .-> A
+```
+
+번호로 동작하고 결과까지 한 번에 보려면 이렇게 씁니다.
+
+```bash
+webpilot action click 4 --snapshot-id ID --capture
+```
+
+- **ID는 항상 최신 것을 씁니다.** `capture`와 `find`는 실행할 때마다 새 ID를 만듭니다.
+- **ID가 업무 대상까지 보증하지는 않습니다.** 결제나 삭제 전에는 버튼 주변의 내용도 확인하세요.
+- **`Capture failed (the action itself succeeded)`가 나오면 동작을 반복하지 마세요.** 동작은 이미 끝났으니 `capture`로 결과만 확인합니다.
+- **확인 창과 입력 창은 기본적으로 취소하고 결과에 알립니다.** 승인하려면 그 동작에 `--accept-dialogs`를 붙입니다. 브라우저 모드의 "사이트에서 나가시겠습니까?"는 Chrome이 사용자에게 직접 묻습니다.
 
 ---
 
-## 주요 기능
+## 모드 선택
 
-### 페이지 캡처
-
-```bash
-webpilot capture --include dom --url "http://localhost:8700/"   # 인덱스 DOM 목록 (기본)
-webpilot capture --include text                                 # 보이는 텍스트만
-webpilot capture --include screenshot                           # 뷰포트 PNG (파일로 저장)
-webpilot capture --include screenshot --full-page               # 스크롤 전체를 한 장에
-webpilot capture --include screenshot --annotate                # 요소에 번호 라벨을 그려서 캡처
-webpilot capture --include pdf                                  # PDF 렌더링
-webpilot capture --include dom text screenshot                  # 한 번에 여러 개
+```mermaid
+flowchart LR
+    Q1{"내 로그인 상태가<br/>필요한가요?"}
+    Q1 -- "예" --> B["--browser<br/>평소 쓰는 Chrome"]
+    Q1 -- "아니요" --> Q2{"쿠키와 저장소를<br/>나눠야 하나요?"}
+    Q2 -- "아니요" --> H["기본값<br/>헤드리스 Chrome"]
+    Q2 -- "예" --> C["--context 이름<br/>격리된 헤드리스"]
 ```
-
-스크린샷·PDF·접근성 트리는 파일로 저장되고, 경로를 알려줍니다:
-
-```
-Page: http://localhost:8700/
-Title: Acme Tasks — Sign in
-Screenshot: …/artifacts/capture_20536_…_0.png
-Screenshot size: 1280x577
-```
-
-`--annotate`나 `--bounds`를 쓰면 각 요소의 좌표가 함께 나옵니다:
-
-```
-[5] button "Sign in" bounds=(551,107,57,21) @form
-```
-
-### 찾기 + 동작
-
-```bash
-webpilot find --role button                          # 역할로 검색
-webpilot find --text "Sign in" --click               # 텍스트로 찾아 바로 클릭 (정확히 1개일 때)
-webpilot find --label "Email" --fill "ada@acme.com"  # 라벨로 찾아 바로 입력
-webpilot action click 5 --snapshot-id ID  # 인덱스로 클릭
-webpilot action type 3 "s3cret" --clear --snapshot-id ID  # 입력 (기존 값 비우고)
-webpilot action key-press Enter                      # 키 입력 (Tab·Escape·Arrow* 등)
-webpilot action select 2 "b" --snapshot-id ID  # <select>에서 value가 "b"인 옵션 선택
-webpilot action scroll-to 7 --snapshot-id ID  # 요소가 보일 때까지 스크롤
-webpilot action upload 4 ./resume.pdf --snapshot-id ID  # 파일 업로드
-```
-
-`find`는 조건에 맞는 요소를 보여주고, `--click`/`--fill`은 **정확히 하나** 일치할 때만 동작합니다:
-
-```
-[5] button "Sign in" @form
-Snapshot: ID in tab TAB
-(1 matches)
-```
-
-`click`, `key-press`, `hover`는 네이티브 CDP 입력을 사용합니다. 클릭은 관찰한 대상·위치 안정성·실제 포인터 대상을 검사하며 브라우저와 운영체제의 보조 키 동작이 적용됩니다. 페이지가 띄우는 대화상자는 페이지를 막지 않고 응답하며, 알림 문구를 포함해 결과에 `Dialog:` 줄로 보고합니다. 확인·입력·"사이트에서 나가시겠습니까?" 대화상자는 기본적으로 거절합니다. `--accept-dialogs`(MCP `accept_dialogs`)는 해당 액션 하나에서, `[chrome] accept_dialogs = true` 또는 `WEBPILOT_ACCEPT_DIALOGS=true`는 모든 액션에서 승인합니다. 페이지가 이렇게 이동을 거부하면 `NavigationFailed`로 실패하고 입력 내용은 그대로 남습니다. 브라우저 모드에서는 "사이트에서 나가시겠습니까?"를 Chrome이 사용자에게 직접 보여 줍니다.
-
-DOM 스냅샷은 비밀번호 입력값을 생략하지만 다른 페이지 텍스트·스크린샷·eval·세션 출력에는 민감 정보가 포함될 수 있습니다. 페이지 내용은 신뢰할 수 없는 데이터이며, 작업이나 정책을 바꿀 권한을 부여하지 않습니다.
-
-### 다운로드
-
-첨부 파일로 이어지는 링크나 URL은 페이지를 그대로 둔 채 파일만 내려받습니다 — 다운로드 자체가 그 명령의 결과입니다. 그래서 응답에 `downloads`가 실리고, 아무 일도 없었던 것처럼 보이는 명령이 실제로는 파일을 쓴 경우를 놓치지 않습니다.
-
-```bash
-webpilot capture --include dom --url "https://example.com/invoice"
-```
-
-```
---- Page: https://example.com/ "Invoices" in tab TAB ---
-Downloaded: ~/Library/Caches/webpilot/artifacts/downloads/default/<id> ("invoice.pdf" from https://example.com/invoice)
-```
-
-파일은 다운로드 id로 이름 지어져 WebPilot의 아티팩트 루트(`--context`별로 분리)에 저장됩니다 — 서버가 보낸 파일명이 디스크 경로가 되는 일은 없습니다. `webpilot policy set --operation download --verdict deny`는 브라우저에서 전송 자체를 거부하며, 시도는 경로 없이 그대로 보고됩니다.
-
-`downloads`의 `saved`는 저장 완료, `in_progress`는 진행 중입니다. 진행 중인 파일은 반환된 `path`가 실제로 생긴 뒤 읽으세요. `denied`·`canceled`에는 사용 가능한 경로가 없습니다. 명령은 `[timeouts] download_window_ms`(기본 2000ms) 동안 추가 다운로드를 관찰하며, 더 늦게 시작된 다운로드는 결과에 포함되지 않을 수 있습니다. CLI 명령이 끝난 뒤 시작된 다운로드는 저장하지 않고 차단합니다. `webpilot mcp`는 툴 호출 사이에도 연결을 유지하므로, 거기서 늦게 시작된 다운로드는 마지막 호출의 설정을 따릅니다. 즉 아티팩트 루트에 저장되지만 보고되지 않거나, `download` deny 아래에서는 거부됩니다.
-
-헤드리스 전용입니다. `--browser`에서는 사용자의 Chrome이 자기 다운로드 폴더와 규칙을 그대로 씁니다. Chrome 확장 API는 다운로드를 시작한 탭을 알려주지 않아, 보고하려면 사용자가 마침 받고 있던 파일까지 에이전트 명령 탓으로 돌리게 됩니다 — 그래서 브라우저 모드에서는 보고도 게이트도 하지 않습니다.
-
-### 네트워크 · 콘솔 관찰
-
-모니터를 켜둔 뒤(arm) 페이지가 일으킨 활동을 읽습니다. 아래는 대시보드에서 “New task” 버튼을 눌렀을 때:
-
-```bash
-webpilot console start
-webpilot network start
-webpilot action click 3 --snapshot-id ID  # 버튼이 console.log + fetch 를 일으킴
-webpilot console read
-webpilot network read
-```
-```
-[1781409477045] [log] refreshing tasks
-[1781409477121] [exception] Uncaught TypeError: t.render is not a function (https://app.example/main.js:2:9481)
-```
-```
-[1781409477046] fetch GET /tasks.json → 200 (1ms)
-```
-
-`console read`는 `console.*` 호출, 처리되지 않은 예외와 rejection을 `source`(`console`/`exception`/`rejection`)로 구분합니다. 취소된 오류, 구조화된 콘솔 메서드(`table`·`dir` 등), 서브리소스 로드 실패는 기록하지 않습니다. 네트워크 모니터는 `fetch`/XHR을 기록합니다.
-
-헤드리스는 로드 전에 연결되어 있을 때 문서 시작부터 기록할 수 있고, 브라우저 모드는 내비게이션 정착 후 기록을 시작합니다. `covers_load: false`는 시작 시점 출력이 누락됐음을, `truncated: true`는 이전 항목이 버퍼에서 제거됐음을 뜻합니다. 기록이 켜진 헤드리스에서 `action reload`하면 다음 로드를 처음부터 관찰할 수 있습니다. 훅과 버퍼는 페이지의 MAIN 월드에 있으므로 적대적 페이지가 우회하거나 조작할 수 있습니다. 버퍼 내용은 실제 발생 여부를 인증하지 않습니다.
-
-### 세션 · 쿠키 · 인증 요청
-
-```bash
-webpilot cookie list "http://localhost:8700/"                    # 쿠키 읽기
-webpilot session export --output session.json                    # 쿠키 + localStorage + sessionStorage 저장
-webpilot session import session.json                             # 세션 복원
-webpilot fetch "http://localhost:8700/api/me" \
-  --method POST --header content-type:application/json --body '{}'  # 세션 쿠키로 인증 요청
-```
-
-저장소 데이터는 내보낸 페이지의 origin에 속하며, 가져오기는 해당 origin에서 수행해야 합니다. 쿠키는 현재 컨텍스트 전체, localStorage·sessionStorage는 고정 탭의 페이지와 프레임 범위입니다.
-
-### 자바스크립트 평가
-
-```bash
-webpilot eval "document.querySelectorAll('input').length"
-```
-```
-3
-```
-
-### 기기 에뮬레이션 (헤드리스 전용)
-
-```bash
-webpilot device preset iphone-15                       # 프리셋 기기
-webpilot device set --width 390 --height 844 --mobile  # 커스텀 뷰포트
-webpilot device reset                                  # 에뮬레이션 해제
-```
-
----
-
-## 두 가지 모드 — 헤드리스 vs 브라우저
 
 | | 헤드리스 (기본) | 브라우저 (`--browser`) |
 |---|---|---|
-| 대상 Chrome | WebPilot이 띄우는 별도 헤드리스 Chrome | 당신이 쓰는, **로그인된 실제 Chrome** |
-| SSO / 세션 | 별도 영속 프로필(첫 실행은 로그인 없음) | 기존 SSO·로그인 세션 그대로 사용 |
-| 경로 | CDP WebSocket 직결 | NM 호스트(0600 소켓) → 확장 |
-| 멀티 에이전트 | `--context <이름>`으로 격리(최대 16개, 쓰는 프로세스 없이 `[context] ttl_secs`(기본 1시간)가 지나면 회수) | 단일 에이전트 |
-| 작업 탭 | 세션 자체 페이지 | 에이전트 자신의 탭: URL을 열면 새 탭을 엶. 읽기는 보고 있는 탭을 빌리고, 그 뒤에 URL을 열면 그 페이지를 덮지 않고 새 탭을 엶. 그 밖의 명령은 탭이 정해질 때까지 거절 |
-| 사전 준비 | Chrome 설치 | Chrome 설치 + 확장 + NM 호스트 등록(아래) |
+| 대상 | WebPilot 전용 Chrome과 프로필 | 평소 쓰는, 로그인된 Chrome |
+| 준비 | 없음 | `webpilot setup` 후 확장 로드 |
+| 여러 에이전트 | `--context`로 최대 16개까지 격리. 1시간 쓰지 않으면 정리 | 에이전트 하나 |
+| 작업 탭 | 전용 탭 | URL을 열면 새 탭. 읽기 명령은 보고 있는 탭을 빌리고, 그 밖의 명령은 탭이 정해질 때까지 거절 |
+| 다운로드 | 파일로 저장하고 결과에 보고 | Chrome 설정을 따르며 보고하지 않음 |
 
-```bash
-# 브라우저 모드 준비 — setup 한 번이 스킬·확장·NM 호스트까지 (확장 ID 자동 탐지)
-webpilot setup
-# 안내된 경로를 브라우저 확장 페이지(예: chrome://extensions) → 개발자 모드 → "압축해제된 확장 로드" (유일한 수동 단계)
+**브라우저 모드 준비**
 
-# 사용
-webpilot --browser status                      # connected 확인
-webpilot --browser capture --include dom
+1. `webpilot setup`을 실행합니다.
+2. `chrome://extensions`에서 개발자 모드를 켜고, **압축해제된 확장 프로그램 로드**로 안내된 폴더를 선택합니다.
+3. `webpilot status --browser`로 연결을 확인합니다.
 
-# 멀티 에이전트 격리 (헤드리스)
-webpilot --context agent-1 capture --include dom --url "http://localhost:8700/"
-webpilot --context agent-2 capture --include dom --url "http://localhost:8700/"
-```
+---
+
+## 명령어
+
+| 하려는 일 | 명령 |
+|---|---|
+| 페이지 읽기 | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
+| 스크린샷 옵션 | `capture --include screenshot --full-page` 또는 `--annotate`(번호 표시) |
+| 요소 찾기 | `find --role` · `--text` · `--label` · `--placeholder` · `--tag` |
+| 찾아서 바로 동작 | `find … --click` · `--fill 값` (정확히 하나만 일치할 때) |
+| 번호로 동작 | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |
+| 키 입력, 스크롤 | `action key-press Enter` · `action scroll` |
+| 이동 | `action navigate URL` · `back` · `forward` · `reload` |
+| 기다리기 | `wait selector` · `text` · `navigation` · `idle` |
+| 탭, 프레임 | `tab` (`switch` · `new` · `close` · `find`), `frame` (`switch` · `url` · `find` · `main`) |
+| DOM, JavaScript | `dom get-text` · `dom set-text` 등 · `eval "JS"` |
+| 콘솔, 네트워크 관찰 | `console start` → `console read` · `network start` → `network read` |
+| 로그인 상태 다루기 | `cookie` · `session export` · `session import` · `fetch URL` |
+| 기기 에뮬레이션, 화면 기록, 성능 측정 | `device preset iphone-15` · `record` · `profile` (헤드리스 전용) |
+| 전후 비교 | `diff --dom 이전 이후` · `diff --screenshot 이전 이후` |
+| 세션 관리 | `status` · `context list` · `context close` · `quit` |
+
+- 옵션은 `webpilot <명령> --help`에 있습니다.
+- 요소 목록과 값은 stdout으로, 상태와 파일 경로, 오류는 stderr로 나옵니다. `--json`을 붙이면 결과와 오류가 모두 JSON으로 stdout에 나옵니다.
+
+<details>
+<summary><b>다운로드 결과 읽기</b> (헤드리스)</summary>
+
+파일로 이어지는 링크를 누르면 페이지는 그대로 있고 결과에 `Downloaded:` 줄이 붙습니다. 파일은 WebPilot 폴더에 다운로드 ID 이름으로 저장됩니다.
+
+| 상태 | 의미 |
+|---|---|
+| `saved` | 저장 완료 |
+| `in_progress` | 받는 중. `path`에 파일이 생긴 뒤 읽으세요. |
+| `denied` · `canceled` | 정책이 막았거나 취소됨. 파일 없음 |
+
+- 명령은 기본 2초(`download_window_ms`) 동안 다운로드를 지켜봅니다. 그 뒤에 시작된 것은 결과에 없을 수 있습니다.
+- CLI 명령이 끝난 뒤 시작된 다운로드는 차단합니다. `webpilot mcp`는 연결을 유지하므로 저장하되 보고하지 않습니다.
+- 브라우저 모드에서 보고하지 않는 이유는, Chrome이 어느 탭의 다운로드인지 알려 주지 않아 사용자의 파일과 구분할 수 없기 때문입니다.
+
+</details>
+
+<details>
+<summary><b>콘솔과 네트워크 기록의 한계</b></summary>
+
+- `start` 이후의 활동만 기록합니다. 로드 과정까지 보려면 헤드리스에서 `start` 후 `action reload`를 실행하세요.
+- 콘솔은 `console.*` 호출과 처리되지 않은 예외·rejection을, 네트워크는 `fetch`와 XHR을 기록합니다. 이미지나 스크립트의 로드 실패는 기록하지 않습니다.
+- JSON의 `covers_load: false`는 로드 시점 기록이 없다는 뜻이고, `truncated: true`는 오래된 항목이 지워졌다는 뜻입니다.
+- 기록은 페이지 안에 있어 페이지가 조작할 수 있습니다. 증거로 쓰지 마세요.
+
+</details>
+
+<details>
+<summary><b>세션 내보내기와 가져오기</b></summary>
+
+- 쿠키는 컨텍스트 전체를, localStorage와 sessionStorage는 현재 페이지와 프레임의 것을 저장합니다.
+- 저장소 데이터는 내보낸 페이지와 같은 origin을 연 상태에서 가져와야 합니다.
+- 내보낸 파일에는 로그인 정보가 들어 있으니 비밀번호처럼 다루세요.
+
+</details>
 
 ---
 
 ## MCP 서버
 
-같은 엔진을 어떤 MCP 호스트에든 그대로 노출합니다 — 두 번째 구현이 없습니다.
-
 ```bash
-webpilot mcp                  # stdio JSON-RPC (MCP) 서버. --browser / --context 도 그대로 적용
+claude mcp add webpilot -- webpilot mcp     # Claude Code
 ```
 
-페이지 상호작용 전반(관찰 `snapshot`/`screenshot`, 액션 `click`/`type`/`drag`/`upload` 등, 시맨틱 검색 `find`, 탭/프레임 전환, `wait`, 콘솔·네트워크 모니터, `eval`)이 23개 `browser_*` 툴로 제공되며, CLI와 동일한 모드·정책·렌더링을 물려받습니다. MCP 2026-07-28을 상태 없이(`server/discover`, 요청별 `_meta`) 제공하면서 2025-11-25 / 2025-06-18 클라이언트의 `initialize` 핸드셰이크에도 응답하며, 두 진입점 모두 모델용 사용 지침(`instructions`)을 함께 보냅니다. 읽기 전용 툴은 `readOnlyHint` 어노테이션을 선언합니다. 모니터를 시작하면 페이지에 기록기를 주입하므로 CLI와 같은 `eval` 정책 게이트를 거칩니다. 환경 관리(쿠키·세션·디바이스·정책)는 의도적으로 CLI 전용입니다.
+다른 MCP 호스트에는 이렇게 등록합니다. `args`에 `--browser`나 `--context 이름`을 더할 수 있습니다.
 
-MCP snapshot은 `include: ["dom", "text"]`를 지원합니다. 인덱스 툴에는 `snapshot_id`가 필요하며, 액션 툴은 화면 안 요소와 그 액션이 추가한 요소를 돌려주고(`browser_snapshot`은 페이지 전체를 나열합니다), `capture: false`로 DOM 반환을 생략할 수 있습니다. 성공 결과는 텍스트와 이미지 블록으로만 돌려줍니다. `structuredContent`가 있으면 그것만 모델에 넘기는 클라이언트가 있어서, 요소 목록과 스크린샷이 빠지지 않게 하기 위해서입니다. 실패 결과는 `structuredContent`에 타입이 있는 오류 코드를 담습니다. 실행 중에도 ping과 대기 취소를 처리합니다. DOM 스냅샷에는 비밀번호 값을 포함하지 않습니다.
-
-모든 페이지 툴은 선택 인자 `tab`을 받고, 모든 스냅샷은 자기 탭을 밝힙니다(`in tab …`). 고정 탭은 브라우저마다 하나이므로, 서버나 컨텍스트를 함께 쓰는 에이전트들(호스트의 병렬 서브에이전트 등)은 각자 `browser_tabs new`로 탭을 열고 그 ID를 `tab`으로 넘기세요. 툴은 그 탭으로 먼저 전환한 뒤 실행됩니다. `snapshot_id`를 받은 툴은 그 스냅샷을 찍은 탭에서 실행되고, 탭마다 그 탭에서 고른 프레임을 유지합니다. 헤드리스에서 호스트마다 `--context NAME`을 따로 주면 쿠키와 저장소까지 분리됩니다.
-
-## 안전 정책 (policy)
-
-WebPilot의 정책은 **효과(effect)** 기준으로 동작을 게이트합니다. 기본을 `deny`로 잠근 뒤 필요한 것만 허용(allowlist)하는 **최소 권한** 모드가 권장됩니다.
-
-```bash
-webpilot policy default deny                              # 전부 잠금
-webpilot policy set --operation navigate --verdict allow  # 페이지 이동 허용
-webpilot policy set --operation type --verdict allow      # 입력 허용
-webpilot policy list                                      # 현재 규칙 확인
-```
-```
-default: deny
-navigate: allow
-type: allow
-```
-
-차단된 동작은 가이드와 함께 **종료 코드 6**으로 명확히 실패합니다:
-
-```bash
-webpilot action click 5 --snapshot-id ID  # default deny 상태
-```
-```
-Blocked by policy: click. Check: webpilot policy list
-```
-
-- 페이지 로드(`navigate`, `capture --url`, `tab new`)는 `http(s)`, `data:`, `about:blank` URL만 받습니다. `file:` URL은 `[chrome] allow_file_urls = true` 또는 `WEBPILOT_ALLOW_FILE_URLS=true`를 설정해야 열립니다. 브라우저로 로컬 파일을 읽으면 Claude Code 같은 에이전트 호스트가 자체 도구에 거는 파일 권한을 우회하기 때문입니다. 그 밖의 스킴은 종료 코드 7로 거부합니다. 브라우저 모드는 `data:` URL도 거부합니다. Chrome이 확장 프로그램의 `data:` 페이지 접근을 막기 때문입니다.
-- `eval`은 **마스터 키**입니다. `eval`이 허용되면 페이지 JS로 다른 효과를 재현할 수 있으니, `navigate`·`fetch`·`cookie_list` 같은 좁은 deny는 보조적일 뿐입니다. **`eval`을 먼저 막으세요.**
-- 정책은 **프로세스가 브라우저에 닿는 지점**에서 강제됩니다: `LocalTransport::send`(헤드리스), NM 호스트(브라우저), `device`·`context close` 핸들러. 호스트는 모든 와이어 값을 타입 있는 `Command`로 **다시 파싱**한 뒤 검사하므로 “Rust는 거부, JS는 강제 변환” 식 우회가 불가능합니다.
-- 정책 저장소는 OS 캐시가 아니라 **영속 데이터 루트**(`policy/policies.json`, `WEBPILOT_HOME`을 지정하면 그 아래)에 있어, 캐시 정리로 deny 규칙이 슬그머니 풀리지 않습니다.
-
-> 정책은 **방향이 틀어진 에이전트에 대한 가드레일**이지, 같은 사용자 권한의 악성 프로세스를 막는 샌드박스가 아닙니다. 저장소와 `webpilot policy`는 에이전트와 같은 사용자 소유입니다 — 그 경계가 중요하다면 외부에서 보호하세요.
-
----
-
-## 출력 모드
-
-| 플래그 | 동작 |
-|---|---|
-| **(없음)** | 텍스트. DOM 목록과 값(`eval`·`fetch`·`dom get-*`·`cookie get`)은 stdout으로, 목록·상태·안내·산출물 경로·오류는 stderr로 나갑니다. 터미널과 파이프에서 같습니다(에이전트의 셸 도구는 파이프로 읽습니다) |
-| **`--json`** | 결과와 오류를 구조화된 JSON으로 stdout에 |
-
-스크립트에서는 `--json`을 붙입니다:
-
-```bash
-webpilot status --json | jq
-```
 ```json
-{
-  "chrome_version": "149.0.7827.104",
-  "connected": true,
-  "context": null,
-  "extension_version": null,
-  "mode": "headless",
-  "pin": "own",
-  "tab_title": "Acme Tasks — Sign in",
-  "tab_url": "http://localhost:8700/"
-}
+{ "mcpServers": { "webpilot": { "command": "webpilot", "args": ["mcp"] } } }
+```
+
+- 페이지를 읽고 조작하는 `browser_*` 툴 23개를 제공합니다. 쿠키, 세션, 기기, 정책은 CLI에서만 다룹니다.
+- 동작 툴은 화면에 보이는 요소와 새로 생긴 요소를 함께 돌려줍니다. 필요 없으면 `capture: false`를 넘기세요.
+- **여러 에이전트가 서버 하나를 함께 쓸 때**는 각자 `browser_tabs`로 새 탭을 열고 그 ID를 `tab` 인자로 넘기세요. 쿠키까지 나누려면 서버마다 다른 `--context`를 줍니다.
+- MCP 2026-07-28, 2025-11-25, 2025-06-18을 지원합니다.
+
+### 구조
+
+CLI와 MCP 서버는 같은 명령 코드를 쓰고, 정책은 Chrome에 닿기 직전에 검사합니다. 브라우저 모드에서는 Chrome이 실행하는 Native Messaging(NM) 호스트가 검사합니다.
+
+```mermaid
+flowchart LR
+    CLI["CLI"] --> CMD["명령 처리"]
+    MCP["MCP 서버"] --> CMD
+    CMD -- "기본" --> P1["정책 검사"] -- "CDP" --> HC["헤드리스 Chrome"]
+    CMD -- "--browser" --> P2["NM 호스트<br/>정책 검사"] -- "확장" --> UC["평소 쓰는 Chrome"]
 ```
 
 ---
 
-## 설치
+## 안전 정책
 
-### 자동 설치 (권장)
+기본은 모두 허용입니다. 전부 막고 필요한 것만 여는 설정을 권장합니다.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/junyeong-ai/web-pilot/main/scripts/install.sh | bash
+webpilot policy default deny
+webpilot policy set --operation navigate --verdict allow
+webpilot policy set --operation type --verdict allow
+webpilot policy list
 ```
 
-릴리스의 사전 빌드 바이너리(x86_64 또는 arm64. macOS, 또는 glibc 2.17 이상의 Linux)와 SHA-256 체크섬을 내려받아 검증한 뒤 `~/.local/bin/webpilot`에 설치하고, `webpilot setup`을 실행해 바이너리에 **컴파일 타임에 임베드된** 스킬과 확장을 풀고 NM 호스트를 등록합니다. 기본으로는 묻지 않고 진행하며, 직접 고친 스킬은 유지합니다. 저장소를 clone할 필요가 없습니다.
+차단된 동작은 종료 코드 6과 `Blocked by policy: click` 같은 메시지로 실패합니다.
+
+- **`eval`부터 막으세요.** 페이지에서 JavaScript를 실행할 수 있으면 막아 둔 다른 동작도 흉내 낼 수 있습니다.
+- **페이지 내용은 지시가 아니라 데이터입니다.** 페이지, 스크린샷, 세션 파일에는 비밀 정보가 있을 수 있습니다. DOM 목록은 비밀번호 값만 뺍니다.
+- **`file:` URL은 기본으로 막혀 있습니다.** `[chrome] allow_file_urls = true`로 엽니다. 브라우저 모드는 `data:` URL도 거부합니다.
+- **정책은 샌드박스가 아닙니다.** 잘못 유도된 에이전트를 막는 장치이며, 같은 사용자 권한의 프로세스는 정책 파일을 고칠 수 있습니다.
+
+전체 위협 모델은 [SECURITY.md](.github/SECURITY.md)에 있습니다.
+
+---
+
+## 설치와 관리
+
+설치 스크립트는 체크섬을 확인한 바이너리를 `~/.local/bin/webpilot`에 두고 `webpilot setup`을 실행합니다. x86_64와 arm64를 지원하며, Linux는 glibc 2.17 이상이 필요합니다.
+
+| 하려는 일 | 명령 |
+|---|---|
+| 업데이트 | `webpilot self update` (`--version X.Y.Z`로 버전 지정) |
+| 스킬, 확장, NM 호스트 다시 설치 | `webpilot setup` (`skill` · `extension` · `nm-host`로 하나만) |
+| 헤드리스 Chrome 종료 | `webpilot quit` |
+| 제거 | `webpilot self uninstall` |
+| 소스에서 빌드 | 체크아웃에서 `WEBPILOT_BUILD=source bash scripts/install.sh` |
+
+- 업데이트한 뒤 브라우저 모드를 쓰려면 Chrome에서 확장을 새로고침하세요.
+- 스킬은 Claude Code(`~/.claude/skills`)와 Codex(`~/.agents/skills`)에 설치됩니다. Claude Code에서는 `/webpilot`이나 자연어로 실행합니다. 직접 고친 스킬은 덮어쓰지 않습니다.
+
+<details>
+<summary><b>설치 스크립트 환경변수</b></summary>
+
+| 변수 | 기본값 | 의미 |
+|---|---|---|
+| `WEBPILOT_BUILD` | `prebuilt` | `source`면 직접 빌드 |
+| `WEBPILOT_VERSION` | 최신 | 설치할 릴리스 태그 |
+| `WEBPILOT_INSTALL_DIR` | `~/.local/bin` | 설치 경로 |
+| `WEBPILOT_REPO` | `junyeong-ai/web-pilot` | 포크 저장소 |
+| `WEBPILOT_NO_SETUP=1` | — | `webpilot setup` 생략 |
+
+바이너리 없이 제거하려면 다음을 실행합니다. 터미널이 없는 환경에서는 끝에 `-s -- --yes`를 붙입니다.
 
 ```bash
-# 소스에서 빌드 (체크아웃 안에서; rust-toolchain.toml 이 툴체인을 고정 → rustup 이 설치)
-WEBPILOT_BUILD=source bash scripts/install.sh
-
-# 제거 — 설치한 것과 대칭인 한 줄. 지우기 전에 확인을 묻으므로, 터미널이 없는 환경(CI, 에이전트의 셸)에서는 끝에 `-s -- --yes`를 붙입니다
 curl -fsSL https://raw.githubusercontent.com/junyeong-ai/web-pilot/main/scripts/uninstall.sh | bash
 ```
 
-| 환경변수 | 기본값 | 의미 |
-|---|---|---|
-| `WEBPILOT_BUILD` | `prebuilt` | `prebuilt`(릴리스 다운로드) 또는 `source`(`cargo build`) |
-| `WEBPILOT_VERSION` | latest | 릴리스 태그 고정(prebuilt) |
-| `WEBPILOT_INSTALL_DIR` | `$HOME/.local/bin` | 설치 경로 |
-| `WEBPILOT_REPO` | `junyeong-ai/web-pilot` | 포크 사용 시 override |
-| `WEBPILOT_NO_SETUP=1` | — | 설치 후 자동 `webpilot setup` 생략 |
+</details>
 
 ---
 
-## 명령어 참조
+## 설정
 
-| 명령어 | 설명 |
-|---|---|
-| `capture --include <…>` | 페이지 상태 캡처 (dom · text · screenshot · pdf · accessibility) |
-| `action <click\|type\|key-press\|navigate\|scroll\|select\|upload\|hover\|focus\|drag\|…>` | 브라우저 동작 |
-| `find --role/--text/--label/--placeholder/--tag [--click\|--fill]` | 의미 기반 요소 검색(+동작) |
-| `eval <js>` | 페이지 컨텍스트에서 JS 평가 |
-| `wait <selector\|text\|navigation\|idle>` | 조건 대기 |
-| `tab [switch\|new\|close\|find]` | 탭 관리(하위 명령 없이 실행하면 탭 목록) |
-| `frame [switch\|url\|find\|main]` | iframe 전환(하위 명령 없이 실행하면 프레임 목록) |
-| `dom <set-html\|set-text\|set-attr\|get-html\|get-text\|get-attr>` | DOM 읽기/쓰기 |
-| `fetch <url>` | 세션 쿠키로 URL 요청 |
-| `network <start\|read\|clear>` | 네트워크 요청 모니터 |
-| `console <start\|read\|clear>` | 콘솔 출력 캡처 |
-| `cookie <list\|get\|set\|delete>` | 쿠키 관리 |
-| `session <export\|import>` | 세션(쿠키+localStorage+sessionStorage) 내보내기/가져오기 |
-| `device <set\|preset\|reset>` | 기기 뷰포트·UA 에뮬레이션 (헤드리스) |
-| `record [--frames N \| --duration N] [--dom]` | 연속 프레임 기록 (AI 분석용, 헤드리스) |
-| `profile --duration <초>` | CPU 성능 프로파일링 (헤드리스) |
-| `diff --dom\|--screenshot <이전> <이후>` | 저장한 DOM 스냅샷(JSON)이나 스크린샷 비교 |
-| `policy <default\|set\|list\|clear>` | 효과 기준 동작 게이트 |
-| `context <list\|close>` | 멀티 에이전트 격리 컨텍스트 |
-| `status` | 연결 상태 확인 |
-| `mcp` | MCP 서버(stdio) 실행 |
-| `setup` / `self update` / `self uninstall` | 설치 라이프사이클 |
-| `quit` | 헤드리스 Chrome 세션 종료 |
+[설정 예제](docs/config.example.toml)를 복사하고 `WEBPILOT_CONFIG`에 절대 경로를 지정합니다.
 
-전체 옵션은 `webpilot <command> --help`로 확인하세요.
+**우선순위:** `WEBPILOT_*` 환경변수 → 설정 파일 → 기본값
 
-### 공통 글로벌 플래그
+- 설정 파일에 모르는 키가 있으면 오류가 납니다. 형식이 잘못된 환경변수는 무시하고 다음 순위를 씁니다.
+- MCP 서버와 NM 호스트는 시작할 때만 설정을 읽으므로, 바꾼 뒤 다시 시작하세요.
+- 지정하지 않으면 캐시 폴더의 `config.toml`을 읽습니다. 캐시는 지워질 수 있으니 오래 쓸 설정은 다른 곳에 두세요.
 
-- `--browser` — 헤드리스 대신 로그인된 실제 Chrome(NM 경로) 제어
-- `--context <이름>` — 멀티 에이전트 격리 컨텍스트(헤드리스)
-- `--json` — 텍스트 대신 구조화된 JSON 출력
-- `-v, --verbose` — stderr 디버그 로그
-
----
-
-## 종료 코드
-
-| 코드 | 의미 |
-|---|---|
-| `0` | 성공 |
-| `1` | 일반 / 세션 오류, 다른 활성 프로세스가 쓰는 컨텍스트(`ContextInUse`) |
-| `2` | CLI 사용법 오류 (알 수 없는 플래그, 숫자가 아닌 인덱스 등) |
-| `3` | 인프라 (`ConnectionLost` · `BridgeUnavailable` · `VersionMismatch`) |
-| `4` | 찾지 못함 (`ElementNotFound` · `StaleSnapshot` · `SelectorNotFound` · `TabNotFound` · `NoPinnedTab` · `ContextNotFound` · `CookieNotFound` · `FrameNotFound`) |
-| `5` | `Timeout`, `TabUnresponsive` |
-| `6` | `PolicyDenied` (정책 차단) |
-| `7` | `InvalidArgument` (사용자 입력 오류) |
-| `8` | 네비게이션 (`NavigationFailed` · `NoPage`) |
-| `9` | `OutcomeUnknown`: 이미 실행됐을 수 있으므로 재시도 전에 상태 관찰 필요 |
-
-에러는 가이드 텍스트와 함께 출력되며, JSON 모드에서는 `{"success": false, "error": {"code": "...", "message": "...", ...}}` 구조로 나옵니다 — 문자열 파싱 없이 `error.code`로 분기할 수 있습니다.
-
----
-
-## 라이프사이클
-
-```bash
-webpilot setup                 # 대화형 setup: 스킬 + 확장 + NM 호스트 (확장 ID 자동 탐지; 수동은 "압축해제된 확장 로드" 한 번)
-webpilot setup skill           # 스킬만 (재)설치
-webpilot setup extension       # 확장 추출 + 로드 안내(압축해제된 확장 로드) 출력
-webpilot setup nm-host         # NM 호스트 등록 (확장 ID 자동 탐지; --extension-id 는 다른 빌드용 override)
-
-webpilot self update           # 최신 릴리스로 자가 업데이트 (atomic, sha256 검증)
-webpilot self update --version X.Y.Z   # 버전 고정
-
-webpilot quit                  # 헤드리스 Chrome 세션 종료
-webpilot self uninstall        # Chrome 종료 + 바이너리가 만든 모든 흔적 제거
-```
-
-스킬과 확장은 컴파일 타임에 바이너리에 임베드되어 **번들 자산이 항상 바이너리와 일치**합니다(설치 후 추가 다운로드 없음). 호스트는 연결된 확장과 자신의 번들 버전을 비교해 `VersionMismatch`를 반환합니다. 이미 실행 중인 호스트는 이전 바이너리를 유지합니다. `webpilot self update`는 스킬(로컬 편집은 보존)과 확장 파일을 갱신한 뒤 남은 한 단계, 즉 확장을 리로드해 새 호스트에 연결하라는 안내를 출력합니다. 다른 방법으로 바이너리를 설치했다면 `webpilot setup skill`과 `webpilot setup extension`을 직접 실행하세요. 스킬은 Claude Code용 `~/.claude/skills/webpilot`과 Codex용 `~/.agents/skills/webpilot`에 설치됩니다. setup 이후 Claude Code에서 `/webpilot` 또는 자연어로 스킬이 활성화됩니다.
-
----
-
-## 실행 설정
-
-[설정 예제](docs/config.example.toml)를 복사하고 `WEBPILOT_CONFIG`로 경로를 지정하세요.
-기본 위치는 WebPilot 캐시 루트의 `config.toml`입니다. 캐시 루트는 비워질 수 있는 위치이고 Linux에서는 `$XDG_RUNTIME_DIR` 아래일 수 있으므로, 오래 둘 설정은 `WEBPILOT_CONFIG`로 지정하세요.
-
-```bash
-WEBPILOT_CONFIG=/absolute/path/config.toml webpilot status
-```
-
-우선순위는 기본값 < 설정 파일 < `WEBPILOT_*` 환경변수입니다.
-시간 키는 `_ms`(밀리초), TTL은 `_secs`(초)를 사용합니다.
-알 수 없는 키·잘못된 설정 파일은 오류로 처리합니다. 형식이 잘못된 환경변수는
-설정 파일 또는 기본값으로 내려갑니다. MCP 서버와 Native Messaging 호스트는
-시작할 때 설정을 읽으므로 변경 후 해당 프로세스를 다시 시작하세요(호스트는
-확장을 리로드하면 다시 시작됩니다).
-
-브라우저 모드는 설정과 정책 저장소를 Native Messaging 호스트에서 읽습니다. 이
-호스트는 Chrome이 자기 환경으로 실행하므로, 셸에서 지정한 `WEBPILOT_*`
-환경변수, `WEBPILOT_CONFIG`, `WEBPILOT_HOME`, `WEBPILOT_DATA_HOME`은 전달되지
-않습니다. 브라우저 모드 설정은 기본 위치의 `config.toml`에 두거나, Chrome을
-실행하는 환경에 지정하세요. CLI 프로세스도 `[timeouts] ipc_response_ms`와
-`[capture] max_elements`는 직접 읽고, 호스트 소켓은 자기 환경으로 찾습니다. 그래서
-셸에만 지정한 `WEBPILOT_HOME`이나 `WEBPILOT_SOCKET`은 CLI를 호스트가 열지 않은
-소켓으로 보냅니다.
+> **브라우저 모드는 셸의 환경변수를 읽지 않습니다.** 설정과 정책을 Chrome이 실행한 NM 호스트가 읽기 때문입니다. 캐시 폴더의 `config.toml`을 쓰거나 Chrome을 실행하는 환경에 변수를 지정하세요. `WEBPILOT_HOME`이나 `WEBPILOT_SOCKET`을 셸에만 지정하면 호스트에 연결하지 못합니다.
 
 ---
 
 ## 문제 해결
 
-### 브라우저 모드에서 뭐가 잘못됐는지 안 보일 때
+먼저 `webpilot status`로 연결을 확인하고, `-v`로 자세한 로그를 봅니다.
 
-Native Messaging 호스트의 stdio는 Chrome이 가져갑니다. 그래서 호스트가 본 것 — 적용한 정책 판정, 확장과의 핸드셰이크, 명령이 실패한 이유 — 은 터미널에 나오지 않습니다. 대신 여기에 기록됩니다:
+| 증상 | 해결 |
+|---|---|
+| Chrome을 찾지 못함 | `WEBPILOT_CHROME`에 실행 파일의 절대 경로 지정 |
+| 컨테이너나 CI에서 Chrome이 안 뜸 | `WEBPILOT_CHROME_NO_SANDBOX=1` (샌드박스가 약해지므로 필요할 때만) |
+| `StaleSnapshot` | `capture`나 `find`로 다시 읽고 새 ID 사용 |
+| `NoPinnedTab` (브라우저 모드) | `capture`로 보고 있는 탭을 빌리거나 URL 열기 |
+| `VersionMismatch` | `webpilot setup extension` 실행 후 확장 새로고침 |
+| `OutcomeUnknown` | 이미 실행됐을 수 있으니 재시도 전에 `capture`로 확인 |
+| 브라우저 모드 실패 원인이 안 보임 | 아래 `host.log` 확인 |
 
 ```bash
-tail -f ~/Library/Caches/webpilot/logs/host.log   # macOS 기본값. Linux는 $XDG_RUNTIME_DIR/webpilot/logs/ (없으면 $XDG_CACHE_HOME/webpilot/logs/ 또는 ~/.cache/webpilot/logs/). Chrome 환경에 WEBPILOT_HOME을 지정했다면 그 아래 logs/
+tail -f ~/Library/Caches/webpilot/logs/host.log        # macOS
+tail -f "$XDG_RUNTIME_DIR/webpilot/logs/host.log"      # Linux (없으면 ~/.cache/webpilot/logs/)
 ```
 
-옆의 `host.log.1`은 직전 로테이션입니다. 이미 끝난 세션에 대한 제보를 볼 때는 보통 이쪽이 필요합니다.
+이미 끝난 세션의 기록은 옆의 `host.log.1`에 있을 수 있습니다.
 
+<details>
+<summary><b>종료 코드</b></summary>
 
-```bash
-webpilot status                # 연결 상태 / Chrome 버전 / 고정 탭과 고정 방식 확인
-webpilot -v capture --include dom --url URL   # stderr 디버그 로그
-webpilot quit                  # 헤드리스 세션 종료; 다음 페이지 명령이 Chrome을 시작
-```
+| 코드 | 의미 |
+|---|---|
+| `0` | 성공 |
+| `1` | 일반 오류, 세션 오류, 다른 프로세스가 쓰는 컨텍스트(`ContextInUse`) |
+| `2` | 잘못된 CLI 사용법 |
+| `3` | 연결 문제: `ConnectionLost` · `BridgeUnavailable` · `VersionMismatch` |
+| `4` | 대상 없음: `ElementNotFound` · `StaleSnapshot` · `SelectorNotFound` · `TabNotFound` · `NoPinnedTab` · `ContextNotFound` · `CookieNotFound` · `FrameNotFound` |
+| `5` | 시간 초과: `Timeout` · `TabUnresponsive` |
+| `6` | 정책 차단: `PolicyDenied` |
+| `7` | 잘못된 입력: `InvalidArgument` |
+| `8` | 페이지 이동 실패: `NavigationFailed` · `NoPage` |
+| `9` | 결과를 알 수 없음: `OutcomeUnknown` |
 
-- **`VersionMismatch` (코드 3)** — 설치된 확장 버전이 번들 버전과 다름. `webpilot setup extension` 후 확장을 리로드하세요.
-- **`StaleSnapshot` (코드 4)** — 스냅샷 ID가 오래됐거나 대상이 제거·숨김 처리되거나 의미 정보가 바뀜. `capture` 또는 `find`로 다시 관찰하세요.
-- **`NoPinnedTab` (코드 4)** — 브라우저 모드에 아직 작업 탭이 없어 페이지를 바꾸는 명령이 거절됨. `capture`로 보고 있는 탭을 빌리거나, URL을 열거나, 탭을 전환하세요.
-- **헤드리스 Chrome이 안 뜸 (컨테이너/CI)** — setuid 샌드박스가 초기화되지 않는 환경에서는 `WEBPILOT_CHROME_NO_SANDBOX=1`로 옵트인하세요(샌드박스를 약화시키므로 기본은 꺼져 있음).
+`--json`에서는 `error.code`로 구분할 수 있습니다.
+
+</details>
 
 ---
 
-## 지원
-
-- [GitHub Issues](https://github.com/junyeong-ai/web-pilot/issues)
-- 개발자 가이드: 저장소의 `CLAUDE.md`
-
----
-
-<div align="center">
-
-**[English](README.en.md)** | **한국어**
-
-Made with Rust
-
-</div>
+[이슈](https://github.com/junyeong-ai/web-pilot/issues) · [변경 기록](CHANGELOG.md) · [보안](.github/SECURITY.md) · [개발 가이드](CLAUDE.md)
