@@ -703,6 +703,16 @@ pub struct ElementFilter {
 }
 
 impl InteractiveElement {
+    /// The text a listing shows for this element: what it paints, or its
+    /// accessible name when it paints none, as an icon button does.
+    pub fn shown_text(&self) -> &str {
+        if self.text.is_empty() {
+            self.semantics.name.as_deref().unwrap_or_default()
+        } else {
+            &self.text
+        }
+    }
+
     pub fn matches(&self, filter: &ElementFilter) -> bool {
         if let Some(ref role) = filter.role
             && !self
@@ -904,17 +914,18 @@ impl DomSnapshot {
                 out.push_str(&format!("role={} ", line_safe(role)));
             }
 
-            if !el.text.is_empty() {
-                out.push_str(&format!("\"{}\" ", line_safe(&el.text)));
-            } else if let Some(ref name) = el.semantics.name {
-                out.push_str(&format!("\"{}\" ", line_safe(name)));
+            let shown = el.shown_text();
+            if !shown.is_empty() {
+                out.push_str(&format!("\"{}\" ", line_safe(shown)));
             }
 
-            if let Some(ref label) = el.semantics.label {
+            if let Some(ref label) = el.semantics.label
+                && label != shown
+            {
                 out.push_str(&format!("label=\"{}\" ", line_safe(label)));
             }
             if let Some(ref ph) = el.semantics.placeholder
-                && ph != &el.text
+                && ph != shown
             {
                 out.push_str(&format!("placeholder=\"{}\" ", line_safe(ph)));
             }
@@ -1149,6 +1160,24 @@ mod tests {
             role: Some("button".into()),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn an_element_that_paints_no_text_is_listed_by_its_name_once() {
+        let mut el = input_el("button");
+        el.semantics.name = Some("Close".into());
+        el.semantics.label = Some("Close".into());
+        assert_eq!(el.shown_text(), "Close");
+        let snapshot: DomSnapshot = serde_json::from_value(serde_json::json!({
+            "elements": [el],
+            "total_nodes": 1,
+            "page_url": "x",
+            "page_title": "y",
+            "extraction_ms": 0,
+        }))
+        .unwrap();
+        let row = snapshot.to_text();
+        assert!(row.starts_with("[1] input \"Close\" type=button"), "{row}");
     }
 
     #[test]

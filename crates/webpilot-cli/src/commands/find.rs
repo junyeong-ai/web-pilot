@@ -161,7 +161,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
                 "[{}] {}{id_suffix} \"{}\"{landmark}",
                 el.index,
                 el.tag,
-                line_safe(&el.text)
+                line_safe(el.shown_text())
             )
         })
         .collect();
@@ -201,7 +201,14 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
         let listed: Vec<String> = matches
             .iter()
             .take(5)
-            .map(|el| format!("[{}] {} \"{}\"", el.index, el.tag, line_safe(&el.text)))
+            .map(|el| {
+                format!(
+                    "[{}] {} \"{}\"",
+                    el.index,
+                    el.tag,
+                    line_safe(el.shown_text())
+                )
+            })
             .collect();
         return Err(webpilot::WebPilotError::InvalidArgument {
             detail: format!(

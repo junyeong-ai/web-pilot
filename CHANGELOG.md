@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A listing row shows a label only where it differs from the element's text.
+
+### Fixed
+
+- `find` shows an icon button's accessible name. It matched the button by that
+  name and then listed it as `""`, so matches could not be told apart.
+
 ## [0.15.5] - 2026-12-20
 
 ### Fixed
