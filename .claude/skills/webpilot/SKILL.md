@@ -99,6 +99,8 @@ webpilot frame url "/checkout/"                         # then `frame main` to l
 - The listing holds interactive elements only. Read prose with `capture --include text` or
   `dom get-text SELECTOR`. `*` marks an element that is new since the previous capture.
 - Every DOM capture and every `find` replaces the snapshot, so use only the newest ID.
+- Click with `find --click` or `action click`. A `.click()` in `eval` also works on a control that an overlay
+  covers, so it does not show that a user could press it.
 - A file input is listed even when it is hidden. Upload to it; clicking the page's styled button opens a
   system dialog that nothing can drive.
 - A click that opens a tab moves later commands to it. A frame stays selected until `frame main`.
