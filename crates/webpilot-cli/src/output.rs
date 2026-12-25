@@ -39,8 +39,8 @@ pub enum CommandOutput {
         stdout: String,
         json: serde_json::Value,
         /// An out-of-band note that belongs with the content but must not
-        /// pollute the piped `stdout` (which a shell may consume verbatim — a
-        /// `fetch` body, an `eval` value). It rides stderr in text mode and is
+        /// pollute `stdout` (which a shell may consume verbatim — a `fetch`
+        /// body, an `eval` value). It goes to stderr in text mode and is
         /// prepended in the MCP text block, so a fact the JSON carries
         /// structurally (a `fetch` HTTP status, a `dom get` "attribute absent")
         /// is never visible on one surface and missing on another. `None` for
@@ -197,10 +197,8 @@ impl CommandOutput {
         }
     }
 
-    /// Flatten to one agent-facing text block — the body of an MCP tool result.
-    /// Mirrors the text render but returns one block instead of splitting it
-    /// across stdout/stderr, so the MCP surface and the CLI share one set of
-    /// renderers (`DomSnapshot::to_text`, the handler-built `human` strings).
+    /// The result as one agent-facing text block: the body of an MCP tool
+    /// result, and what the CLI prints without `--json`.
     pub(crate) fn to_agent_text(&self) -> String {
         match self {
             CommandOutput::Ok(msg) => msg.clone(),
@@ -236,52 +234,35 @@ impl CommandOutput {
     }
 }
 
+/// Print a result to stdout, where a pipe or a shell substitution picks it up.
+/// Only the note about a verbatim value goes to stderr, so that a piped `fetch`
+/// body stays the body.
 pub fn render(result: CommandOutput, mode: OutputMode) {
-    if matches!(mode, OutputMode::Json) {
-        emit_json(&result.to_json());
-        return;
-    }
-    match result {
-        CommandOutput::Ok(msg) => eprintln!("{msg}"),
-        CommandOutput::Data { human, .. } => eprintln!("{human}"),
-        CommandOutput::Dom { snapshot, extra } => {
-            print!("{}", snapshot.to_text());
-            for line in dom_extra_lines(&extra) {
-                eprintln!("{line}");
-            }
+    let text = match (mode, result) {
+        (OutputMode::Json, result) => {
+            serde_json::to_string_pretty(&result.to_json()).expect("a JSON value serializes")
         }
-        CommandOutput::Content { stdout, note, .. } => {
+        (OutputMode::Text, CommandOutput::Content { stdout, note, .. }) => {
             if let Some(note) = note {
                 eprintln!("{note}");
             }
-            if !stdout.is_empty() {
-                println!("{stdout}");
-            }
+            stdout
         }
-        CommandOutput::List {
-            human_lines,
-            summary,
-            ..
-        } => {
-            for line in human_lines {
-                eprintln!("{line}");
-            }
-            if !summary.is_empty() {
-                eprintln!("{summary}");
-            }
-        }
+        (OutputMode::Text, result) => result.to_agent_text(),
+    };
+    if !text.is_empty() {
+        write_stdout(&text);
     }
 }
 
-fn emit_json(value: &serde_json::Value) {
-    match serde_json::to_string_pretty(value) {
-        Ok(s) => println!("{s}"),
-        Err(e) => {
-            // Serialization failure of an in-memory Value is essentially
-            // impossible, but we surface it explicitly rather than swallow.
-            eprintln!("Internal: failed to serialize output: {e}");
-            println!(r#"{{"success":false,"error":"output serialization failed"}}"#);
-        }
+/// `println!` panics when the reader has gone, but a reader that stops early, as
+/// `head` does, has what it asked for.
+fn write_stdout(text: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    match writeln!(stdout, "{text}") {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        written => written.expect("write the result to stdout"),
     }
 }
 
@@ -293,15 +274,9 @@ fn emit_json(value: &serde_json::Value) {
 pub fn render_error(err: &WebPilotError, mode: OutputMode) {
     match mode {
         OutputMode::Text => eprintln!("{err}"),
-        OutputMode::Json => {
-            let wire = err.to_wire();
-            match serde_json::to_string(&wire) {
-                Ok(s) => println!(r#"{{"success":false,"error":{s}}}"#),
-                Err(_) => println!(
-                    r#"{{"success":false,"error":{{"code":"Other","message":"output serialization failed"}}}}"#
-                ),
-            }
-        }
+        OutputMode::Json => write_stdout(
+            &serde_json::json!({ "success": false, "error": err.to_wire() }).to_string(),
+        ),
     }
 }
 

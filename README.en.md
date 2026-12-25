@@ -127,7 +127,7 @@ flowchart LR
 | Manage the session | `status` · `context list` · `context close` · `quit` |
 
 - `webpilot <command> --help` lists every option.
-- Element lists and values go to stdout; status, file paths and errors go to stderr. With `--json`, results and errors both go to stdout as JSON.
+- Results go to stdout and errors to stderr. A note about a value, such as the HTTP status of a `fetch`, also goes to stderr, so the value can be piped on its own. With `--json`, results and errors both go to stdout as JSON.
 
 <details>
 <summary><b>Reading download results</b> (headless)</summary>

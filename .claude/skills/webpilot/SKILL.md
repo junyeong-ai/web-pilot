@@ -42,9 +42,9 @@ allowed-tools:
 
 # WebPilot
 
-`webpilot` starts headless Chrome by itself. Read stdout and stderr: the DOM listing and values go to
-stdout; lists, status, notes, file paths and errors go to stderr. `--json` puts the structured form on
-stdout. Errors say what to do next, and `webpilot <command> --help` gives every option.
+`webpilot` starts headless Chrome by itself. Results go to stdout; errors, and notes about a value such as the
+HTTP status of a `fetch`, go to stderr. `--json` puts the structured form of both on stdout. Errors say what to
+do next, and `webpilot <command> --help` gives every option.
 
 Put `--browser`, `--context NAME` and `--json` after the subcommand (`webpilot capture --browser`). In
 Claude Code a command that starts with them is not covered by this skill's approvals and stops for a prompt.
@@ -77,8 +77,8 @@ Commands act on one pinned tab, which stays pinned across commands and tasks. Wi
 
 - With nothing pinned, a read (`capture`, `find`, `dom get-*`, `wait`) borrows the tab the user is viewing,
   and later actions act on that tab. Loading a URL opens a new tab.
-- `tab switch` and `tab find` make a tab your own, so a later `navigate` replaces the page in it, unsaved
-  input included. To load a page without replacing one, use `tab new URL`.
+- `tab switch` and `tab find` make a tab your own, so a later `action navigate` replaces the page in it,
+  unsaved input included. To load a page without replacing one, use `tab new URL`.
 - The pin may be left from an earlier task. When the task is about the page the user is looking at, run `tab`
   first and switch to the one marked as viewed.
 

@@ -127,7 +127,7 @@ flowchart LR
 | 세션 관리 | `status` · `context list` · `context close` · `quit` |
 
 - 옵션은 `webpilot <명령> --help`에 있습니다.
-- 요소 목록과 값은 stdout으로, 상태와 파일 경로, 오류는 stderr로 나옵니다. `--json`을 붙이면 결과와 오류가 모두 JSON으로 stdout에 나옵니다.
+- 결과는 stdout으로, 오류는 stderr로 나옵니다. `fetch`의 HTTP 상태처럼 값에 딸린 안내도 stderr로 나오므로 값만 파이프로 넘길 수 있습니다. `--json`을 붙이면 결과와 오류가 모두 JSON으로 stdout에 나옵니다.
 
 <details>
 <summary><b>다운로드 결과 읽기</b> (헤드리스)</summary>

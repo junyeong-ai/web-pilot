@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Every result goes to stdout.** `find`, `tab`, `status`, action results and the
+  paths of saved files went to stderr, so a pipe or a shell substitution got
+  nothing without `2>&1`. Errors, notes about a value and progress stay on stderr.
 - A click that another element would receive says which one: `Click target is
   covered by button "Accept" inside div#banner role=dialog "Cookie consent"`.
   It reported only that the target does not receive pointer events.
@@ -17,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A command whose output is cut short by its reader, as in `webpilot capture |
+  head`, ends quietly instead of panicking with exit code 101.
 - `find` shows an icon button's accessible name. It matched the button by that
   name and then listed it as `""`, so matches could not be told apart.
 - Page text quoted in an `InvalidArgument` error can no longer reorder or split
