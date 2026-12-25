@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covered by button "Accept" inside div#banner role=dialog "Cookie consent"`.
   It reported only that the target does not receive pointer events.
 - A listing row shows a label only where it differs from the element's text.
+- `Unknown key` says that modifiers go separately, as in `key-press k --meta`.
 
 ### Fixed
 

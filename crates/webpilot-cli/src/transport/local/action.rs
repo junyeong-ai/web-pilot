@@ -1054,7 +1054,7 @@ impl LocalTransport {
             detail: format!(
                 "Unknown key: {key:?} — use a single character, a named key \
                  (Enter/Tab/Escape/Backspace/Delete/Arrow*/Home/End/PageUp/PageDown/Space/Insert/CapsLock), \
-                 or F1–F12"
+                 or F1–F12; modifiers go separately, as ctrl, shift, alt or meta"
             ),
         })?;
         let text = (!mods.ctrl && !mods.alt && !mods.meta)

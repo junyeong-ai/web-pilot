@@ -302,7 +302,7 @@ async function dispatchKeyPress(tabId, action) {
       success: false,
       error: err(
         "InvalidArgument",
-        `Unknown key: ${JSON.stringify(action.key)} — use a single character, a named key (Enter/Tab/Escape/Backspace/Delete/Arrow*/Home/End/PageUp/PageDown/Space/Insert/CapsLock), or F1–F12`,
+        `Unknown key: ${JSON.stringify(action.key)} — use a single character, a named key (Enter/Tab/Escape/Backspace/Delete/Arrow*/Home/End/PageUp/PageDown/Space/Insert/CapsLock), or F1–F12; modifiers go separately, as ctrl, shift, alt or meta`,
       ),
     };
   }
