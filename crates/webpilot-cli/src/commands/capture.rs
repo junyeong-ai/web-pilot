@@ -27,7 +27,7 @@ pub struct CaptureArgs {
 
 pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<CommandOutput> {
     args.opts
-        .validate()
+        .validate(&args.include)
         .map_err(|m| webpilot::WebPilotError::InvalidArgument {
             detail: m.to_owned(),
         })?;

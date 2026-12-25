@@ -719,6 +719,25 @@ pub fn assert_observation_contract(run: impl Fn(&[&str]) -> Output, base: &str) 
     assert!(text["text_content"].as_str().unwrap().contains("12345 KRW"));
     read(&[
         "eval",
+        "document.body.insertAdjacentHTML('beforeend',`<div id=pane style=\"height:200px;overflow:auto\"><div id=chart style=\"margin:3000px 0;width:120px;height:80px\"></div></div>`);'ready'",
+    ]);
+    let shot = read(&["capture", "--include", "screenshot", "--selector", "#chart"]);
+    assert_eq!(
+        (&shot["screenshot_width"], &shot["screenshot_height"]),
+        (&serde_json::json!(120), &serde_json::json!(80)),
+        "the image must hold the element alone: {shot}"
+    );
+    assert_eq!(
+        read(&[
+            "eval",
+            "[scrollY,document.getElementById('pane').scrollTop]"
+        ])["result"],
+        "[0,0]",
+        "a screenshot must leave the page scrolled as it was"
+    );
+    read(&["eval", "document.getElementById('pane').remove();'removed'"]);
+    read(&[
+        "eval",
         "new Promise(resolve=>{const frame=document.createElement('iframe');frame.onload=()=>resolve('created');frame.src='/frame';document.body.appendChild(frame)})",
     ]);
     read(&["frame", "url", "/frame"]);

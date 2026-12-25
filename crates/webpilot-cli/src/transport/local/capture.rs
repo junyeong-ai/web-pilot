@@ -10,6 +10,7 @@ use webpilot::types::DomSnapshot;
 
 use super::LocalTransport;
 use super::frames::Host;
+use crate::cdp::ShotArea;
 
 impl LocalTransport {
     pub(super) async fn do_capture(
@@ -18,7 +19,7 @@ impl LocalTransport {
         opts: CaptureOpts,
         url: Option<String>,
     ) -> Result<ResponseData> {
-        opts.validate()
+        opts.validate(&include)
             .map_err(|m| WebPilotError::InvalidArgument {
                 detail: m.to_owned(),
             })?;
@@ -156,17 +157,28 @@ impl LocalTransport {
                 }
             }
 
-            let shot = if opts.full_page {
-                self.page.screenshot_full_page().await
-            } else {
-                self.page.screenshot().await
+            let area = match &opts.selector {
+                Some(selector) => {
+                    let revealed = self
+                        .invoke_bridge(&json!({"type": "revealElement", "selector": selector}))
+                        .await?;
+                    ShotArea::Element(serde_json::from_value(Self::parse_bridge_response(
+                        revealed,
+                    )?)?)
+                }
+                None if opts.full_page => ShotArea::FullPage,
+                None => ShotArea::Viewport,
             };
-            // Always strip annotations once the shot is taken — a capture error
-            // must not leave overlays in the live page for the next command.
-            if opts.annotate {
-                let _ = self
-                    .invoke_bridge(&json!({"type": "removeAnnotations"}))
-                    .await;
+            let shot = self.page.screenshot(&area).await;
+            // The page goes back to how it was once the shot is taken, failed or
+            // not: no overlay and no scroll outlives the capture that made it.
+            let restore = match area {
+                ShotArea::Element(_) => Some("restoreScroll"),
+                _ if opts.annotate => Some("removeAnnotations"),
+                _ => None,
+            };
+            if let Some(kind) = restore {
+                let _ = self.invoke_bridge(&json!({ "type": kind })).await;
             }
             match shot {
                 // Hold the encoded image; it is written to disk only at the end,

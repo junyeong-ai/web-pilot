@@ -33,6 +33,12 @@ pub struct CaptureOpts {
     #[serde(default)]
     pub full_page: bool,
 
+    /// Capture only the first element this CSS selector matches (screenshot only;
+    /// not with `--full-page` or `--annotate`).
+    #[arg(long, value_name = "CSS")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+
     /// Mark elements that another element covers at a majority of five sampled points.
     #[arg(long)]
     #[serde(default)]
@@ -45,11 +51,19 @@ pub struct CaptureOpts {
 }
 
 impl CaptureOpts {
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self, include: &[CaptureField]) -> Result<(), &'static str> {
         if self.annotate && self.full_page {
             return Err(
                 "`annotate` and `full_page` cannot be combined; annotations are viewport-only",
             );
+        }
+        if self.selector.is_some() {
+            if !include.contains(&CaptureField::Screenshot) {
+                return Err("`selector` chooses what a screenshot shows; include `screenshot`");
+            }
+            if self.annotate || self.full_page {
+                return Err("`selector` cannot be combined with `annotate` or `full_page`");
+            }
         }
         Ok(())
     }

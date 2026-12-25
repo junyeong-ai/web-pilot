@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `capture --include screenshot --selector CSS`, and `selector` on the MCP
+  `browser_screenshot` tool, capture one element wherever it is on the page. The
+  page keeps its scroll position.
+
 ### Changed
 
 - **Every result goes to stdout.** `find`, `tab`, `status`, action results and the

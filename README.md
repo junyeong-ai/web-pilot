@@ -111,7 +111,7 @@ flowchart LR
 | 하려는 일 | 명령 |
 |---|---|
 | 페이지 읽기 | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
-| 스크린샷 옵션 | `capture --include screenshot --full-page` 또는 `--annotate`(번호 표시) |
+| 스크린샷 옵션 | `capture --include screenshot`에 `--full-page`, `--selector CSS`(그 요소만) 또는 `--annotate`(번호 표시) |
 | 요소 찾기 | `find --role` · `--text` · `--label` · `--placeholder` · `--tag` |
 | 찾아서 바로 동작 | `find … --click` · `--fill 값` (정확히 하나만 일치할 때) |
 | 번호로 동작 | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |

@@ -77,6 +77,24 @@ impl DialogDesk {
     }
 }
 
+/// What a screenshot shows.
+pub enum ShotArea {
+    Viewport,
+    FullPage,
+    Element(ElementBox),
+}
+
+/// An element's box in document coordinates, which `Page.captureScreenshot`
+/// clips in whether or not the page is scrolled.
+#[derive(serde::Deserialize)]
+pub struct ElementBox {
+    x: i64,
+    y: i64,
+    width: u32,
+    height: u32,
+    exceeds_viewport: bool,
+}
+
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsWriter = futures_util::stream::SplitSink<WsStream, Message>;
 
@@ -942,21 +960,21 @@ impl CdpSession {
         }
     }
 
-    /// Viewport screenshot (PNG, base64).
-    pub async fn screenshot(&self) -> Result<String> {
-        self.screenshot_inner(false).await
-    }
-
-    /// Full-page screenshot (PNG, base64). Uses CDP's `captureBeyondViewport`
-    /// so we get the entire scrollable area in a single call — no tiling.
-    pub async fn screenshot_full_page(&self) -> Result<String> {
-        self.screenshot_inner(true).await
-    }
-
-    async fn screenshot_inner(&self, beyond: bool) -> Result<String> {
+    /// Screenshot (PNG, base64). `captureBeyondViewport` takes what lies outside
+    /// the viewport in one call, but the page sees a `resize`, so an element that
+    /// fits goes without it.
+    pub async fn screenshot(&self, area: &ShotArea) -> Result<String> {
         let mut params = serde_json::json!({"format": "png"});
-        if beyond {
-            params["captureBeyondViewport"] = true.into();
+        match area {
+            ShotArea::Viewport => {}
+            ShotArea::FullPage => params["captureBeyondViewport"] = true.into(),
+            ShotArea::Element(element) => {
+                params["captureBeyondViewport"] = element.exceeds_viewport.into();
+                params["clip"] = serde_json::json!({
+                    "x": element.x, "y": element.y,
+                    "width": element.width, "height": element.height, "scale": 1,
+                });
+            }
         }
         let result = self
             .send_with_timeout(

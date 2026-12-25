@@ -840,6 +840,10 @@ async fn call_tool<T: Transport>(
             let opts = CaptureOpts {
                 full_page: bool_arg(args, "full_page")?,
                 annotate: bool_arg(args, "annotate")?,
+                selector: args
+                    .get("selector")
+                    .map(|_| str_arg(args, "selector"))
+                    .transpose()?,
                 ..CaptureOpts::default()
             };
             capture::run(
@@ -1200,6 +1204,7 @@ fn build_tool_specs() -> Value {
                 "properties": {
                     "full_page": { "type": "boolean", "description": "Capture the entire scrollable area instead of the viewport.", "default": false },
                     "annotate": { "type": "boolean", "description": "Take a new snapshot and draw its [N] labels on the interactive elements; the result carries that snapshot's listing and snapshot_id (viewport only; cannot be combined with full_page).", "default": false },
+                    "selector": { "type": "string", "description": "CSS selector: capture only the first element it matches, wherever it is on the page (cannot be combined with full_page or annotate)." },
                 },
                 "additionalProperties": false,
             },

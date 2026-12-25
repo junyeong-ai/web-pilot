@@ -111,7 +111,7 @@ flowchart LR
 | To do this | Use |
 |---|---|
 | Read a page | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
-| Screenshot options | `capture --include screenshot --full-page` or `--annotate` (draws the numbers) |
+| Screenshot options | `capture --include screenshot` with `--full-page`, `--selector CSS` (that element only) or `--annotate` (draws the numbers) |
 | Find elements | `find --role` · `--text` · `--label` · `--placeholder` · `--tag` |
 | Find and act | `find … --click` · `--fill VALUE` (only when exactly one matches) |
 | Act by number | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |

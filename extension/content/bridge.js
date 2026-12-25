@@ -18,6 +18,7 @@
       snapshotId: null,
       snapshotSemantics: null,
       waits: new Map(),
+      scrolled: [],
     };
   }
   const state = window.__webpilot_state;
@@ -1676,6 +1677,41 @@
     return { success: true, count: (msg.elements || []).length };
   }
 
+  // ── Element screenshot ───────────────────────────────────────────────────
+
+  // Scroll the element into view, through every container that scrolls, and
+  // return its box in the document coordinates a screenshot is clipped in.
+  // `restoreScroll` puts the page back afterwards.
+  function revealElement(msg) {
+    const r = querySelectorOrErr(msg.selector);
+    if (r.error) return r.error;
+    state.scrolled = [];
+    for (let p = flatTreeParent(r.el); p; p = flatTreeParent(p)) {
+      state.scrolled.push({ el: p, left: p.scrollLeft, top: p.scrollTop });
+    }
+    r.el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const rect = r.el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) {
+      restoreScroll();
+      return err("InvalidArgument", `${JSON.stringify(msg.selector)} matches an element that takes up no space on the page, so there is nothing to capture`);
+    }
+    const x = Math.floor(rect.left + scrollX);
+    const y = Math.floor(rect.top + scrollY);
+    return {
+      x,
+      y,
+      width: Math.ceil(rect.right + scrollX) - x,
+      height: Math.ceil(rect.bottom + scrollY) - y,
+      exceeds_viewport: rect.left < 0 || rect.top < 0 || rect.right > innerWidth || rect.bottom > innerHeight,
+    };
+  }
+
+  function restoreScroll() {
+    for (const { el, left, top } of state.scrolled) el.scrollTo({ left, top, behavior: "instant" });
+    state.scrolled = [];
+    return { success: true };
+  }
+
   // ── Storage ──────────────────────────────────────────────────────────────
 
   function exportStorage() {
@@ -1953,6 +1989,10 @@
       case "removeAnnotations":
         document.getElementById("__webpilot_annotations")?.remove();
         return { success: true };
+      case "revealElement":
+        return revealElement(msg);
+      case "restoreScroll":
+        return restoreScroll();
       case "getElementCoords":
         return getElementCoords(msg);
       case "ping":

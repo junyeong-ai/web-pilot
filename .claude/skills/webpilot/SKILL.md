@@ -92,6 +92,7 @@ webpilot action click N --capture --snapshot-id ID      # ID from the latest cap
 webpilot action type N "text" --clear --snapshot-id ID  # without --clear it appends
 webpilot action upload N "/abs/path/file.pdf" --snapshot-id ID
 webpilot wait selector ".results" --timeout 10          # seconds
+webpilot capture --include screenshot --selector "#chart"  # that element only, wherever it is
 webpilot frame url "/checkout/"                         # then `frame main` to leave it
 ```
 

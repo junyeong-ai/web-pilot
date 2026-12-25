@@ -245,6 +245,16 @@ async function handleCapture(command) {
     result.screenshot_error =
       "screenshots are main-frame only and an iframe is active. Switch back to the main frame first.";
   } else if (include.has("screenshot") || opts.annotate) {
+    let element = null;
+    if (opts.selector) {
+      try {
+        await ensureBridge(tabId, 0);
+        element = await sendToContent(tabId, { type: "revealElement", selector: opts.selector }, 0);
+      } catch (e) {
+        return topErr(exceptionErr(e));
+      }
+      if (element.success === false) return topErr(element.error);
+    }
     try {
       // CDP captures the target's own surface, so a screenshot never depends
       // on the tab being the active tab of a foreground window. That is what
@@ -252,11 +262,16 @@ async function handleCapture(command) {
       // another window or app — `chrome.tabs.captureVisibleTab` would grab
       // whatever is visible (or fail), and on macOS raising the window can't
       // be forced anyway. It also needs no `<all_urls>` host grant, only the
-      // debugger this path already holds. Viewport and full-page differ only
-      // by `captureBeyondViewport`; headless takes the identical two shots.
+      // debugger this path already holds. `CdpSession::screenshot` says when it
+      // reaches beyond the viewport.
       result.screenshot_b64 = await withCdp(tabId, async (tid) => {
         const params = { format: "png" };
         if (opts.full_page) params.captureBeyondViewport = true;
+        if (element) {
+          const { x, y, width, height, exceeds_viewport } = element;
+          params.captureBeyondViewport = exceeds_viewport;
+          params.clip = { x, y, width, height, scale: 1 };
+        }
         const r = await cdpSend(tid, "Page.captureScreenshot", params);
         return r.data;
       });
@@ -273,12 +288,12 @@ async function handleCapture(command) {
     }
   }
 
-  // Strip the overlay as soon as the shot is taken — before anything that can
-  // fail below — so a capture error never leaves annotations in the live page
-  // for the next command (headless parity).
-  if (opts.annotate) {
+  // Put the page back as soon as the shot is taken — before anything that can
+  // fail below — so no overlay and no scroll outlives the capture that made it
+  // (headless parity).
+  if (opts.annotate || (opts.selector && activeFrameId === 0)) {
     try {
-      await sendToContent(tabId, { type: "removeAnnotations" }, 0, 3000);
+      await sendToContent(tabId, { type: opts.annotate ? "removeAnnotations" : "restoreScroll" }, 0, 3000);
     } catch {}
   }
 
