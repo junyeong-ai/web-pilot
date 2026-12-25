@@ -21,7 +21,7 @@ GH_TOKEN="$(gh auth token)" zizmor .
 
 - `cargo test` skips the suites that drive a real Chrome. Run the one for the surface you changed
   (`e2e_headless`, `e2e_browser`, `e2e_mcp`); `extension/content/` runs in both modes, so it needs the
-  first two. `npx @puppeteer/browsers install` unpacks a Chrome for Testing into `chrome/`.
+  first two. `npx @puppeteer/browsers install chrome@stable` unpacks a Chrome for Testing into `chrome/`.
   `WEBPILOT_CHROME="<path to it>" cargo test -p webpilot-cli --locked --test e2e_headless -- --ignored`
 - `webpilot` on PATH is the installed release, and the `webpilot` skill a session loads is the installed
   copy in `~/.claude/skills`: neither shows your change. Run `target/debug/webpilot`.
