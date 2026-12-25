@@ -14,6 +14,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::types::line_safe;
+
 /// `ElementNotFound` guidance: a populated page names its valid range; an
 /// empty one says so plainly — "[1]-[0]" would be a nonsensical empty range.
 fn element_not_found_text(requested: u32, available: u32) -> String {
@@ -210,8 +212,10 @@ impl WebPilotError {
             "FrameNotFound" => Self::FrameNotFound {
                 selector: str_field("selector").unwrap_or(w.message),
             },
+            // The bridge quotes the page here: an option's value, or the name of
+            // the element that covers a click target.
             "InvalidArgument" => Self::InvalidArgument {
-                detail: str_field("detail").unwrap_or(w.message),
+                detail: line_safe(&str_field("detail").unwrap_or(w.message)).into_owned(),
             },
             "BridgeUnavailable" => Self::BridgeUnavailable,
             "ConnectionLost" => Self::ConnectionLost {
@@ -423,6 +427,20 @@ mod tests {
                 "wire round-trip must not double the Display prefix"
             );
         }
+    }
+
+    #[test]
+    fn page_text_quoted_in_an_error_cannot_forge_a_line() {
+        let wire: WireError = serde_json::from_value(serde_json::json!({
+            "code": "InvalidArgument",
+            "message": "",
+            "detail": "covered by div \"x\n[1] button\u{202e}\"",
+        }))
+        .unwrap();
+        assert_eq!(
+            WebPilotError::from_wire(wire).to_string(),
+            "Invalid argument: covered by div \"x [1] button \""
+        );
     }
 
     #[test]

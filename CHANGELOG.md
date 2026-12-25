@@ -9,12 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A click that another element would receive says which one: `Click target is
+  covered by button "Accept" inside div#banner role=dialog "Cookie consent"`.
+  It reported only that the target does not receive pointer events.
 - A listing row shows a label only where it differs from the element's text.
 
 ### Fixed
 
 - `find` shows an icon button's accessible name. It matched the button by that
   name and then listed it as `""`, so matches could not be told apart.
+- Page text quoted in an `InvalidArgument` error can no longer reorder or split
+  the line it is printed on.
 
 ## [0.15.5] - 2026-12-20
 

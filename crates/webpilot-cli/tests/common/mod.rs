@@ -629,6 +629,11 @@ pub fn assert_observation_contract(run: impl Fn(&[&str]) -> Output, base: &str) 
         "covered controls must not be activated: {}",
         stdout(&covered)
     );
+    assert!(
+        stdout(&covered).contains("covered by div#overlay"),
+        "the error must name what covers the target: {}",
+        stdout(&covered)
+    );
     assert_eq!(read(&["eval", "window.executed"])["result"], "1");
     read(&[
         "eval",

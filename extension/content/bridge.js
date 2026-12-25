@@ -960,6 +960,34 @@
     return window.top === window; // _self
   }
 
+  // Name an element that may be missing from the listing, such as an overlay, in
+  // the listing's own notation. An overlay often has no id, role or name, and
+  // then its classes are all that tells it apart.
+  function describeElement(el) {
+    const id = el.getAttribute("id");
+    const role = semanticRole(el);
+    const name = accessibleName(el);
+    const tag = el.tagName.toLowerCase();
+    let text = tag;
+    if (id) text += `#${clip(id, 50)}`;
+    else if (el.classList.length > 0) text += `.${clip([...el.classList].join("."), 80)}`;
+    if (role && role !== tag && role !== "generic") text += ` role=${role}`;
+    if (name) text += ` ${JSON.stringify(clip(name, 80))}`;
+    return text;
+  }
+
+  // Why no press reaches `el`: what the point lands on instead, and the overlay
+  // that belongs to, up to where its ancestors start to hold `el` as well.
+  function unreachableClick(el, blocker) {
+    const unreachable = "Click target does not receive pointer events at its action point";
+    if (!blocker) return unreachable;
+    if (composedContains(blocker, el)) return `${unreachable}: they go to ${describeElement(blocker)} around it`;
+    let overlay = blocker;
+    for (let p = flatTreeParent(overlay); p && !composedContains(p, el); p = flatTreeParent(p)) overlay = p;
+    const within = overlay === blocker ? "" : ` inside ${describeElement(overlay)}`;
+    return `Click target is covered by ${describeElement(blocker)}${within}. Close or move what covers it, then capture the page again`;
+  }
+
   function prepareClick(msg) {
     const r = resolveIndex(msg.index);
     if (r.error) return r.error;
@@ -968,6 +996,7 @@
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     let point = null;
     let inViewport = false;
+    let blocker = null;
     // One rect per layout fragment, never the bounding box: the box around a link
     // wrapped over two lines can have its centre in the gap, off the link.
     for (const [fragment_index, rect] of Array.from(el.getClientRects()).entries()) {
@@ -986,8 +1015,9 @@
         point = { fragment_index, x_fraction: (x - rect.left) / rect.width, y_fraction: (y - rect.top) / rect.height };
         break;
       }
+      blocker ??= hit;
     }
-    if (!point) return err("InvalidArgument", inViewport ? "Click target does not receive pointer events at its action point" : "Click target is outside the viewport");
+    if (!point) return err("InvalidArgument", inViewport ? unreachableClick(el, blocker) : "Click target is outside the viewport");
     if (msg.watch) {
       finishClick();
       const effects = { event: null, navigates: false, frame_navigates: false, downloads: false };
