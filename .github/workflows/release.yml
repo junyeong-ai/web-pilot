@@ -81,7 +81,7 @@ jobs:
           version: 0.17.1
           use-cache: false
 
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         if: matrix.glibc
         with:
           tool: cargo-zigbuild
