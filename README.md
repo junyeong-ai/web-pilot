@@ -6,10 +6,10 @@
 > **[English](README.en.md)** | **한국어**
 
 **AI 에이전트가 Chrome을 쓰게 하는 CLI이자 MCP 서버입니다.**
-페이지를 번호가 붙은 요소 목록으로 읽고, 그 번호로 누르고 입력합니다.
+페이지를 보이는 대로 읽고, 버튼과 입력창에 붙은 번호로 누르고 입력합니다.
 
 - **바로 시작** — 첫 명령이 Chrome을 띄우고, 다음 명령부터는 같은 Chrome에 다시 연결합니다.
-- **짧은 출력** — HTML 전체 대신 누르거나 입력할 수 있는 요소만 보여 줍니다.
+- **짧은 출력** — HTML 대신 화면에 보이는 글과 요소를 읽는 순서대로 보여 줍니다. iframe 안도 함께 읽습니다.
 - **로그인된 Chrome** — `--browser`를 붙이면 평소 쓰는 Chrome을 로그인 상태 그대로 씁니다.
 - **여럿이 동시에** — 에이전트마다 자기 탭을 지정하므로 서로의 페이지를 건드리지 않습니다.
 - **오조작 방지** — 페이지가 바뀌면 예전 번호를 거절하고, 정책으로 동작별 허용과 차단을 정합니다.
@@ -36,18 +36,23 @@ Claude Code와 Codex가 읽는 스킬도 함께 설치됩니다. 이제 에이�
 webpilot capture --url "http://localhost:8700/"
 webpilot find --label "Email" --fill "ada@acme.com" &&
 webpilot find --label "Password" --fill "s3cret" &&
-webpilot find --role button --text "Sign in" --click --capture
+webpilot find --role button --text "Sign in" --click &&
+webpilot wait text "Orders" --capture
 ```
 
-첫 명령의 출력입니다. 한 줄이 누르거나 입력할 수 있는 요소 하나입니다.
+첫 명령의 출력입니다. 대괄호 안이 누르거나 입력할 수 있는 요소입니다.
 
 ```
-[1] a role=link "Acme Tasks" href="/" @navigation
-[2] input#email role=textbox "you@acme.com" label="Email" type=email autocomplete=email @form
-[3] input#pw "Password" type=password autocomplete=current-password @form
-[4] button "Sign in" @form
---- Snapshot: ID ---
---- Page: http://localhost:8700/ "Acme Tasks" in tab TAB ---
+Page: http://localhost:8700/ "Acme Tasks" in tab TAB
+Snapshot: ID
+View: the whole page
+
+[1 link "Acme Tasks" href="/"]
+# Sign in
+[2 textbox "Email" type=email placeholder="you@acme.com"]
+[3 input "Password" type=password]
+Forgot it? [4 link "Reset your password" href="/reset"]
+[5 button "Sign in"]
 ```
 
 번호로 동작할 때는 그 번호와 함께 나온 `Snapshot` ID를 넘깁니다. 그 사이 페이지가 바뀌었으면 동작하지 않고 다시 읽으라고 알려 줍니다.
@@ -85,12 +90,13 @@ webpilot capture --tab ID --browser
 
 | 하려는 일 | 명령 |
 |---|---|
-| 페이지 읽기 | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
+| 페이지 읽기 | `capture`는 화면에 보이는 부분, `--full-page`는 전체. `--include text` · `screenshot` · `pdf` · `accessibility` |
 | 화면 일부나 전체를 저장 | `capture --include screenshot`에 `--selector CSS` · `--full-page` · `--annotate`, 저장 위치는 `--output 경로` |
-| 찾아서 바로 동작 | `find --label` · `--text` · `--role` · `--placeholder` · `--tag`에 `--click` 또는 `--fill 값` |
+| 찾아서 바로 동작 | `find --label` · `--text` · `--role` · `--placeholder` · `--tag`에 `--click` · `--fill 값` · `--select 옵션` · `--hover` |
 | 번호로 동작 | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |
+| 번호가 없는 곳(캔버스, 지도)에 동작 | `action click X,Y` · `hover` · `drag` · `scroll --over X,Y`, 입력은 `action type focus 글자` |
 | 키 입력, 스크롤, 이동 | `action key-press` · `scroll` · `navigate` · `back` · `forward` · `reload` |
-| 기다리기 | `wait selector` · `text` · `navigation` · `idle` |
+| 기다리기 | `wait text` · `selector`(사라질 때까지는 `--gone`) · `change` · `navigation` · `idle` |
 | 탭과 프레임 | `tab` · `frame` |
 | 페이지 안의 코드와 요청 | `eval` · `dom` · `fetch` · `console` · `network` |
 | 로그인 상태 | `cookie` · `session export` · `session import` |
@@ -151,7 +157,7 @@ claude mcp add webpilot -- webpilot mcp     # Claude Code
 ```
 
 - 페이지를 읽고 조작하는 `browser_*` 툴 23개를 제공합니다. 쿠키, 세션, 기기, 정책은 CLI에서만 다룹니다.
-- 동작 툴은 화면에 보이는 요소와 새로 생긴 요소를 함께 돌려줍니다. 필요 없으면 `capture: false`를 넘기세요.
+- 동작 툴은 동작한 뒤 화면에 보이는 내용을 돌려줍니다. 필요 없으면 `capture: false`를 넘기세요.
 - **여러 에이전트가 같은 Chrome을 쓸 때**는 서버가 하나든 여럿이든 각자 `browser_tabs`로 새 탭을 열고 그 ID를 `tab` 인자로 넘기세요. 쿠키까지 나누려면 서버마다 다른 `--context`를 줍니다.
 - MCP 2026-07-28, 2025-11-25, 2025-06-18을 지원합니다.
 
@@ -262,7 +268,7 @@ curl -fsSL https://raw.githubusercontent.com/junyeong-ai/web-pilot/main/scripts/
 | `1` | 일반 오류, 세션 오류, 다른 프로세스가 쓰는 컨텍스트(`ContextInUse`) |
 | `2` | 잘못된 CLI 사용법 |
 | `3` | 연결 문제: `ConnectionLost` · `BridgeUnavailable` · `VersionMismatch` |
-| `4` | 대상 없음: `ElementNotFound` · `StaleSnapshot` · `SelectorNotFound` · `TabNotFound` · `NoPinnedTab` · `ContextNotFound` · `CookieNotFound` · `FrameNotFound` |
+| `4` | 대상 없음: `ElementNotFound` · `StaleSnapshot` · `SelectorNotFound` · `NoMatch` · `TabNotFound` · `NoPinnedTab` · `ContextNotFound` · `CookieNotFound` · `FrameNotFound` |
 | `5` | 시간 초과: `Timeout` · `TabUnresponsive` |
 | `6` | 정책 차단: `PolicyDenied` |
 | `7` | 잘못된 입력: `InvalidArgument` |

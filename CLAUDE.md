@@ -61,8 +61,8 @@ and what neither the code, the output nor an error tells them at the moment they
   `navigateBoundTab()`. A tab or frame that vanished is a typed error, never a silent fallback.
 - **The page is hostile.** It can read and forge anything in the MAIN world, so state the agent relies on stays in the
   bridge's isolated world, and what is read back from MAIN is checked for shape and never taken as proof. A
-  page-controlled string is clipped with `clip()` when extracted and passes `line_safe` when rendered; otherwise a
-  title can forge a footer line.
+  page-controlled string is clipped with `clip()` when extracted and passes `line_safe` or `page_text` when rendered,
+  and what WebPilot says itself comes before the page; otherwise a text can forge a control or a line of ours.
 - **A service-worker listener that outlives a request** is registered at the top level of `service-worker.js`.
   Registered later, it does not wake a suspended worker, and the event is lost.
 

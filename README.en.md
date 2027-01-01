@@ -6,10 +6,10 @@
 > **English** | **[한국어](README.md)**
 
 **A CLI and MCP server that lets AI agents use Chrome.**
-It reads a page as a numbered list of elements, then presses and types by number.
+It reads a page as it looks, then presses and types by the number on each button and field.
 
 - **Starts at once** — the first command launches Chrome, and later commands reconnect to it.
-- **Short output** — you get what can be pressed or filled, not the whole HTML.
+- **Short output** — you get the text and controls in view, in reading order, not the HTML. iframes are read too.
 - **Your logged-in Chrome** — add `--browser` to use the Chrome you already use, with its logins.
 - **Several at a time** — each agent names its own tab, so none touches another's page.
 - **Guarded actions** — numbers from an outdated page are refused, and a policy allows or denies each kind of action.
@@ -36,18 +36,23 @@ The agent runs commands like these, and so can you.
 webpilot capture --url "http://localhost:8700/"
 webpilot find --label "Email" --fill "ada@acme.com" &&
 webpilot find --label "Password" --fill "s3cret" &&
-webpilot find --role button --text "Sign in" --click --capture
+webpilot find --role button --text "Sign in" --click &&
+webpilot wait text "Orders" --capture
 ```
 
-The first one prints the page, one line for each element that can be pressed or filled.
+The first one prints the page. What stands in brackets can be pressed or filled.
 
 ```
-[1] a role=link "Acme Tasks" href="/" @navigation
-[2] input#email role=textbox "you@acme.com" label="Email" type=email autocomplete=email @form
-[3] input#pw "Password" type=password autocomplete=current-password @form
-[4] button "Sign in" @form
---- Snapshot: ID ---
---- Page: http://localhost:8700/ "Acme Tasks" in tab TAB ---
+Page: http://localhost:8700/ "Acme Tasks" in tab TAB
+Snapshot: ID
+View: the whole page
+
+[1 link "Acme Tasks" href="/"]
+# Sign in
+[2 textbox "Email" type=email placeholder="you@acme.com"]
+[3 input "Password" type=password]
+Forgot it? [4 link "Reset your password" href="/reset"]
+[5 button "Sign in"]
 ```
 
 To act on a number, pass the `Snapshot` ID it came with. If the page has changed since, nothing is pressed and the error says to read it again.
@@ -85,12 +90,13 @@ webpilot capture --tab ID --browser
 
 | To do this | Use |
 |---|---|
-| Read a page | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
+| Read a page | `capture` for what is in view, `--full-page` for all of it. `--include text` · `screenshot` · `pdf` · `accessibility` |
 | Save part or all of the screen | `capture --include screenshot` with `--selector CSS` · `--full-page` · `--annotate`, to `--output PATH` |
-| Find and act | `find --label` · `--text` · `--role` · `--placeholder` · `--tag` with `--click` or `--fill VALUE` |
+| Find and act | `find --label` · `--text` · `--role` · `--placeholder` · `--tag` with `--click` · `--fill VALUE` · `--select OPTION` · `--hover` |
 | Act by number | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |
+| Act where there is no number (a canvas, a map) | `action click X,Y` · `hover` · `drag` · `scroll --over X,Y`, and `action type focus TEXT` |
 | Press keys, scroll, navigate | `action key-press` · `scroll` · `navigate` · `back` · `forward` · `reload` |
-| Wait | `wait selector` · `text` · `navigation` · `idle` |
+| Wait | `wait text` · `selector` (`--gone` until it goes) · `change` · `navigation` · `idle` |
 | Tabs and frames | `tab` · `frame` |
 | Code and requests in the page | `eval` · `dom` · `fetch` · `console` · `network` |
 | Work with a login | `cookie` · `session export` · `session import` |
@@ -151,7 +157,7 @@ For other MCP hosts, register it like this. `args` also takes `--browser` or `--
 ```
 
 - It offers 23 `browser_*` tools for reading and operating pages. Cookies, sessions, devices and policy stay in the CLI.
-- Action tools return the elements in view and the ones the action added. Pass `capture: false` to skip that.
+- Action tools return what is in view after the action. Pass `capture: false` to skip that.
 - **When several agents use the same Chrome**, through one server or several, each opens its own tab with `browser_tabs` and passes that ID as `tab`. To separate cookies too, give each server its own `--context`.
 - It supports MCP 2026-07-28, 2025-11-25 and 2025-06-18.
 
@@ -262,7 +268,7 @@ An error says what to do next. These are the cases it cannot settle.
 | `1` | General or session error, or a context another process holds (`ContextInUse`) |
 | `2` | Wrong CLI usage |
 | `3` | Connection: `ConnectionLost` · `BridgeUnavailable` · `VersionMismatch` |
-| `4` | Not found: `ElementNotFound` · `StaleSnapshot` · `SelectorNotFound` · `TabNotFound` · `NoPinnedTab` · `ContextNotFound` · `CookieNotFound` · `FrameNotFound` |
+| `4` | Not found: `ElementNotFound` · `StaleSnapshot` · `SelectorNotFound` · `NoMatch` · `TabNotFound` · `NoPinnedTab` · `ContextNotFound` · `CookieNotFound` · `FrameNotFound` |
 | `5` | Timed out: `Timeout` · `TabUnresponsive` |
 | `6` | Denied by policy: `PolicyDenied` |
 | `7` | Invalid input: `InvalidArgument` |

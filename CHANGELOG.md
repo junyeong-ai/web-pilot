@@ -7,11 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `capture` reads iframes with the page, also another site's, and their controls are
+  numbered with the rest. Reading a payment or login frame took a `frame` command
+  first and another to go back.
+- `action click`, `hover`, `drag` and `scroll --over` take a point `X,Y`, for what has
+  no element: a cell drawn on a canvas, a place on a map. A position in a screenshot is
+  that point. `action type focus TEXT` types key by key into what has the focus.
+- `wait change` ends when the page reads differently than at the last command, for a
+  result whose wording is not known.
+- `wait text` and `wait selector` take `--gone`, for a spinner, and every `wait` takes
+  `--capture`, which the MCP `browser_wait` does by default. A wait that was over as it
+  began says so. `wait text` also finds what an iframe shows.
+- `find` takes `--select` and `--hover`. Before, both took a capture and a number.
+- `action upload PATH` needs no number when the page has one file input.
+- `action scroll` also goes `left` and `right`.
+
 ### Changed
 
+- `capture` shows the page as it reads: its text with each control in its place,
+  `[14 button "Refund"]`, instead of a list of controls. The URL, title, snapshot ID
+  and how much lies outside the view come first.
+- `capture` shows what is in view. `--full-page` shows the whole page, for the text as
+  for a screenshot; scripts that read `capture --json` for elements further down need
+  it too. Numbers run over the whole page either way, and `find` searches all of it.
+- `action scroll` scrolls what lies in the middle of the view when the page itself
+  does not scroll, as in most web applications. It did nothing there.
+- `find --fill` and `--select` pass over what cannot take the value, so a button that
+  reads like the field no longer makes it ambiguous. An action says first that it
+  succeeded, and nothing matching is the error `NoMatch`, no longer `SelectorNotFound`.
+- The MCP tools `browser_click`, `browser_hover` and `browser_type` name their element
+  `target`, not `index`.
+- A screenshot has one image pixel to a CSS pixel where that loses little, and says
+  its scale otherwise. On a high-density screen it was scaled by a factor of its own.
 - With `--browser`, a tab the agent opens, navigates or has opened by a click stays
   behind the one you are viewing. It used to take over the window in the middle of
   whatever you were doing. `tab switch ID` is the one command that shows a tab.
+
+### Removed
+
+- From `capture --json`: `total_nodes`, `extraction_ms`, `subframes` and
+  `elements_truncated`. `lines`, `outside_view` and `truncated` say what they said.
+
+### Fixed
+
+- Elements inside a web component are numbered where they stand on the page. Their
+  order came from Chrome's memory and could differ between two captures of one page.
+- `diff` calls two captures of an unchanged page equal.
 
 ## [0.17.0] - 2027-01-01
 
