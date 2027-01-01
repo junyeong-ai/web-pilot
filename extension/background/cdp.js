@@ -1,28 +1,38 @@
-// Debugger transport: per-tab attach serialisation and command send.
+// Debugger transport: attach and command send.
 // Mirrors crates/webpilot-cli/src/cdp.rs.
 
 import { cdpSendMs, within } from "./session.js";
 
 const CDP_VERSION = "1.3";
 
-const cdpLocks = new Map();
-
-function pruneCdpLock(tabId) {
-  cdpLocks.delete(tabId);
-}
+// Tab id → its attached debugger: how many callers use it, and when it is ready. A
+// command that needs it while another part of the same command holds it shares it,
+// since Chrome refuses a second attach. Commands run one at a time (host.js), so the
+// banner Chrome shows for it goes away between them.
+const debuggers = new Map();
+const detaching = new Map();
 
 async function withCdp(tabId, fn) {
-  const prev = cdpLocks.get(tabId) || Promise.resolve();
-  const op = prev.then(async () => {
-    await chrome.debugger.attach({ tabId }, CDP_VERSION);
-    try {
-      return await fn(tabId);
-    } finally {
-      await chrome.debugger.detach({ tabId }).catch(() => {});
+  let held = debuggers.get(tabId);
+  if (!held) {
+    const free = detaching.get(tabId) ?? Promise.resolve();
+    held = { users: 0, ready: free.then(() => chrome.debugger.attach({ tabId }, CDP_VERSION)) };
+    debuggers.set(tabId, held);
+  }
+  held.users += 1;
+  try {
+    await held.ready;
+    return await fn(tabId);
+  } finally {
+    held.users -= 1;
+    if (held.users === 0) {
+      debuggers.delete(tabId);
+      const detached = chrome.debugger.detach({ tabId }).catch(() => {});
+      detaching.set(tabId, detached);
+      await detached;
+      detaching.delete(tabId);
     }
-  });
-  cdpLocks.set(tabId, op.catch(() => {}));
-  return op;
+  }
 }
 
 // `sessionId` addresses a child session the tab's debugger attached — a
@@ -88,4 +98,4 @@ async function cdpReemitContexts(tabId) {
   await cdpEnableRuntime(tabId);
 }
 
-export { cdpSend, cdpSendEffect, cdpEnableRuntime, cdpReemitContexts, isStaleContext, pruneCdpLock, withCdp };
+export { cdpSend, cdpSendEffect, cdpEnableRuntime, cdpReemitContexts, isStaleContext, withCdp };

@@ -30,6 +30,14 @@ fn element_not_found_text(requested: u32, available: u32) -> String {
     }
 }
 
+fn closed_tab_text(pinned_tab: Option<&str>) -> String {
+    let now = match pinned_tab {
+        Some(tab) => format!("commands act on tab {} again", line_safe(tab)),
+        None => "no open tab is pinned".into(),
+    };
+    format!("The tab opened for it was closed; {now}.")
+}
+
 /// Structured error type. Use `Display` for AI-friendly guidance.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WebPilotError {
@@ -56,6 +64,15 @@ pub enum WebPilotError {
 
     #[error("Navigation failed: {url}: {reason}")]
     NavigationFailed { url: String, reason: String },
+
+    /// A URL load that had opened a tab for itself failed with `cause`.
+    #[error("{cause}. {}", closed_tab_text(.pinned_tab.as_deref()))]
+    NewTabClosed {
+        cause: Box<WebPilotError>,
+        closed_tab: String,
+        /// The tab commands act on again, when it is still open.
+        pinned_tab: Option<String>,
+    },
 
     #[error("No web page open. Navigate to a URL first.")]
     NoPage,
@@ -141,6 +158,7 @@ impl WebPilotError {
             E::ConnectionLost { .. } | E::BridgeUnavailable | E::VersionMismatch { .. } => 3,
             E::InvalidArgument { .. } => 7,
             E::NavigationFailed { .. } | E::NoPage => 8,
+            E::NewTabClosed { cause, .. } => cause.exit_code(),
             E::Session { .. } | E::Other { .. } | E::ContextInUse { .. } => 1,
         }
     }
@@ -156,6 +174,7 @@ impl WebPilotError {
             E::Timeout { .. } => "Timeout",
             E::OutcomeUnknown { .. } => "OutcomeUnknown",
             E::NavigationFailed { .. } => "NavigationFailed",
+            E::NewTabClosed { cause, .. } => cause.code(),
             E::NoPage => "NoPage",
             E::FrameNotFound { .. } => "FrameNotFound",
             E::InvalidArgument { .. } => "InvalidArgument",
@@ -175,7 +194,15 @@ impl WebPilotError {
 
     /// Reconstruct a typed variant from the on-wire shape.
     /// Unknown codes map to `Other { detail: message }` — never fail to parse.
-    pub fn from_wire(w: WireError) -> Self {
+    pub fn from_wire(mut w: WireError) -> Self {
+        if let Some(closed_tab) = w.data.remove("closed_tab") {
+            let pinned_tab = w.data.remove("pinned_tab");
+            return Self::NewTabClosed {
+                cause: Box::new(Self::from_wire(w)),
+                closed_tab: closed_tab.as_str().unwrap_or_default().to_owned(),
+                pinned_tab: pinned_tab.and_then(|id| id.as_str().map(str::to_owned)),
+            };
+        }
         let f = &w.data;
         let str_field = |k: &str| f.get(k).and_then(|v| v.as_str()).map(str::to_owned);
         let u32_field = |k: &str| f.get(k).and_then(|v| v.as_u64()).map(|v| v as u32);
@@ -250,6 +277,20 @@ impl WebPilotError {
     /// Project to wire shape for protocol responses.
     pub fn to_wire(&self) -> WireError {
         use WebPilotError as E;
+        if let E::NewTabClosed {
+            cause,
+            closed_tab,
+            pinned_tab,
+        } = self
+        {
+            let mut wire = cause.to_wire();
+            wire.message = self.to_string();
+            wire.data
+                .insert("closed_tab".into(), closed_tab.as_str().into());
+            wire.data
+                .insert("pinned_tab".into(), pinned_tab.as_deref().into());
+            return wire;
+        }
         let mut data = serde_json::Map::new();
         let mut put = |k: &str, v: serde_json::Value| {
             data.insert(k.into(), v);
@@ -481,6 +522,26 @@ mod tests {
         let recovered: WebPilotError = serde_json::from_value(json).unwrap();
         assert_eq!(recovered, original);
         assert_eq!(recovered.exit_code(), 5);
+    }
+
+    #[test]
+    fn a_closed_new_tab_keeps_the_failure_it_closed_for() {
+        for pinned_tab in [Some("7".to_owned()), None] {
+            let original = WebPilotError::NewTabClosed {
+                cause: Box::new(WebPilotError::Timeout {
+                    kind: "navigation".into(),
+                    elapsed_ms: 15_000,
+                }),
+                closed_tab: "9".into(),
+                pinned_tab,
+            };
+            let json = serde_json::to_value(original.to_wire()).unwrap();
+            assert_eq!(json["code"], "Timeout");
+            assert_eq!(json["closed_tab"], "9");
+            assert_eq!(original.exit_code(), 5);
+            let recovered: WebPilotError = serde_json::from_value(json).unwrap();
+            assert_eq!(recovered, original);
+        }
     }
 
     #[test]

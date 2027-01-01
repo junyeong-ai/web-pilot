@@ -449,6 +449,10 @@ async fn handle_one_cli_request(
         .await;
     }
     let request: serde_json::Value = serde_json::from_str(line.trim())?;
+    let tab = request
+        .get("tab")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
 
     let cli_id = request.get("id").cloned();
 
@@ -513,7 +517,7 @@ async fn handle_one_cli_request(
     // acts on — notably `result: { type: "Config" }`, which the service worker
     // applies and then EARLY-RETURNS on (`host.js`), dropping this command (the
     // CLI then hangs out its whole response timeout) while adopting an
-    // attacker-chosen config. Emitting only the three protocol-defined fields
+    // attacker-chosen config. Emitting only the protocol-defined fields
     // discards every such field by construction, completing the "forward only
     // what policy validated" intent the command re-serialization began.
     let host_id = ids.fetch_add(1, Ordering::Relaxed);
@@ -525,6 +529,7 @@ async fn handle_one_cli_request(
         // The re-serialized parsed command — the validated, permitted shape, with
         // any field the strict `Command` types don't model already stripped.
         "command": serde_json::to_value(&command).expect("Command serializes (static shape)"),
+        "tab": tab,
         // The service worker re-injects MAIN-world console/network hooks after
         // every navigation but never reads the policy store (the host is the sole
         // sink); carry the current `eval`-gate verdicts so its re-arm honours a
@@ -568,7 +573,7 @@ async fn handle_one_cli_request(
         return Err(e.into());
     }
 
-    let timeout = webpilot::settings::timeouts().ipc_response;
+    let timeout = ipc::reply_timeout(&command);
     let mut response = match tokio::time::timeout(timeout, resp_rx).await {
         Ok(Ok(v)) => v,
         Ok(Err(_)) => {

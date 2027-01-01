@@ -1,9 +1,12 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use webpilot::protocol::{Command, ResponseData};
 
 use webpilot::types::line_safe_clip;
 
+use super::{seconds, whole_ms};
 use crate::output::CommandOutput;
 use crate::transport::{Transport, lift_error};
 
@@ -18,7 +21,12 @@ pub enum TabCommand {
     /// Pin a tab: later commands act on it.
     Switch { tab_id: String },
     /// Open a tab, load the URL in it, and pin it.
-    New { url: String },
+    New {
+        url: String,
+        /// How long the page may take to load [default: `[timeouts] navigation_ms`].
+        #[arg(long, value_name = "SECONDS", value_parser = seconds)]
+        timeout: Option<Duration>,
+    },
     /// Close a tab.
     Close { tab_id: String },
     /// Pin the one tab whose URL contains the pattern; several matches are an error.
@@ -33,7 +41,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: TabArgs) -> Result<Comma
     match args.command {
         None => list_tabs(transport).await,
         Some(TabCommand::Switch { tab_id }) => switch_tab(transport, tab_id).await,
-        Some(TabCommand::New { url }) => new_tab(transport, &url).await,
+        Some(TabCommand::New { url, timeout }) => new_tab(transport, url, timeout).await,
         Some(TabCommand::Close { tab_id }) => close_tab(transport, tab_id).await,
         Some(TabCommand::Find { url }) => find_tab(transport, &url).await,
     }
@@ -84,10 +92,15 @@ async fn switch_tab<T: Transport>(transport: &mut T, tab_id: String) -> Result<C
     Ok(CommandOutput::Ok(format!("Switched to tab {tab_id}")))
 }
 
-async fn new_tab<T: Transport>(transport: &mut T, url: &str) -> Result<CommandOutput> {
+async fn new_tab<T: Transport>(
+    transport: &mut T,
+    url: String,
+    timeout: Option<Duration>,
+) -> Result<CommandOutput> {
     let result = transport
         .send(Command::TabNew {
-            url: url.to_string(),
+            url,
+            timeout_ms: timeout.map(whole_ms),
         })
         .await?;
     // Report the tab's real landed URL/title from the response — the transport
@@ -99,6 +112,7 @@ async fn new_tab<T: Transport>(transport: &mut T, url: &str) -> Result<CommandOu
             error,
             new_tab,
             downloads,
+            tab_id: _,
             dom: _,
             url_changed: _,
             capture_error: _,

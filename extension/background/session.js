@@ -6,9 +6,10 @@
 // hoisted function declaration that is only called after both modules evaluated.
 import { rearmMonitors } from "./state.js";
 
-// The pinned tab's frame scope. Each tab keeps its own in `frameScopes`, so a
-// tab the agent returns to — by `tab switch` or an MCP `tab` argument — acts in
-// the frame it was switched into, as headless keeps one record per tab.
+// The tab the running command acts in, and its frame scope: the pinned tab, or the
+// one the command's request names (`enterTab`). Each tab keeps its scope in
+// `frameScopes`, so returning to it acts in the frame it was switched into, as
+// headless keeps one record per tab.
 let activeFrameId = 0;
 const frameScopes = {};
 // The main-frame document each tab held when the agent's last command there
@@ -17,10 +18,18 @@ const frameScopes = {};
 // `TabRecord::ObservedDocument`.
 const observedDocuments = {};
 let activeTabId = null;
-// A borrowed pin is the tab the user was viewing, taken by a read while nothing
-// was pinned: commands act on it, but loading a URL opens a tab of the agent's
-// own rather than replacing the user's page.
 let activeTabBorrowed = false;
+// The pinned tab, where a command that names no tab acts. A borrowed pin is the
+// tab the user was viewing, taken by a read while nothing was pinned: commands act
+// on it, but loading a URL opens a tab of the agent's own rather than replacing the
+// user's page.
+let pin = { tabId: null, borrowed: false };
+// Whether the running command acts in a tab its request names: the pin is then
+// other callers' to rely on, and nothing this command does moves it.
+let inNamedTab = false;
+// The tabs agents opened. An agent works there without the tab being pinned, so a
+// document it loads between two commands is looked after as the pinned tab's are.
+const openedTabs = new Set();
 // The armed-monitor intent is AGENT-level, not per-tab — the headless model
 // exactly (one persisted flag per kind, re-armed on the pinned tab at every
 // pin move and navigation settle). Keying it by tab id would tie the intent to
@@ -49,17 +58,17 @@ function ensureRestored() {
   if (!restorePromise) {
     restorePromise = (async () => {
       const data = await chrome.storage.session.get([
-        "activeTabId",
-        "activeTabBorrowed",
+        "pin",
+        "openedTabs",
         "frameScopes",
         "observedDocuments",
         "monitoring",
       ]);
-      if (data?.activeTabId != null) activeTabId = data.activeTabId;
-      activeTabBorrowed = data?.activeTabBorrowed === true;
+      if (data?.pin) pin = data.pin;
+      data?.openedTabs?.forEach((id) => openedTabs.add(id));
       Object.assign(frameScopes, data?.frameScopes);
       Object.assign(observedDocuments, data?.observedDocuments);
-      activeFrameId = frameScopes[activeTabId] ?? 0;
+      actIn(pin);
       if (data?.monitoring) {
         monitoringState.console = !!data.monitoring.console;
         monitoringState.network = !!data.monitoring.network;
@@ -74,7 +83,7 @@ function ensureRestored() {
   return restorePromise;
 }
 
-// Scope the pinned tab's commands to frame `id` (0 is its main frame).
+// Scope the running command's tab to frame `id` (0 is its main frame).
 function setActiveFrameId(id) {
   activeFrameId = id;
   if (activeTabId == null) return;
@@ -86,10 +95,11 @@ function setActiveFrameId(id) {
 // Drop every record a closed tab kept. The caller has restored the session, so
 // the write cannot replace records not yet read back.
 function forgetTab(tabId) {
-  if (!(tabId in frameScopes) && !(tabId in observedDocuments)) return;
+  if (!(tabId in frameScopes) && !(tabId in observedDocuments) && !openedTabs.has(tabId)) return;
   delete frameScopes[tabId];
   delete observedDocuments[tabId];
-  chrome.storage.session?.set({ frameScopes, observedDocuments });
+  openedTabs.delete(tabId);
+  chrome.storage.session?.set({ frameScopes, observedDocuments, openedTabs: [...openedTabs] });
 }
 
 // The document the agent's last command left `tabId` on, or null.
@@ -97,16 +107,16 @@ function observedDocument(tabId) {
   return observedDocuments[tabId] ?? null;
 }
 
-// The pinned tab's main-frame document, or null while nothing is pinned.
-async function pinnedDocument() {
+// The main-frame document of the running command's tab, or null without one.
+async function activeDocument() {
   const tabId = activeTabId;
   if (tabId == null) return null;
   const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
   return frame?.documentId ? { tabId, documentId: frame.documentId } : null;
 }
 
-// Record `document` as the one the agent last saw in its tab, unless that tab
-// is no longer pinned: a closed tab keeps no record.
+// Record `document` as the one the agent last saw in its tab, unless the command
+// has left that tab: a closed tab keeps no record.
 function recordObservedDocument(document) {
   if (!document || document.tabId !== activeTabId) return;
   if (observedDocuments[document.tabId] === document.documentId) return;
@@ -114,13 +124,50 @@ function recordObservedDocument(document) {
   chrome.storage.session?.set({ observedDocuments });
 }
 
-// Pin the tab commands act on, in its own frame scope. Every pin is the
-// agent's own unless a read borrowed the user's viewed tab.
-function pinTab(tabId, { borrowed = false } = {}) {
+// Act in a tab, in its own frame scope.
+function actIn({ tabId, borrowed }) {
   activeTabId = tabId;
   activeTabBorrowed = borrowed;
   activeFrameId = frameScopes[tabId] ?? 0;
-  chrome.storage.session?.set({ activeTabId: tabId, activeTabBorrowed: borrowed });
+}
+
+// Act in `tabId` and pin it, so the commands that follow act there. Every pin is
+// the agent's own unless a read borrowed the user's viewed tab. A command sent to a
+// named tab goes on in `tabId`, a popup it opened, and leaves the pin.
+function pinTab(tabId, { borrowed = false } = {}) {
+  actIn({ tabId, borrowed });
+  if (inNamedTab) return;
+  pin = { tabId, borrowed };
+  chrome.storage.session?.set({ pin });
+}
+
+// Run the next command in the tab its request names, until `leaveTab`.
+async function enterTab(tabId) {
+  const tab = /^\d+$/.test(tabId) ? await chrome.tabs.get(Number(tabId)).catch(() => null) : null;
+  if (!tab) throw tabGone(tabId);
+  inNamedTab = true;
+  actIn({ tabId: tab.id, borrowed: false });
+  await rearmMonitors(tab.id);
+}
+
+function leaveTab() {
+  inNamedTab = false;
+  actIn(pin);
+}
+
+// A tab an agent opened, by loading a URL or from a page it acted on.
+function recordOpenedTab(tabId) {
+  openedTabs.add(tabId);
+  chrome.storage.session?.set({ openedTabs: [...openedTabs] });
+}
+
+// Whether an agent works in `tabId`, as opposed to the user.
+function isAgentTab(tabId) {
+  return tabId === activeTabId || tabId === pin.tabId || openedTabs.has(tabId);
+}
+
+function tabGone(tabId) {
+  return Object.assign(new Error(`Tab not found: ${tabId}`), { code: "TabNotFound", data: { tab_id: String(tabId) } });
 }
 
 // Release the pin: the next command starts over from first use.
@@ -133,9 +180,9 @@ function currentPin() {
   return { tabId: activeTabId, borrowed: activeTabBorrowed, frameId: activeFrameId };
 }
 
-function restorePin(pin) {
-  pinTab(pin.tabId, { borrowed: pin.borrowed });
-  setActiveFrameId(pin.frameId);
+function restorePin(previous) {
+  pinTab(previous.tabId, { borrowed: previous.borrowed });
+  setActiveFrameId(previous.frameId);
 }
 
 function saveMonitoringState() {
@@ -185,8 +232,21 @@ function applyHostConfig(cfg) {
   if (Number.isFinite(paint) && paint >= 0) hostConfig.annotationPaintMs = paint;
 }
 
+// The limit the running command's caller set, as `LocalTransport::time_limit`.
+let commandLimitMs = null;
+
+function setCommandLimit(limitMs) {
+  commandLimitMs = limitMs ?? null;
+}
+
+// How long the running command waits for a page: as long as its caller said, or
+// else as configured.
+function pageLimitMs(configuredMs) {
+  return commandLimitMs ?? configuredMs;
+}
+
 function navigationTimeoutMs() {
-  return hostConfig.navigationTimeoutMs;
+  return pageLimitMs(hostConfig.navigationTimeoutMs);
 }
 
 // How long one debugger command may go unanswered.
@@ -213,31 +273,30 @@ function annotationPaintMs() {
 const PROBE_MS = 2000;
 
 // ── Active tab ──────────────────────────────────────────────────────────────
-// Browser mode binds every command to ONE tab, as headless binds to one target,
-// but it shares Chrome with its user, so the pin records how it was chosen. With
-// nothing pinned, loading a URL opens a tab of the agent's own, a read borrows
-// the tab the user is viewing, and any other command is refused (NoPinnedTab):
+// A command acts in the tab its request names, or else in the pinned one, as in
+// headless. Browser mode shares Chrome with its user, so the pin records how it
+// was chosen. With nothing pinned, loading a URL opens a tab of the agent's own, a
+// read borrows the tab the user is viewing, and any other command is refused
+// (NoPinnedTab):
 // an effect never lands on a page the agent has neither opened nor observed.
 // Effects act on a borrowed tab, but loading a URL opens a new tab rather than
 // replacing the user's page. Once set, the pin moves only by `tab new` /
 // `tab switch` / a tab a URL load or the acted-on page opened, and `tab close`
 // on it releases it. A tab that vanishes any other way is a typed
-// TabNotFound — never a silent retarget to whatever tab is focused. One pin per
-// extension by design: agents that share it name their tab on each MCP call, and
-// separate cookies and storage are a headless `--context` feature.
+// TabNotFound — never a silent retarget to whatever tab is focused. There is one
+// pin per extension: agents that share the browser name their tab with each
+// command, and separate cookies and storage are a headless `--context` feature.
 // The pin lives as long as the browser session (storage.session): tab ids mean
 // nothing across a restart, so a fresh session starts unpinned like a first run.
 
-// The pinned tab, or the typed TabNotFound a vanished pin raises; `null` when
-// nothing is pinned. No http filtering here: the resolvers below apply it.
-async function pinnedTabOrThrow() {
+// The running command's tab, or the typed TabNotFound one that vanished raises;
+// `null` when nothing is pinned. No http filtering here: the resolvers below apply
+// it.
+async function activeTabOrThrow() {
   if (activeTabId == null) return null;
   const tab = await chrome.tabs.get(activeTabId).catch(() => null);
-  if (tab) return tab;
-  const e = new Error(`Tab not found: ${activeTabId}`);
-  e.code = "TabNotFound";
-  e.data = { tab_id: String(activeTabId) };
-  throw e;
+  if (!tab) throw tabGone(activeTabId);
+  return tab;
 }
 
 // The tab the user is viewing: the active tab of the last focused window.
@@ -250,21 +309,21 @@ async function viewedTab() {
 // it has no bridge, so the caller reports NoPage (navigate first) rather than a
 // confusing BridgeUnavailable from a failed inject.
 async function resolveActiveTab() {
-  const pinned = await pinnedTabOrThrow();
-  if (!pinned) {
+  const tab = await activeTabOrThrow();
+  if (!tab) {
     const e = new Error("No tab is pinned yet");
     e.code = "NoPinnedTab";
     throw e;
   }
-  return pinned.url?.startsWith("http") ? pinned : null;
+  return tab.url?.startsWith("http") ? tab : null;
 }
 
 // The tab a read observes. With nothing pinned it borrows the tab the user is
 // viewing, so the commands that follow act on the page this read reported. A
 // borrow is a pin move, so armed monitors follow it as they follow every other.
 async function resolveTabForRead() {
-  const pinned = await pinnedTabOrThrow();
-  if (pinned) return pinned.url?.startsWith("http") ? pinned : null;
+  const tab = await activeTabOrThrow();
+  if (tab) return tab.url?.startsWith("http") ? tab : null;
   const viewed = await viewedTab();
   if (!viewed?.url?.startsWith("http")) return null;
   pinTab(viewed.id, { borrowed: true });
@@ -275,27 +334,35 @@ async function resolveTabForRead() {
 export {
   acceptDialogs,
   PROBE_MS,
+  activeDocument,
   activeFrameId,
   activeTabBorrowed,
   activeTabId,
+  activeTabOrThrow,
   annotationPaintMs,
   applyHostConfig,
   cdpSendMs,
   currentPin,
+  enterTab,
   ensureRestored,
   forgetTab,
+  inNamedTab,
+  isAgentTab,
+  leaveTab,
   monitoringState,
   navigationTimeoutMs,
   observedDocument,
+  pageLimitMs,
+  pin,
   pinTab,
-  pinnedDocument,
-  pinnedTabOrThrow,
   recordObservedDocument,
+  recordOpenedTab,
   resolveActiveTab,
   resolveTabForRead,
   restorePin,
   saveMonitoringState,
   setActiveFrameId,
+  setCommandLimit,
   sleep,
   unpinTab,
   viewedTab,

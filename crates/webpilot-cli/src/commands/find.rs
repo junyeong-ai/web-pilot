@@ -3,10 +3,11 @@ use clap::Args;
 use webpilot::Action;
 use webpilot::capture::{CaptureField, CaptureOpts};
 use webpilot::protocol::{Command, ResponseData};
-use webpilot::types::{InteractiveElement, line_safe, line_safe_clip};
+use webpilot::types::{InteractiveElement, line_safe};
 
+use super::action::{Effect, snapshot_after};
 use crate::output::CommandOutput;
-use crate::transport::{Transport, lift_error};
+use crate::transport::Transport;
 
 // Derives serde alongside clap so the MCP `browser_find` tool deserializes the
 // same struct the CLI parses — one filter surface, no parallel mapping. Unknown
@@ -47,6 +48,10 @@ pub struct FindArgs {
     #[arg(long, allow_hyphen_values = true)]
     #[serde(default)]
     pub fill: Option<String>,
+    /// With --click or --fill: capture the DOM after it.
+    #[arg(long)]
+    #[serde(default)]
+    pub capture: bool,
 }
 
 pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<CommandOutput> {
@@ -92,6 +97,12 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
         }
         .into());
     }
+    if args.capture && !args.click && args.fill.is_none() {
+        return Err(webpilot::WebPilotError::InvalidArgument {
+            detail: "capture shows the page after an action; add click or fill".into(),
+        }
+        .into());
+    }
 
     let result = transport
         .send(Command::Capture {
@@ -99,6 +110,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
             opts: CaptureOpts::default(),
             url: None,
             accept_dialogs: false,
+            timeout_ms: None,
         })
         .await?;
 
@@ -221,60 +233,41 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
         .into());
     }
 
-    let first_index = matches[0].index;
-
-    let effect = if args.click {
-        chain_action(
-            transport,
-            Action::Click {
-                index: first_index,
-                modifiers: Default::default(),
-            },
-            snapshot.snapshot_id.clone(),
-        )
-        .await?
-    } else if let Some(text) = args.fill {
-        chain_action(
-            transport,
-            Action::Type {
-                index: first_index,
-                text,
-                clear: true,
-            },
-            snapshot.snapshot_id.clone(),
-        )
-        .await?
-    } else {
-        ChainEffect::default()
+    let index = matches[0].index;
+    let action = match args.fill {
+        Some(text) => Some(Action::Type {
+            index,
+            text,
+            clear: true,
+        }),
+        None => args.click.then(|| Action::Click {
+            index,
+            modifiers: Default::default(),
+        }),
     };
-
-    // Surface the chained action's navigation/popup just as a direct `action`
-    // does, in both the JSON and the human lines — so `find --click` never hides
-    // that the click left the page or opened a tab.
-    if let Some(ref url) = effect.url_changed {
-        items["url_changed"] = serde_json::json!(url);
-        human_lines.push(format!("→ URL changed: {}", line_safe_clip(url, 200)));
-    }
-    if let Some(ref tab) = effect.new_tab {
-        items["new_tab"] = serde_json::to_value(tab).expect("TabInfo serializes");
-        human_lines.push(format!(
-            "→ New tab {} opened: {} (switched automatically)",
-            tab.id,
-            line_safe_clip(&tab.url, 200)
-        ));
-    }
-
-    if !effect.downloads.is_empty() {
-        items["downloads"] = serde_json::to_value(&effect.downloads).expect("Download serializes");
-        for d in &effect.downloads {
-            human_lines.push(format!("→ {}", d.to_line()));
+    if let Some(action) = action {
+        let effect = Effect::of(
+            transport,
+            Command::Action {
+                action,
+                snapshot_id: snapshot.snapshot_id.clone(),
+                capture: args.capture,
+                accept_dialogs: false,
+                timeout_ms: None,
+            },
+        )
+        .await?;
+        // The same facts a direct `action` reports: a click found by its text still
+        // has to say that it left the page or opened a tab.
+        let fields = effect.fields();
+        human_lines.extend(effect.lines().into_iter().map(|line| format!("→ {line}")));
+        if let Some(after) = effect.dom {
+            return Ok(snapshot_after(after, fields));
         }
-    }
-    if !effect.dialogs.is_empty() {
-        items["dialogs"] = serde_json::to_value(&effect.dialogs).expect("Dialog serializes");
-        for d in &effect.dialogs {
-            human_lines.push(format!("→ {}", d.to_line()));
-        }
+        items
+            .as_object_mut()
+            .expect("find's result is an object")
+            .extend(fields);
     }
 
     Ok(CommandOutput::List {
@@ -310,55 +303,6 @@ fn render_filter(filter: &webpilot::types::ElementFilter) -> String {
     }
 }
 
-/// The navigation/popup effects a chained `--click`/`--fill` produced, so `find`
-/// can surface them exactly as a direct `action` does — otherwise an agent using
-/// the `find --click` shortcut on a link that navigates or opens a tab would never
-/// learn it left the page.
-#[derive(Default)]
-struct ChainEffect {
-    url_changed: Option<String>,
-    new_tab: Option<webpilot::types::TabInfo>,
-    downloads: Vec<webpilot::types::Download>,
-    dialogs: Vec<webpilot::types::Dialog>,
-}
-
-async fn chain_action<T: Transport>(
-    transport: &mut T,
-    action: Action,
-    snapshot_id: Option<String>,
-) -> Result<ChainEffect> {
-    let result = transport
-        .send(Command::Action {
-            action,
-            snapshot_id,
-            capture: false,
-            accept_dialogs: false,
-        })
-        .await?;
-    match result {
-        ResponseData::Action {
-            success,
-            error,
-            url_changed,
-            new_tab,
-            downloads,
-            dialogs,
-            dom: _,
-            capture_error: _,
-        } => {
-            lift_error(success, error, ())?;
-            Ok(ChainEffect {
-                url_changed,
-                new_tab,
-                downloads,
-                dialogs,
-            })
-        }
-        ResponseData::Error { error } => Err(error.into()),
-        _ => anyhow::bail!("Unexpected response shape"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +324,7 @@ mod tests {
                 tag: None,
                 click: true,
                 fill: Some("x".into()),
+                capture: false,
             },
         )
         .await

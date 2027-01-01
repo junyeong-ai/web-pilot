@@ -94,7 +94,7 @@ flowchart LR
 |---|---|---|
 | Target | WebPilot's own Chrome and profile | The logged-in Chrome you use |
 | Preparation | None | `webpilot setup`, then load the extension |
-| Several agents | Up to 16 isolated with `--context`; one unused for an hour is removed | One agent |
+| Several agents | Up to 16 isolated with `--context`; one unused for an hour is removed | Each works in a tab of its own, with `--tab ID` |
 | Working tab | Its own tab | Loading a URL opens a new tab. A read borrows the tab you are viewing; other commands are refused until a tab is chosen |
 | Downloads | Saved to a file and reported | Follow your Chrome settings and are not reported |
 
@@ -103,6 +103,18 @@ flowchart LR
 1. Run `webpilot setup`.
 2. In `chrome://extensions`, turn on Developer mode, choose **Load unpacked**, and select the folder it printed.
 3. Check the connection with `webpilot status --browser`.
+
+**Work in a tab of your own**
+
+Commands act on one pinned tab, which everybody using the same Chrome shares. To work beside others, open a tab and name it in each command.
+
+```bash
+webpilot tab new "https://example.com" --browser           # prints the tab ID
+webpilot capture --tab ID --browser
+webpilot action click 4 --snapshot-id ID --tab ID --browser
+```
+
+It leaves the pinned tab alone and does not bring your tab to the front.
 
 ---
 
@@ -113,7 +125,7 @@ flowchart LR
 | Read a page | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
 | Screenshot options | `capture --include screenshot` with `--full-page`, `--selector CSS` (that element only) or `--annotate` (draws the numbers) |
 | Find elements | `find --role` · `--text` · `--label` · `--placeholder` · `--tag` |
-| Find and act | `find … --click` · `--fill VALUE` (only when exactly one matches) |
+| Find and act | `find … --click` · `--fill VALUE` (only when exactly one matches); `--capture` also reads the result |
 | Act by number | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |
 | Press keys, scroll | `action key-press Enter` · `action scroll` |
 | Navigate | `action navigate URL` · `back` · `forward` · `reload` |
@@ -279,6 +291,7 @@ Check the connection with `webpilot status` first, and add `-v` for detailed log
 | Chrome is not found | Set `WEBPILOT_CHROME` to the absolute path of the executable |
 | Chrome does not start in a container or CI | `WEBPILOT_CHROME_NO_SANDBOX=1` (weakens the sandbox, so only when needed) |
 | `StaleSnapshot` | Read again with `capture` or `find` and use the new ID |
+| A page takes more than 15 seconds to load | `--timeout SECONDS` on `action navigate`, `tab new` or `capture --url` |
 | `NoPinnedTab` (browser mode) | Borrow the tab you are viewing with `capture`, or load a URL |
 | `VersionMismatch` | Run `webpilot setup extension`, then reload the extension |
 | `OutcomeUnknown` | It may already have run; check with `capture` before retrying |

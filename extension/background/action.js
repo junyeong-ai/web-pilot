@@ -2,11 +2,12 @@
 // navigation detection. Mirrors transport/local/action.rs.
 
 import { err, exceptionErr, noPageErr, otherErr } from "./errors.js";
-import { PROBE_MS, acceptDialogs, activeFrameId, pinTab, resolveActiveTab, setActiveFrameId, sleep, navigationTimeoutMs, viewedTab } from "./session.js";
+import { PROBE_MS, acceptDialogs, activeFrameId, inNamedTab, pinTab, recordOpenedTab, resolveActiveTab, setActiveFrameId, sleep, navigationTimeoutMs, viewedTab } from "./session.js";
 import { cdpSend, cdpSendEffect, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, installDialogHandler, sendToContent } from "./content.js";
 import { inject, tabFrames } from "./inject.js";
 import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl, waitActiveFrameSettled, waitHistoryTraversed, waitNavigationSettled, watchMainFrameCommit } from "./navigation.js";
+import { whileDrawing } from "./rendering.js";
 import { frameBoundaries, nodeAt, resolveFrameWorld } from "./query.js";
 import { countHttpSubframes } from "./capture.js";
 import { rearmMonitors, takeDialogs } from "./state.js";
@@ -22,7 +23,6 @@ async function handleAction(command) {
   // a socket writer and is deliberately NOT a gate; writing the socket
   // directly would bypass it, which is why the host re-validates.)
 
-  // Answer dialogs in every frame of the pinned tab as this action asks.
   // `navigate` resolves its own target (the bound tab whatever its scheme, or a
   // fresh one) via `navigateBoundTab` below — it is how an agent REACHES an http
   // page, so it must NOT require one to start from. Every OTHER action needs an
@@ -34,6 +34,13 @@ async function handleAction(command) {
   if (!tab && action.kind !== "navigate") {
     return { type: "Action", success: false, error: noPageErr() };
   }
+  return tab ? whileDrawing(tab.id, () => runAction(command, tab)) : runAction(command, null);
+}
+
+// `tab` is null for `navigate`, which finds its own.
+async function runAction(command, tab) {
+  const { action } = command;
+  // Answer dialogs in every frame of the tab as this action asks.
   if (tab) {
     await installDialogHandler(tab.id, await tabFrames(tab.id), command.accept_dialogs || acceptDialogs());
   }
@@ -56,6 +63,7 @@ async function handleAction(command) {
   }
 
   let result;
+  let ranIn = tab?.id;
 
   // SW-handled action kinds (navigation + upload).
   switch (action.kind) {
@@ -68,6 +76,7 @@ async function handleAction(command) {
       try {
         const { tabId, opened } = await navigateBoundTab(action.url);
         const landed = await chrome.tabs.get(tabId).catch(() => null);
+        ranIn = tabId;
         result = { type: "Action", success: true, url_changed: landed?.url || action.url };
         if (opened) {
           const viewed = await viewedTab();
@@ -190,6 +199,8 @@ async function handleAction(command) {
     if (result?.success && dialogs.length) result.dialogs = dialogs;
   }
 
+  if (ranIn != null) result.tab_id = String(ranIn);
+
   // Auto-capture DOM after success if requested — exactly like the headless
   // transport: the snapshot describes the tab the agent will act on next (a
   // click-adopted popup included), and a navigating click waits — bounded —
@@ -205,8 +216,10 @@ async function handleAction(command) {
         // navigation just waits for the new document to parse.
         if (result.new_tab) await adoptedDocumentReady(t.id, PROBE_MS);
         else if (result.url_changed) await documentReady(t.id, PROBE_MS);
-        await ensureBridge(t.id, activeFrameId);
-        const dom = await sendToContent(t.id, { type: "extractDom", options: {} }, activeFrameId, 5000);
+        const dom = await whileDrawing(t.id, async () => {
+          await ensureBridge(t.id, activeFrameId);
+          return sendToContent(t.id, { type: "extractDom", options: {} }, activeFrameId, 5000);
+        });
         // The bridge returns a snapshot (with an `elements` array) on success,
         // or a typed `{success:false, error}` on failure. The latter is truthy
         // — assigning it as `dom` would forward a non-snapshot the CLI can't
@@ -626,7 +639,8 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
     if (openedTabId != null) {
       const newTab = await chrome.tabs.get(openedTabId).catch(() => null);
       if (newTab) {
-        await chrome.tabs.update(newTab.id, { active: true });
+        if (!inNamedTab) await chrome.tabs.update(newTab.id, { active: true });
+        recordOpenedTab(newTab.id);
         // The agent's working tab moved — re-pin so every later command
         // follows it, in the new tab's own (main) frame scope.
         pinTab(newTab.id);
@@ -646,7 +660,7 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
           id: String(settled.id),
           url: settled.url || "",
           title: settled.title || "",
-          pinned: true,
+          pinned: !inNamedTab,
           viewed: viewed?.id === settled.id,
         };
       }

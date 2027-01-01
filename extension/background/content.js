@@ -95,6 +95,12 @@ async function ensureBridge(tabId, frameId = 0) {
   const gone = await frameVanishedError(tabId, frameId);
   if (gone) throw thrown(gone);
   if (held) throw thrown(heldFrameErr(tabId, frameId, Date.now() - start));
+  // Chrome shows its own error page in place of a document that failed to load, and
+  // keeps extensions out of it.
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => null);
+  if (frame?.errorOccurred) {
+    throw thrown(err("NavigationFailed", "The page did not load", { url: frame.url, reason: "the page did not load" }));
+  }
   const e = new Error("Page is not responding — try reloading the page");
   e.code = "BridgeUnavailable";
   throw e;

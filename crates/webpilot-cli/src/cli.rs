@@ -31,6 +31,11 @@ struct Cli {
     /// Isolated browser context for multi-agent use (headless only).
     #[arg(long, global = true)]
     context: Option<String>,
+
+    /// Act in this tab and leave the pinned one pinned. Agents that share a
+    /// browser each name their own.
+    #[arg(long, global = true, value_name = "TAB_ID")]
+    tab: Option<String>,
 }
 
 pub async fn run_cli() -> Result<()> {
@@ -51,6 +56,12 @@ pub async fn run_cli() -> Result<()> {
     if cli.browser && cli.context.is_some() {
         return Err(invalid_arg(
             "--context is only valid in headless mode (omit --browser)",
+        ));
+    }
+
+    if cli.tab.is_some() && !cli.command.acts_in_a_tab() {
+        return Err(invalid_arg(
+            "--tab says which tab a page command acts in, and this command acts in none",
         ));
     }
 
@@ -78,9 +89,9 @@ pub async fn run_cli() -> Result<()> {
     }
 
     if cli.browser {
-        run_browser_mode(cli.command, mode).await
+        run_browser_mode(cli.command, mode, cli.tab).await
     } else {
-        run_headless_mode(cli.command, mode, cli.context).await
+        run_headless_mode(cli.command, mode, cli.context, cli.tab).await
     }
 }
 
@@ -144,14 +155,50 @@ impl Cmd {
             | Cmd::Cookie(_) => Execution::TransportGeneric,
         }
     }
+
+    fn acts_in_a_tab(&self) -> bool {
+        match self {
+            Cmd::Capture(_)
+            | Cmd::Action(_)
+            | Cmd::Eval(_)
+            | Cmd::Wait(_)
+            | Cmd::Frame(_)
+            | Cmd::Dom(_)
+            | Cmd::Find(_)
+            | Cmd::Network(_)
+            | Cmd::Console(_)
+            | Cmd::Session(_)
+            | Cmd::Fetch(_)
+            | Cmd::Profile(_)
+            | Cmd::Record(_) => true,
+            Cmd::Tab(_)
+            | Cmd::Cookie(_)
+            | Cmd::Device(_)
+            | Cmd::Context(_)
+            | Cmd::Status
+            | Cmd::Quit
+            | Cmd::Mcp(_)
+            | Cmd::Setup(_)
+            | Cmd::SelfCmd(_)
+            | Cmd::Uninstall(_)
+            | Cmd::Diff(_)
+            | Cmd::Policy(_) => false,
+        }
+    }
 }
 
-async fn run_browser_mode(command: commands::Command, mode: OutputMode) -> Result<()> {
+async fn run_browser_mode(
+    command: commands::Command,
+    mode: OutputMode,
+    tab: Option<String>,
+) -> Result<()> {
     let result = match command.execution() {
         Execution::Status => commands::status::run().await,
         Execution::HeadlessOnly | Execution::Quit => Err(headless_only(label_of(&command))),
         Execution::TransportGeneric => {
-            dispatch_via_transport(&mut IpcTransport::new(), command).await
+            let mut transport = IpcTransport::new();
+            transport.act_in(tab);
+            dispatch_via_transport(&mut transport, command).await
         }
         Execution::Local => unreachable!("Local commands are resolved in run_cli"),
         Execution::Mcp => unreachable!("MCP is resolved in run_cli"),
@@ -164,6 +211,7 @@ async fn run_headless_mode(
     command: commands::Command,
     mode: OutputMode,
     context: Option<String>,
+    tab: Option<String>,
 ) -> Result<()> {
     match command.execution() {
         // Short-circuit before launching Chrome so status reports cleanly with
@@ -216,7 +264,7 @@ async fn run_headless_mode(
         }
         _ => {}
     }
-    let mut transport = LocalTransport::open(open_context).await?;
+    let mut transport = LocalTransport::open(open_context, tab.as_deref()).await?;
 
     let result = match command {
         // Headless-only commands take the LocalTransport directly for raw CDP access.
@@ -274,7 +322,7 @@ async fn run_headless_status(mode: OutputMode, context: Option<&str>) -> Result<
         return Ok(());
     }
 
-    let mut transport = LocalTransport::open(context).await?;
+    let mut transport = LocalTransport::open(context, None).await?;
     let result = transport.send(Command::Status).await?;
 
     let out = match result {

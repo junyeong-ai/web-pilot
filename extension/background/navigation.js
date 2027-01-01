@@ -1,7 +1,8 @@
 // Navigation settle: commit watch, settled-wait, and document readiness.
 // Mirrors the navigation half of transport/local/mod.rs.
 
-import { PROBE_MS, activeTabBorrowed, currentPin, navigationTimeoutMs, pinTab, pinnedTabOrThrow, restorePin, setActiveFrameId, sleep } from "./session.js";
+import { PROBE_MS, activeTabBorrowed, activeTabOrThrow, currentPin, inNamedTab, navigationTimeoutMs, pageLimitMs, pinTab, recordOpenedTab, restorePin, setActiveFrameId, sleep } from "./session.js";
+import { cdpSend, withCdp } from "./cdp.js";
 import { inject } from "./inject.js";
 import { rearmMonitors } from "./state.js";
 
@@ -35,8 +36,10 @@ function watchMainFrameCommit(tabId) {
   // PENDING (it may still settle — a redirect/abort that proceeds); any other
   // errorText is a hard failure the settle loop fails fast on. This is the
   // headless split read off the Page.navigate response, mirrored.
+  // Before this navigation begins, an error is the end of an earlier one that was
+  // still loading and that this one replaces.
   const errorListener = (d) => {
-    if (d.tabId === tabId && d.frameId === 0) watch.error = d.error || "navigation error";
+    if (d.tabId === tabId && d.frameId === 0 && watch.started) watch.error = d.error || "navigation error";
   };
   // Same-document navigations (pushState history traversal, fragment jumps)
   // commit via their own events, never onCommitted — all three together make
@@ -163,10 +166,7 @@ async function waitNavigationSettled(tabId, beforeUrl, watch, url) {
         // A hard navigation error (DNS, connection refused) — fail fast and
         // typed, exactly as headless returns immediately for a non-ERR_ABORTED
         // errorText. ERR_ABORTED is left pending below: it may still settle.
-        const e = new Error(`Navigation failed: ${url}`);
-        e.code = "NavigationFailed";
-        e.data = { url, reason: watch.error };
-        throw e;
+        throw await navigationFailed(tabId, url, watch.error);
       }
       if (watch.committed || (tab.url && tab.url !== beforeUrl)) {
         // Bind the readiness probe to the COMMITTED document, not just "the
@@ -208,15 +208,43 @@ async function waitNavigationSettled(tabId, beforeUrl, watch, url) {
     return;
   }
   if (watch.error) {
-    const e = new Error(`Navigation failed: ${url}`);
-    e.code = "NavigationFailed";
-    e.data = { url, reason: watch.error };
-    throw e;
+    throw await navigationFailed(tabId, url, watch.error);
   }
   const e = new Error(`Navigation did not settle within ${navigationTimeoutMs()}ms: ${url}`);
   e.code = "Timeout";
   e.data = { kind: "navigation", elapsed_ms: navigationTimeoutMs() };
   throw e;
+}
+
+// What Chrome reports when the server sent an HTTP error and no body, and how its
+// error page for that is asked for the status (headless twins
+// `EMPTY_ERROR_RESPONSE`, `ERROR_PAGE_STATUS_JS`).
+const EMPTY_ERROR_RESPONSE = "net::ERR_HTTP_RESPONSE_CODE_FAILURE";
+const ERROR_PAGE_STATUS_JS =
+  "location.protocol === 'chrome-error:' && performance.getEntriesByType('navigation')[0]?.responseStatus || null";
+
+async function navigationFailed(tabId, url, reason) {
+  if (reason === EMPTY_ERROR_RESPONSE) {
+    const status = await errorPageStatus(tabId).catch(() => null);
+    if (status) reason += ` (HTTP ${status} with an empty body)`;
+  }
+  const e = new Error(`Navigation failed: ${url}`);
+  e.code = "NavigationFailed";
+  e.data = { url, reason };
+  return e;
+}
+
+// The page takes no script from an extension, so the tab's debugger asks it.
+async function errorPageStatus(tabId) {
+  const deadline = Date.now() + PROBE_MS;
+  return withCdp(tabId, async (tid) => {
+    while (Date.now() < deadline) {
+      const answer = await cdpSend(tid, "Runtime.evaluate", { expression: ERROR_PAGE_STATUS_JS, returnByValue: true });
+      if (answer.result?.value) return answer.result.value;
+      await sleep(50);
+    }
+    return null;
+  });
 }
 
 // History-traversal commit window — mirrors the headless `back_forward` timeout
@@ -235,7 +263,7 @@ const HISTORY_COMMIT_MS = 5000;
 // (Navigation API spec) and so falsely denies a cross-origin adjacent entry that
 // `history.back()` traverses to fine.
 async function waitHistoryTraversed(watch, tabId, beforeUrl) {
-  const deadline = Date.now() + HISTORY_COMMIT_MS;
+  const deadline = Date.now() + pageLimitMs(HISTORY_COMMIT_MS);
   while (Date.now() < deadline) {
     if (watch.committed) return true;
     const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -335,16 +363,16 @@ async function waitActiveFrameSettled(tabId, frameId, beforeDocId) {
   }
 }
 
-// Load `url` in the agent's own pinned tab, or open and pin a tab of its own when
-// nothing is pinned, the pin is borrowed, or `newTab` asks for one — a URL load
-// never replaces a page the user is browsing. This is the single path for a
-// top-level URL load, shared by `action navigate`, `capture --url` and `tab new`
-// so they can't drift: navigate is how an agent REACHES an http page, so it must
-// succeed from a non-http start exactly as headless navigates its bound
-// about:blank — never a `NoPage`. Resets the frame scope and re-arms monitors at
-// settle, mirroring the headless `navigate_reconnect`. A tab it opened is closed
-// again, and the pin put back, when the navigation fails. Returns the settled
-// tab id and whether the tab is new.
+// Load `url` in the agent's own tab, the pinned one or the one the command names,
+// or open and pin a tab of its own when nothing is pinned, the pin is borrowed, or
+// `newTab` asks for one — a URL load never replaces a page the user is browsing.
+// This is the single path for a top-level URL load, shared by `action navigate`,
+// `capture --url` and `tab new` so they can't drift: navigate is how an agent
+// REACHES an http page, so it must succeed from a non-http start exactly as
+// headless navigates its bound about:blank — never a `NoPage`. Resets the frame
+// scope and re-arms monitors at settle, mirroring the headless
+// `navigate_reconnect`. A tab it opened is closed again, and the pin put back, when
+// the navigation fails. Returns the settled tab id and whether the tab is new.
 async function navigateBoundTab(url, { newTab = false } = {}) {
   // Chrome keeps an extension out of `data:` pages: it aborts an open tab's
   // navigation to one (`ERR_ABORTED`, which the stay-put rule below would
@@ -356,12 +384,12 @@ async function navigateBoundTab(url, { newTab = false } = {}) {
     e.data = { detail: e.message };
     throw e;
   }
-  // The own pinned tab is reused whatever its URL: navigate needs no bridge, and
+  // The agent's own tab is reused whatever its URL: navigate needs no bridge, and
   // headless navigates its bound target in place even from about:blank. `tab new`
   // always opens a tab, so it reads no pin, not even a vanished one it may be
   // replacing.
-  const pinned = newTab ? null : await pinnedTabOrThrow();
-  const existing = pinned && !activeTabBorrowed ? pinned : null;
+  const current = newTab ? null : await activeTabOrThrow();
+  const existing = current && !activeTabBorrowed ? current : null;
   const previous = currentPin();
   let tabId;
   let beforeUrl = "";
@@ -377,7 +405,9 @@ async function navigateBoundTab(url, { newTab = false } = {}) {
     const beforeFrame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
     beforeDocId = beforeFrame?.documentId ?? null;
     watch = watchMainFrameCommit(tabId);
-    await chrome.tabs.update(tabId, { url, active: true });
+    // A tab the command names is one of several agents', and bringing each to the
+    // front in turn would take the window over from the user.
+    await chrome.tabs.update(tabId, inNamedTab ? { url } : { url, active: true });
   } else {
     // No own tab — create one already pointed at `url`. Here the commit watch is
     // registered AFTER the create (the create IS the navigation), so a very fast
@@ -395,8 +425,10 @@ async function navigateBoundTab(url, { newTab = false } = {}) {
     try {
       const t = await chrome.tabs.create({ url, active: true });
       tabId = t.id;
+      recordOpenedTab(tabId);
       pinTab(tabId);
       watch = watchMainFrameCommit(tabId);
+      watch.started = true;
       const failed = early.find((d) => d.tabId === tabId);
       if (failed && !watch.error) watch.error = failed.error || "navigation error";
     } finally {
@@ -409,6 +441,8 @@ async function navigateBoundTab(url, { newTab = false } = {}) {
     if (!existing) {
       await chrome.tabs.remove(tabId).catch(() => {});
       restorePin(previous);
+      const pinned = previous.tabId == null ? null : await chrome.tabs.get(previous.tabId).catch(() => null);
+      e.data = { ...e.data, closed_tab: String(tabId), pinned_tab: pinned && String(pinned.id) };
     }
     throw e;
   }

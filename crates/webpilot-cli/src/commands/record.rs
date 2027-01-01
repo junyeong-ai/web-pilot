@@ -140,6 +140,7 @@ pub async fn run(local: &mut LocalTransport, args: RecordArgs) -> Result<Command
                     opts: CaptureOpts::default(),
                     url: None,
                     accept_dialogs: false,
+                    timeout_ms: None,
                 })
                 .await?;
             // `--dom` promises a DOM snapshot per frame, so a frame that didn't

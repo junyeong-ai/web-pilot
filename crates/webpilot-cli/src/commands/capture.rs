@@ -1,15 +1,18 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use clap::Args;
 use webpilot::capture::{CaptureField, CaptureOpts};
 use webpilot::protocol::{Command, ResponseData};
 
+use super::{seconds, whole_ms};
 use crate::output::CommandOutput;
 use crate::transport::Transport;
 
 #[derive(Args)]
 pub struct CaptureArgs {
-    /// What to extract. Repeatable. Default: dom.
-    #[arg(long, value_enum, num_args = 1.., default_values_t = vec![CaptureField::Dom])]
+    /// What to extract, one or more, as in `dom,screenshot`.
+    #[arg(long, value_enum, num_args = 1.., value_delimiter = ',', default_values_t = vec![CaptureField::Dom])]
     pub include: Vec<CaptureField>,
 
     /// Navigate to this URL, then capture the page it loads.
@@ -20,6 +23,10 @@ pub struct CaptureArgs {
     /// on being left. Without it the page is kept unless `[chrome] accept_dialogs`.
     #[arg(long, requires = "url")]
     pub accept_dialogs: bool,
+
+    /// With --url: how long the page may take to load [default: `[timeouts] navigation_ms`].
+    #[arg(long, requires = "url", value_name = "SECONDS", value_parser = seconds)]
+    pub timeout: Option<Duration>,
 
     #[command(flatten)]
     pub opts: CaptureOpts,
@@ -38,6 +45,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<C
             opts: args.opts,
             url: args.url,
             accept_dialogs: args.accept_dialogs,
+            timeout_ms: args.timeout.map(whole_ms),
         })
         .await?;
 

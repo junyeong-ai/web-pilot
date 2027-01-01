@@ -12,13 +12,14 @@
 //! Chrome is slow or unavailable, and a failed launch belongs to the tool call
 //! that needed the browser, not to the server's lifetime.
 //!
-//! Several agents can share one server — a host's parallel subagents do — while
-//! the pin is one per browser. So a page tool names the tab it acts in: its
-//! `tab` argument, or the tab its `snapshot_id` was taken in, is switched to
-//! before the tool runs. A tab keeps its own frame scope in the transport, so
-//! returning to it acts in the frame its agent chose.
+//! Several agents can share one server — a host's parallel subagents do — and
+//! several servers one browser, while the pin is one per browser. So a page tool
+//! names the tab it acts in, by its `tab` argument or by the tab its `snapshot_id`
+//! was taken in, and the pin stays where it is. A tab keeps its own frame scope in
+//! the transport, so returning to it acts in the frame its agent chose.
 
 use std::future::Future;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -68,15 +69,15 @@ snapshot, a navigation to another document, or a change to the element makes an 
 unless capture is false; it lists the elements in view and the ones the action added, while \
 browser_snapshot lists the whole page. browser_find searches every indexed element, including ones a \
 shortened listing omits, and takes a new snapshot: use its snapshot_id afterwards.
-Every snapshot names its tab ('in tab N'). Tools act in the pinned tab unless they pass tab, which \
-switches to that tab first; a tool given a snapshot_id acts in that snapshot's tab. When agents \
-share this server, each opens its own tab with browser_tabs new and passes it as tab: the pin is \
-one per browser. A tab keeps the frame chosen in it with browser_frame.
+Every snapshot names its tab ('in tab N'). Tools act in the pinned tab unless they pass tab; a tool \
+given a snapshot_id acts in that snapshot's tab. Neither moves the pin, which is one per browser and \
+shared with every other agent there: open your own tab with browser_tabs new and pass it as tab from \
+then on. A tab keeps the frame chosen in it with browser_frame.
 In the user's own Chrome, browser_navigate loads in the agent's own tab, opening one when no tab is \
 pinned. Until a tab is chosen, a read such as browser_snapshot borrows the tab the user is viewing: \
 later tools act on it, but browser_navigate opens a new tab instead of loading over that page. \
-Other tools need a tab first (NoPinnedTab). A tab chosen with tab or browser_tabs switch or find \
-becomes the agent's own, so browser_navigate loads over it.
+Other tools need a tab first (NoPinnedTab). In a tab chosen with tab, or with browser_tabs switch or \
+find, browser_navigate loads over the page.
 Failed calls return isError with a typed code in structuredContent. OutcomeUnknown means the \
 action may already have run: observe the page before repeating it. A capture_error after an \
 action means the action ran and only the follow-up snapshot failed. PolicyDenied is the \
@@ -104,7 +105,7 @@ pub async fn serve(browser: bool, context: Option<String>) -> Result<()> {
     } else {
         run(move || {
             let context = context.clone();
-            async move { LocalTransport::open(context.as_deref()).await }
+            async move { LocalTransport::open(context.as_deref(), None).await }
         })
         .await
     }
@@ -163,33 +164,6 @@ impl SnapshotTabs {
             .iter()
             .find(|(id, _)| id == snapshot_id)
             .map(|(_, tab)| tab.as_str())
-    }
-}
-
-/// The tab a call acts in when it is not left to the pin.
-enum Route {
-    /// The call's `tab`: a choice, so the tab becomes the agent's own pin.
-    Named(String),
-    /// The tab the call's `snapshot_id` was taken in: reached, not chosen, so a
-    /// pin already there stays as it is — one borrowed from the user's view
-    /// included, which a load must not replace.
-    Snapshot(String),
-}
-
-/// Whether `tab_id` is the pinned tab.
-async fn is_pinned<T: Transport>(transport: &mut T, tab_id: &str) -> Result<bool, WebPilotError> {
-    let tabs = transport
-        .send(webpilot::protocol::Command::TabList)
-        .await
-        .map_err(crate::into_webpilot_error)?;
-    match tabs {
-        webpilot::protocol::ResponseData::Tabs { tabs } => {
-            Ok(tabs.iter().any(|tab| tab.pinned && tab.id == tab_id))
-        }
-        webpilot::protocol::ResponseData::Error { error } => Err(error),
-        other => Err(WebPilotError::Other {
-            detail: format!("unexpected response to a tab list: {other:?}"),
-        }),
     }
 }
 
@@ -729,13 +703,13 @@ where
         );
     }
     // `tab` routes the call and is not the tool's own argument.
-    let route = match args.as_object_mut().and_then(|a| a.remove("tab")) {
-        Some(tab) => tab.as_str().map(|tab| Route::Named(tab.to_owned())),
+    let tab = match args.as_object_mut().and_then(|a| a.remove("tab")) {
+        Some(tab) => tab.as_str().map(str::to_owned),
         None => args
             .get("snapshot_id")
             .and_then(Value::as_str)
             .and_then(|snapshot| browser.snapshot_tabs.tab_of(snapshot))
-            .map(|tab| Route::Snapshot(tab.to_owned())),
+            .map(str::to_owned),
     };
 
     let outcome = async {
@@ -743,17 +717,7 @@ where
             browser.transport = Some(connect().await.map_err(crate::into_webpilot_error)?);
         }
         let transport = browser.transport.as_mut().expect("just connected");
-        let switch_to = match route {
-            Some(Route::Named(tab)) => Some(tab),
-            Some(Route::Snapshot(tab)) if !is_pinned(transport, &tab).await? => Some(tab),
-            _ => None,
-        };
-        if let Some(tab_id) = switch_to {
-            let command = Some(tab::TabCommand::Switch { tab_id });
-            tab::run(transport, tab::TabArgs { command })
-                .await
-                .map_err(crate::into_webpilot_error)?;
-        }
+        transport.act_in(tab);
         let output = call_tool(transport, name, &args, request_id).await?;
         browser.snapshot_tabs.record(&output);
         tool_content(name, &output)
@@ -802,6 +766,7 @@ async fn call_tool<T: Transport>(
                     include: vec![CaptureField::Dom],
                     url: Some(str_arg(args, "url")?),
                     accept_dialogs: bool_arg(args, "accept_dialogs")?,
+                    timeout: timeout_arg(args)?,
                     opts: CaptureOpts::default(),
                 },
             )
@@ -831,6 +796,7 @@ async fn call_tool<T: Transport>(
                     include,
                     url: None,
                     accept_dialogs: false,
+                    timeout: None,
                     opts: CaptureOpts::default(),
                 },
             )
@@ -852,6 +818,7 @@ async fn call_tool<T: Transport>(
                     include: vec![CaptureField::Screenshot],
                     url: None,
                     accept_dialogs: false,
+                    timeout: None,
                     opts,
                 },
             )
@@ -867,6 +834,7 @@ async fn call_tool<T: Transport>(
                 action::ActionArgs {
                     action,
                     accept_dialogs: bool_arg(args, "accept_dialogs")?,
+                    timeout: timeout_arg(args)?,
                     capture: args
                         .get("capture")
                         .map(|_| bool_arg(args, "capture"))
@@ -881,11 +849,15 @@ async fn call_tool<T: Transport>(
             .await
         }
         "browser_find" => {
-            let find_args: find::FindArgs = serde_json::from_value(args.clone()).map_err(|e| {
-                WebPilotError::InvalidArgument {
-                    detail: format!("invalid arguments for browser_find: {e}"),
-                }
-            })?;
+            let mut find_args: find::FindArgs =
+                serde_json::from_value(args.clone()).map_err(|e| {
+                    WebPilotError::InvalidArgument {
+                        detail: format!("invalid arguments for browser_find: {e}"),
+                    }
+                })?;
+            if args.get("capture").is_none() {
+                find_args.capture = find_args.click || find_args.fill.is_some();
+            }
             find::run(transport, find_args).await
         }
         "browser_tabs" => {
@@ -893,6 +865,7 @@ async fn call_tool<T: Transport>(
                 "list" => None,
                 "new" => Some(tab::TabCommand::New {
                     url: str_arg(args, "url")?,
+                    timeout: timeout_arg(args)?,
                 }),
                 "switch" => Some(tab::TabCommand::Switch {
                     tab_id: str_arg(args, "tab_id")?,
@@ -961,24 +934,12 @@ async fn call_tool<T: Transport>(
                 transport,
                 eval::EvalArgs {
                     code: str_arg(args, "code")?,
+                    timeout: timeout_arg(args)?,
                 },
             )
             .await
         }
         "browser_wait" => {
-            // Absent → default. Present-but-malformed (string, float, negative,
-            // or zero) is a typed error, not a silent fall-back to the default —
-            // a wait the caller asked for must not run for a duration they did
-            // not specify.
-            let timeout_ms =
-                match args.get("timeout_ms") {
-                    None => 10_000,
-                    Some(v) => v.as_u64().filter(|&n| n > 0).ok_or_else(|| {
-                        WebPilotError::InvalidArgument {
-                            detail: "timeout_ms must be a positive integer (milliseconds)".into(),
-                        }
-                    })?,
-                };
             // Reuse WaitCondition's tagged deserialization; keep only its
             // fields so the extra `timeout_ms` can't trip a stricter schema.
             let mut cond = serde_json::Map::new();
@@ -993,9 +954,7 @@ async fn call_tool<T: Transport>(
                     detail: format!("invalid wait condition: {e}"),
                 }
             })?;
-            // Pass the millisecond timeout straight through — routing it through
-            // the seconds-based `WaitArgs` would round a sub-second request up to
-            // a whole second.
+            let timeout_ms = timeout_ms_arg(args)?.unwrap_or(10_000);
             wait::dispatch(transport, condition, timeout_ms, request_id).await
         }
         other => {
@@ -1044,6 +1003,7 @@ fn build_action(tool: &str, args: &Value) -> std::result::Result<Action, WebPilo
     obj.remove("snapshot_id");
     obj.remove("capture");
     obj.remove("accept_dialogs");
+    obj.remove("timeout_ms");
     obj.insert("kind".into(), json!(kind));
     serde_json::from_value(Value::Object(obj)).map_err(|e| WebPilotError::InvalidArgument {
         detail: format!("invalid arguments for {tool}: {e}"),
@@ -1118,6 +1078,24 @@ fn str_arg(args: &Value, key: &str) -> std::result::Result<String, WebPilotError
         .ok_or_else(|| WebPilotError::InvalidArgument {
             detail: format!("missing required string argument: {key}"),
         })
+}
+
+/// An optional `timeout_ms`. One of another type is an error: a limit the caller
+/// asked for must not become the default.
+fn timeout_ms_arg(args: &Value) -> std::result::Result<Option<u64>, WebPilotError> {
+    args.get("timeout_ms")
+        .map(|v| {
+            v.as_u64()
+                .filter(|&ms| ms > 0)
+                .ok_or_else(|| WebPilotError::InvalidArgument {
+                    detail: "timeout_ms must be a positive integer (milliseconds)".into(),
+                })
+        })
+        .transpose()
+}
+
+fn timeout_arg(args: &Value) -> std::result::Result<Option<Duration>, WebPilotError> {
+    Ok(timeout_ms_arg(args)?.map(Duration::from_millis))
 }
 
 /// An optional boolean argument: absent (or null) is `false`; present but
@@ -1382,6 +1360,7 @@ fn build_tool_specs() -> Value {
                     "tag": { "type": "string", "description": "Exact tag name, e.g. input, button." },
                     "click": { "type": "boolean", "description": "Click the single match. Mutually exclusive with fill.", "default": false },
                     "fill": { "type": "string", "description": "Replace the single match's value with this text. Mutually exclusive with click." },
+                    "capture": { "type": "boolean", "default": true, "description": "After click or fill, return a new DOM snapshot, listing the elements in view and the ones the action added." },
                 },
                 "additionalProperties": false,
             },
@@ -1484,8 +1463,22 @@ fn build_tool_specs() -> Value {
         if name == "browser_snapshot" {
             properties.insert("include".into(), json!({"type":"array", "items":{"type":"string", "enum":["dom","text"]}, "minItems":1, "default":["dom"]}));
         }
+        let limited = match name.as_str() {
+            "browser_eval" => Some("How long the code may run."),
+            "browser_navigate" | "browser_back" | "browser_forward" | "browser_reload" => {
+                Some("How long the page may take to load.")
+            }
+            "browser_tabs" => Some("How long the page may take to load (new only)."),
+            _ => None,
+        };
+        if let Some(description) = limited {
+            properties.insert(
+                "timeout_ms".into(),
+                json!({"type":"integer", "minimum":1, "description":description}),
+            );
+        }
         if name != "browser_tabs" {
-            properties.insert("tab".into(), json!({"type":"string", "description":"Id of the tab to act in, as a snapshot's 'in tab' or browser_tabs reports it; it becomes the pinned tab. Omitted, the tool acts in its snapshot_id's tab, else in the pinned tab."}));
+            properties.insert("tab".into(), json!({"type":"string", "description":"Id of the tab to act in, as a snapshot's 'in tab' or browser_tabs reports it; the pinned tab stays pinned. Omitted, the tool acts in its snapshot_id's tab, else in the pinned tab."}));
         }
         if name.starts_with("browser_")
             && matches!(
@@ -1538,6 +1531,8 @@ mod tests {
             finished: Arc<AtomicUsize>,
         }
         impl Transport for WaitingTransport {
+            fn act_in(&mut self, _tab: Option<String>) {}
+
             async fn send(&mut self, command: Command) -> Result<ResponseData> {
                 match command {
                     Command::Wait { .. } => {
@@ -1557,6 +1552,7 @@ mod tests {
                         self.finished.fetch_add(1, Ordering::SeqCst);
                         Ok(ResponseData::Eval {
                             success: true,
+                            tab_id: None,
                             result: Some("1".into()),
                             error: None,
                         })
@@ -1919,37 +1915,29 @@ mod tests {
         use webpilot::protocol::{Command, ResponseData};
         struct Recording {
             sent: Arc<Mutex<Vec<String>>>,
-            pin: String,
+            tab: Option<String>,
         }
         impl Transport for Recording {
+            fn act_in(&mut self, tab: Option<String>) {
+                self.tab = tab;
+            }
+
             async fn send(&mut self, command: Command) -> Result<ResponseData> {
                 let (label, reply) = match command {
-                    Command::TabSwitch { tab_id } => {
-                        self.pin = tab_id.clone();
-                        (
-                            format!("switch {tab_id}"),
-                            json!({"type": "Action", "success": true}),
-                        )
-                    }
-                    Command::TabList => {
-                        let tabs: Vec<Value> = ["T1", "T2"]
-                            .map(|id| json!({"id": id, "url": "http://x/", "title": "x", "pinned": self.pin == id}))
-                            .into();
-                        ("tabs".into(), json!({"type": "Tabs", "tabs": tabs}))
-                    }
                     Command::Capture { .. } => (
-                        "capture".into(),
+                        "capture",
                         json!({"type": "Capture", "page_url": "http://x/", "page_title": "x", "dom": {
                             "snapshot_id": "S2", "tab_id": "T2", "elements": [], "total_nodes": 0,
                             "page_url": "http://x/", "page_title": "x", "extraction_ms": 0,
                         }}),
                     ),
                     Command::Action { .. } => {
-                        ("action".into(), json!({"type": "Action", "success": true}))
+                        ("action", json!({"type": "Action", "success": true}))
                     }
                     other => panic!("unexpected command {other:?}"),
                 };
-                self.sent.lock().unwrap().push(label);
+                let tab = self.tab.as_deref().unwrap_or("the pin");
+                self.sent.lock().unwrap().push(format!("{label} in {tab}"));
                 Ok(serde_json::from_value(reply).expect("response shape"))
             }
         }
@@ -1957,12 +1945,7 @@ mod tests {
         let recorder = sent.clone();
         let connect = move || {
             let sent = recorder.clone();
-            async move {
-                anyhow::Ok(Recording {
-                    sent,
-                    pin: "T1".into(),
-                })
-            }
+            async move { anyhow::Ok(Recording { sent, tab: None }) }
         };
         let mut browser = Browser::new();
         let mut initialized = true;
@@ -1980,23 +1963,21 @@ mod tests {
 
         assert_eq!(
             call("browser_snapshot", json!({"tab": "T2"})).await,
-            ["switch T2", "capture"]
+            ["capture in T2"]
+        );
+        assert_eq!(
+            call("browser_reload", json!({"capture": false})).await,
+            ["action in the pin"],
+            "a named tab is the choice of one call"
         );
         assert_eq!(
             call("browser_click", click("S2")).await,
-            ["tabs", "action"],
-            "a pin already on the snapshot's tab is left as it is"
-        );
-        let elsewhere = json!({"action": "switch", "tab_id": "T1"});
-        assert_eq!(call("browser_tabs", elsewhere).await, ["switch T1"]);
-        assert_eq!(
-            call("browser_click", click("S2")).await,
-            ["tabs", "switch T2", "action"],
+            ["action in T2"],
             "an indexed call follows its snapshot's tab"
         );
         assert_eq!(
             call("browser_click", click("S9")).await,
-            ["action"],
+            ["action in the pin"],
             "a snapshot this server did not return acts on the pin"
         );
     }

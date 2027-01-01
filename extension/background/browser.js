@@ -2,7 +2,7 @@
 // Mirrors transport/local/browser.rs.
 
 import { err, exceptionErr, heldFrameErr, lineSafeClip, noPageErr, topErr } from "./errors.js";
-import { PROBE_MS, activeFrameId, activeTabBorrowed, activeTabId, ensureRestored, pinTab, resolveActiveTab, resolveTabForRead, setActiveFrameId, unpinTab, viewedTab } from "./session.js";
+import { PROBE_MS, activeFrameId, ensureRestored, pin, pinTab, resolveActiveTab, resolveTabForRead, setActiveFrameId, unpinTab, viewedTab } from "./session.js";
 import { cdpEnableRuntime, withCdp } from "./cdp.js";
 import { askFrames } from "./inject.js";
 import { cdpEval, resolveFrameWorld } from "./query.js";
@@ -88,7 +88,7 @@ async function handleTabClose(tabId) {
     // Closing the pinned tab is the agent ending its work there: release the pin
     // so the next command starts from first use instead of failing on a tab it
     // closed on purpose. A pinned tab closed any other way stays a TabNotFound.
-    if (id === activeTabId) unpinTab();
+    if (id === pin.tabId) unpinTab();
     return { type: "Action", success: true };
   } catch (e) {
     // A bad or already-closed id is a not-found — typed to match headless
@@ -111,8 +111,8 @@ async function handleTabSwitch(tabId) {
     return tabNotFound(tabId);
   }
   // The agent's own pin already: nothing moves, so the user's view of the
-  // window stays where they left it while an MCP call names its tab.
-  if (target === activeTabId && !activeTabBorrowed) {
+  // window stays where they left it.
+  if (target === pin.tabId && !pin.borrowed) {
     const live = await chrome.tabs.get(target).catch(() => null);
     if (live) return { type: "Action", success: true };
   }
@@ -147,7 +147,7 @@ async function handleTabList() {
       id: String(t.id),
       url: t.url || "",
       title: t.title || "",
-      pinned: t.id === activeTabId,
+      pinned: t.id === pin.tabId,
       viewed: t.id === viewed?.id,
     })),
   };
@@ -158,7 +158,7 @@ async function handleTabList() {
 async function handleStatus() {
   // Restore the persisted pin FIRST. `status` is QUEUE_EXEMPT (it must answer a
   // health check even on a busy worker), but after an MV3 idle eviction the
-  // in-memory `activeTabId` is null until a queued command restores it — and
+  // in-memory pin is null until a queued command restores it — and
   // `status` is a common FIRST command. Without this restore it would fall
   // through to the focused tab and misreport the pin (the next real command
   // self-corrects, but a health check must not lie). `ensureRestored` is a fast
@@ -170,13 +170,13 @@ async function handleStatus() {
   // showing a healthy focused tab instead would tell the agent it is somewhere
   // its commands can't reach.
   let tab;
-  let pin;
-  if (activeTabId == null) {
+  let held;
+  if (pin.tabId == null) {
     tab = await viewedTab();
-    pin = "unpinned";
+    held = "unpinned";
   } else {
-    tab = await chrome.tabs.get(activeTabId).catch(() => null);
-    pin = !tab ? "closed" : activeTabBorrowed ? "borrowed" : "own";
+    tab = await chrome.tabs.get(pin.tabId).catch(() => null);
+    held = !tab ? "closed" : pin.borrowed ? "borrowed" : "own";
   }
   // Chrome version derives from the user agent (no direct API in MV3 SW).
   const ua = navigator.userAgent || "";
@@ -185,7 +185,7 @@ async function handleStatus() {
     type: "Status",
     connected: isHostConnected(),
     mode: "browser",
-    pin,
+    pin: held,
     // `?? null`, not `|| null`: a pinned tab with an empty title (a page with no
     // `<title>`) keeps `""`, matching headless `do_status`, which maps
     // `document.title` straight through as `Some("")`. `||` would report it as

@@ -9,12 +9,14 @@ use super::{IdGen, Transport};
 
 pub struct IpcTransport {
     ids: IdGen,
+    tab: Option<String>,
 }
 
 impl IpcTransport {
     pub fn new() -> Self {
         Self {
             ids: IdGen::default(),
+            tab: None,
         }
     }
 }
@@ -26,6 +28,10 @@ impl Default for IpcTransport {
 }
 
 impl Transport for IpcTransport {
+    fn act_in(&mut self, tab: Option<String>) {
+        self.tab = tab;
+    }
+
     async fn send(&mut self, command: Command) -> Result<ResponseData> {
         // Policy is enforced in the Native Messaging host (the process that
         // actually reaches the authenticated browser), not here — the CLI side
@@ -33,8 +39,12 @@ impl Transport for IpcTransport {
         // directly. The host returns a `ResponseData::Error { PolicyDenied }`
         // which surfaces below exactly like any other typed failure.
         let operation = command.unconfirmed_operation();
-        let request = Request::new(self.ids.next(), command);
-        let raw = ipc::send_request(&serde_json::to_value(&request)?)
+        let request = Request {
+            id: self.ids.next(),
+            command,
+            tab: self.tab.clone(),
+        };
+        let raw = ipc::send_request(&request)
             .await
             .map_err(|e| connection_error(operation.as_deref(), e))?;
         decode_response(raw, request.id, operation.as_deref())
@@ -43,7 +53,7 @@ impl Transport for IpcTransport {
 
 fn connection_error(operation: Option<&str>, source: ipc::IpcError) -> WebPilotError {
     let error = WebPilotError::ConnectionLost {
-        detail: format!("Native Messaging host unreachable: {source}"),
+        detail: source.to_string(),
     };
     match (operation, source) {
         (Some(operation), ipc::IpcError::Unconfirmed { .. }) => {
@@ -106,10 +116,7 @@ mod tests {
             );
             assert!(matches!(error, WebPilotError::OutcomeUnknown { .. }));
             assert!(matches!(
-                connection_error(
-                    operation.as_deref(),
-                    ipc::IpcError::HostNotRunning("missing".into())
-                ),
+                connection_error(operation.as_deref(), ipc::IpcError::HostNotRunning),
                 WebPilotError::ConnectionLost { .. }
             ));
         }

@@ -1,10 +1,14 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use clap::Args;
+use serde_json::json;
 use webpilot::Action;
 use webpilot::protocol::{Command, ResponseData};
 
-use webpilot::types::line_safe_clip;
+use webpilot::types::{Dialog, DomSnapshot, Download, TabInfo, line_safe, line_safe_clip};
 
+use super::{seconds, whole_ms};
 use crate::output::CommandOutput;
 use crate::transport::{Transport, lift_error};
 
@@ -13,7 +17,8 @@ pub struct ActionArgs {
     #[command(subcommand)]
     pub action: Action,
 
-    /// Snapshot identifier for index-addressed actions.
+    /// Snapshot the element index came from. Required with an index, refused
+    /// without one.
     #[arg(long, global = true)]
     pub snapshot_id: Option<String>,
 
@@ -25,6 +30,10 @@ pub struct ActionArgs {
     /// raises. Without it they are dismissed unless `[chrome] accept_dialogs`.
     #[arg(long, global = true)]
     pub accept_dialogs: bool,
+
+    /// How long a page this action loads may take [default: `[timeouts] navigation_ms`].
+    #[arg(long, global = true, value_name = "SECONDS", value_parser = seconds)]
+    pub timeout: Option<Duration>,
 }
 
 pub async fn run<T: Transport>(transport: &mut T, mut args: ActionArgs) -> Result<CommandOutput> {
@@ -59,109 +68,127 @@ pub async fn run<T: Transport>(transport: &mut T, mut args: ActionArgs) -> Resul
         })?;
         *path = resolved;
     }
-    let result = transport
-        .send(Command::Action {
+    let effect = Effect::of(
+        transport,
+        Command::Action {
             action: args.action,
             snapshot_id: args.snapshot_id,
             capture: args.capture,
             accept_dialogs: args.accept_dialogs,
-        })
-        .await?;
-
-    match result {
-        ResponseData::Action {
-            success,
-            error,
-            dom,
-            url_changed,
-            new_tab,
-            capture_error,
-            downloads,
-            dialogs,
-        } => {
-            lift_error(success, error, ())?;
-
-            if let Some(mut snapshot) = dom {
-                snapshot.omit_offscreen();
-                let mut extra = serde_json::Map::new();
-                if !downloads.is_empty() {
-                    extra.insert(
-                        "downloads".into(),
-                        serde_json::to_value(&downloads).expect("Download serializes"),
-                    );
-                }
-                if !dialogs.is_empty() {
-                    extra.insert(
-                        "dialogs".into(),
-                        serde_json::to_value(&dialogs).expect("Dialog serializes"),
-                    );
-                }
-                if let Some(ref url) = url_changed {
-                    extra.insert("url_changed".into(), serde_json::json!(url));
-                }
-                if let Some(ref tab) = new_tab {
-                    extra.insert(
-                        "new_tab".into(),
-                        serde_json::to_value(tab).expect("TabInfo serializes"),
-                    );
-                }
-                return Ok(CommandOutput::dom(snapshot, extra));
-            }
-
-            let mut msg = String::from("OK");
-            if let Some(ref url) = url_changed {
-                msg.push_str(&format!("\nURL changed: {}", line_safe_clip(url, 200)));
-            }
-            if let Some(ref tab) = new_tab {
-                msg.push_str(&format!(
-                    "\nNew tab {} opened: {} (switched automatically)",
-                    tab.id,
-                    line_safe_clip(&tab.url, 200)
-                ));
-            }
-            if let Some(ref ce) = capture_error {
-                msg.push_str(&format!(
-                    "\nCapture failed (the action itself succeeded): {ce} — capture the page again instead of repeating the action"
-                ));
-            }
-            for d in &downloads {
-                msg.push('\n');
-                msg.push_str(&d.to_line());
-            }
-            for d in &dialogs {
-                msg.push('\n');
-                msg.push_str(&d.to_line());
-            }
-
-            if url_changed.is_some()
-                || new_tab.is_some()
-                || capture_error.is_some()
-                || !downloads.is_empty()
-                || !dialogs.is_empty()
-            {
-                let mut json = serde_json::json!({"success": true});
-                if let Some(ref url) = url_changed {
-                    json["url_changed"] = serde_json::json!(url);
-                }
-                if let Some(ref tab) = new_tab {
-                    json["new_tab"] = serde_json::to_value(tab).expect("TabInfo serializes");
-                }
-                if let Some(ref ce) = capture_error {
-                    json["capture_error"] = serde_json::json!(ce);
-                }
-                if !downloads.is_empty() {
-                    json["downloads"] =
-                        serde_json::to_value(&downloads).expect("Download serializes");
-                }
-                if !dialogs.is_empty() {
-                    json["dialogs"] = serde_json::to_value(&dialogs).expect("Dialog serializes");
-                }
-                Ok(CommandOutput::Data { json, human: msg })
-            } else {
-                Ok(CommandOutput::Ok(msg))
-            }
-        }
-        ResponseData::Error { error } => Err(error.into()),
-        _ => anyhow::bail!("Unexpected response shape"),
+            timeout_ms: args.timeout.map(whole_ms),
+        },
+    )
+    .await?;
+    let fields = effect.fields();
+    let mut lines = vec![match &effect.tab_id {
+        Some(tab) => format!("OK in tab {}", line_safe(tab)),
+        None => "OK".to_owned(),
+    }];
+    lines.extend(effect.lines());
+    if let Some(snapshot) = effect.dom {
+        return Ok(snapshot_after(snapshot, fields));
     }
+    let mut json = fields;
+    json.insert("success".into(), true.into());
+    Ok(CommandOutput::Data {
+        json: json.into(),
+        human: lines.join("\n"),
+    })
+}
+
+/// What an action did, beyond having succeeded.
+pub(super) struct Effect {
+    tab_id: Option<String>,
+    pub dom: Option<DomSnapshot>,
+    url_changed: Option<String>,
+    new_tab: Option<TabInfo>,
+    capture_error: Option<String>,
+    downloads: Vec<Download>,
+    dialogs: Vec<Dialog>,
+}
+
+impl Effect {
+    /// Run a `Command::Action` and read its reply.
+    pub async fn of<T: Transport>(transport: &mut T, action: Command) -> Result<Self> {
+        match transport.send(action).await? {
+            ResponseData::Action {
+                success,
+                tab_id,
+                error,
+                dom,
+                url_changed,
+                new_tab,
+                capture_error,
+                downloads,
+                dialogs,
+            } => lift_error(
+                success,
+                error,
+                Self {
+                    tab_id,
+                    dom,
+                    url_changed,
+                    new_tab,
+                    capture_error,
+                    downloads,
+                    dialogs,
+                },
+            ),
+            ResponseData::Error { error } => Err(error.into()),
+            _ => anyhow::bail!("Unexpected response shape"),
+        }
+    }
+
+    /// The JSON fields of everything that happened, the snapshot aside.
+    pub fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut fields = serde_json::Map::new();
+        let mut put = |key: &str, value| fields.insert(key.to_owned(), value);
+        if let Some(tab) = &self.tab_id {
+            put("tab_id", json!(tab));
+        }
+        if let Some(url) = &self.url_changed {
+            put("url_changed", json!(url));
+        }
+        if let Some(tab) = &self.new_tab {
+            put("new_tab", json!(tab));
+        }
+        if let Some(error) = &self.capture_error {
+            put("capture_error", json!(error));
+        }
+        if !self.downloads.is_empty() {
+            put("downloads", json!(self.downloads));
+        }
+        if !self.dialogs.is_empty() {
+            put("dialogs", json!(self.dialogs));
+        }
+        fields
+    }
+
+    /// The same as lines of text.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(url) = &self.url_changed {
+            lines.push(format!("URL changed: {}", line_safe_clip(url, 200)));
+        }
+        if let Some(tab) = &self.new_tab {
+            lines.push(tab.opened_line());
+        }
+        if let Some(error) = &self.capture_error {
+            lines.push(format!(
+                "Capture failed (the action itself succeeded): {error} — capture the page again instead of repeating the action"
+            ));
+        }
+        lines.extend(self.downloads.iter().map(Download::to_line));
+        lines.extend(self.dialogs.iter().map(Dialog::to_line));
+        lines
+    }
+}
+
+/// The snapshot an action's `--capture` took, with what the action did beside it.
+pub(super) fn snapshot_after(
+    mut snapshot: DomSnapshot,
+    fields: serde_json::Map<String, serde_json::Value>,
+) -> CommandOutput {
+    snapshot.omit_offscreen();
+    CommandOutput::dom(snapshot, fields)
 }

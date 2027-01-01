@@ -303,6 +303,22 @@ pub struct TabInfo {
     pub viewed: bool,
 }
 
+impl TabInfo {
+    /// What an action that opened this tab says about it.
+    pub fn opened_line(&self) -> String {
+        let next = if self.pinned {
+            "later commands act there"
+        } else {
+            "not pinned: a command acts there when it names the tab"
+        };
+        format!(
+            "New tab {} opened: {} ({next})",
+            line_safe(&self.id),
+            line_safe_clip(&self.url, 200)
+        )
+    }
+}
+
 fn deserialize_id_as_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,

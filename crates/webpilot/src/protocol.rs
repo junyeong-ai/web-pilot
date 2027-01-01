@@ -4,6 +4,8 @@
 //! sides of the IPC boundary — there is no separate "wire" struct that drifts
 //! from the in-process type.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
@@ -20,11 +22,20 @@ use crate::wait::WaitCondition;
 pub struct Request {
     pub id: u32,
     pub command: Command,
+    /// The tab the command acts in, leaving the pin where it is; without it, the
+    /// pinned tab. It travels with the command because callers share the pin: one
+    /// that moved the pin first could find it moved again by another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
 }
 
 impl Request {
     pub fn new(id: u32, command: Command) -> Self {
-        Self { id, command }
+        Self {
+            id,
+            command,
+            tab: None,
+        }
     }
 }
 
@@ -35,6 +46,10 @@ impl Request {
 fn default_capture_include() -> Vec<CaptureField> {
     vec![CaptureField::Dom]
 }
+
+/// The longest limit a command may set: past `i32::MAX` ms (about 24 days) a
+/// page's `setTimeout` overflows and fires at once.
+const MAX_TIME_LIMIT_MS: u64 = i32::MAX as u64;
 
 /// All command kinds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +66,9 @@ pub enum Command {
         /// being left, whatever the `accept_dialogs` setting says.
         #[serde(default)]
         accept_dialogs: bool,
+        /// With `url`: how long the page may take to load (`time_limit`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Action {
         action: Action,
@@ -62,9 +80,15 @@ pub enum Command {
         /// raises, whatever the `accept_dialogs` setting says.
         #[serde(default)]
         accept_dialogs: bool,
+        /// How long a page this action loads may take (`time_limit`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Eval {
         code: String,
+        /// How long the code may run (`time_limit`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Wait {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +107,9 @@ pub enum Command {
     },
     TabNew {
         url: String,
+        /// How long the page may take to load (`time_limit`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     TabClose {
         tab_id: String,
@@ -197,6 +224,20 @@ impl Command {
         Some(operation.into())
     }
 
+    /// The limit the caller set on this command, in place of the configured one.
+    /// Whoever waits for the reply waits this much longer.
+    pub fn time_limit(&self) -> Option<Duration> {
+        let ms = match self {
+            Self::Wait { timeout_ms, .. } => *timeout_ms,
+            Self::Capture { timeout_ms, .. }
+            | Self::Action { timeout_ms, .. }
+            | Self::Eval { timeout_ms, .. }
+            | Self::TabNew { timeout_ms, .. } => (*timeout_ms)?,
+            _ => return None,
+        };
+        Some(Duration::from_millis(ms.min(MAX_TIME_LIMIT_MS)))
+    }
+
     pub fn validate(&self) -> Result<(), crate::WebPilotError> {
         if let Self::Action {
             action,
@@ -218,7 +259,7 @@ impl Command {
                 ..
             }
             | Command::Capture { url: Some(url), .. }
-            | Command::TabNew { url } => Some(url),
+            | Command::TabNew { url, .. } => Some(url),
             _ => None,
         }
     }
@@ -396,6 +437,9 @@ pub enum ResponseData {
     },
     Action {
         success: bool,
+        /// The tab the action ran in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<WebPilotError>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -424,6 +468,9 @@ pub enum ResponseData {
     },
     Eval {
         success: bool,
+        /// The tab the code ran in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]

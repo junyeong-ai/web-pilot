@@ -8,6 +8,7 @@ import { resolveFrameWorld } from "./query.js";
 import { ensureBridge, frameVanishedError, sendToContent } from "./content.js";
 import { inject, tabFrames } from "./inject.js";
 import { navigateBoundTab } from "./navigation.js";
+import { whileDrawing } from "./rendering.js";
 import { takeDialogs } from "./state.js";
 
 // ── Capture ────────────────────────────────────────────────────────────────
@@ -70,6 +71,10 @@ async function handleCapture(command) {
     if (e?.code) return topErr(exceptionErr(e));
     return topErr(err("NavigationFailed", e.message, { url: command.url || "", reason: e.message }));
   }
+  return whileDrawing(tabId, () => captureTab(tabId, include, opts));
+}
+
+async function captureTab(tabId, include, opts) {
 
   // Annotation overlays use page-viewport coordinates, so they only line up on
   // the main frame. Refuse `--annotate` while an iframe is active rather than

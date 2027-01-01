@@ -2064,6 +2064,7 @@ fn browser_behavioral_flow() {
     }
     assert!(stdout(&fx.run(&["eval", "location.protocol"])).contains("http:"));
 
+    common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_navigation_wait_contract(|args| fx.run(args), &base);
     common::assert_observation_contract(|args| fx.run(args), &base);
     drop(fx);

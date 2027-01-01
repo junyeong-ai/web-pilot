@@ -22,7 +22,19 @@ pub mod tab;
 pub mod uninstall;
 pub mod wait;
 
+use std::time::Duration;
+
 use clap::Subcommand;
+
+/// Parse a `--timeout`, given in whole seconds.
+fn seconds(value: &str) -> Result<Duration, std::num::ParseIntError> {
+    value.parse().map(Duration::from_secs)
+}
+
+/// A time limit as the wire carries it.
+fn whole_ms(limit: Duration) -> u64 {
+    limit.as_millis().try_into().unwrap_or(u64::MAX)
+}
 
 #[derive(Subcommand)]
 pub enum Command {
