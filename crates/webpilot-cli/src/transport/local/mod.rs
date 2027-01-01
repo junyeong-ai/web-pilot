@@ -2275,6 +2275,7 @@ pub(super) fn action_success(dom: Option<DomSnapshot>) -> ResponseData {
         url_changed: None,
         new_tab: None,
         capture_error: None,
+        asks_for_file: false,
         downloads: Vec::new(),
         dialogs: Vec::new(),
     }

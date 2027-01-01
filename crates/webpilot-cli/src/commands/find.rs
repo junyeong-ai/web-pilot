@@ -133,6 +133,8 @@ impl Act {
     fn on(self, index: u32) -> Action {
         match self {
             Self::Click => Action::Click {
+                double: false,
+                right: false,
                 target: Target::Element(index),
                 modifiers: Default::default(),
             },

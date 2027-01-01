@@ -1163,15 +1163,14 @@ fn headless_behavioral_flow() {
     // 2c. `upload` sets a file on the input the index addressed — resolved by
     //     snapshot identity and handed to CDP as an object reference, never a
     //     live document-order re-query a page could redirect. Prove the file
-    //     landed on #file; uploading onto a non-file element is a typed
-    //     InvalidArgument (exit 7), caught at the bridge before any CDP sink.
+    //     landed on #file.
     let cap_up = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap_up), 0);
     let file_index = index_of(&cap_up, "file");
     let upload_src = home.join("upload-src.txt");
     std::fs::write(&upload_src, b"payload").expect("write upload fixture");
     let src = upload_src.to_str().unwrap();
-    let up = fx.run(&["action", "upload", &file_index, src]);
+    let up = fx.run(&["action", "upload", src, "--to", &file_index]);
     assert_eq!(code(&up), 0, "upload failed: {}", stdout(&up));
     let fcount = fx.run(&["eval", "document.getElementById('file').files.length"]);
     let fc: serde_json::Value = serde_json::from_str(&stdout(&fcount)).expect("eval json");
@@ -1181,20 +1180,13 @@ fn headless_behavioral_flow() {
         "upload must place exactly one file on #file: {}",
         stdout(&fcount)
     );
-    let bad = fx.run(&["action", "upload", &button_index.to_string(), src]);
-    assert_eq!(
-        code(&bad),
-        7,
-        "upload onto a non-file element must be InvalidArgument: {}",
-        stdout(&bad)
-    );
     // A file input is captured even when UNPAINTED (display:none here) — the
     // standard upload UX hides the input behind a styled trigger, and `upload`
     // sets the file over CDP regardless of paint, so the agent must be able to
     // address it by index. (#hiddenfile is `display:none`, so a visible-action
     // gate would otherwise drop it and make the input unreachable.)
     let hidden_file_index = index_of(&cap_up, "hiddenfile");
-    let uph = fx.run(&["action", "upload", &hidden_file_index, src]);
+    let uph = fx.run(&["action", "upload", src, "--to", &hidden_file_index]);
     assert_eq!(
         code(&uph),
         0,
@@ -1211,7 +1203,13 @@ fn headless_behavioral_flow() {
     );
     // A missing upload file is resolved (and rejected) in the CLI before the
     // wire, so it's a typed InvalidArgument — not a raw CDP error from Chrome.
-    let missing = fx.run(&["action", "upload", &file_index, "/no/such/upload/file.txt"]);
+    let missing = fx.run(&[
+        "action",
+        "upload",
+        "/no/such/upload/file.txt",
+        "--to",
+        &file_index,
+    ]);
     assert_eq!(
         code(&missing),
         7,
@@ -1224,7 +1222,7 @@ fn headless_behavioral_flow() {
     //     document-root selector) crosses the boundary the CDP node lookup
     //     can't. Capture indexes it; upload lands the file on the shadow input.
     let shadow_index = index_of(&cap_up, "shadowfile");
-    let up_shadow = fx.run(&["action", "upload", &shadow_index, src]);
+    let up_shadow = fx.run(&["action", "upload", src, "--to", &shadow_index]);
     assert_eq!(
         code(&up_shadow),
         0,
@@ -1604,7 +1602,7 @@ fn headless_behavioral_flow() {
     //     lands on the iframe's own #framefile (`src` from the main-frame upload
     //     test above is still in scope).
     let frame_file_idx = index_of(&frame_cap, "framefile");
-    let frame_upload = fx.run(&["action", "upload", &frame_file_idx, src]);
+    let frame_upload = fx.run(&["action", "upload", src, "--to", &frame_file_idx]);
     assert_eq!(
         code(&frame_upload),
         0,

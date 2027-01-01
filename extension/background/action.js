@@ -1,16 +1,16 @@
 // Page-mutating actions: dispatch, native key/hover/drag/upload, popup and
 // navigation detection. Mirrors transport/local/action.rs.
 
-import { err, exceptionErr, noPageErr, otherErr, thrown } from "./errors.js";
-import { PROBE_MS, acceptDialogs, activeFrameId, inNamedTab, leaveFrame, pinTab, recordOpenedTab, resolveActiveTab, setActiveFrameId, sleep, navigationTimeoutMs, viewedTab } from "./session.js";
+import { err, exceptionErr, noPageErr, otherErr, thrown, timeoutErr } from "./errors.js";
+import { PROBE_MS, acceptDialogs, activeFrameId, enterFrame, inNamedTab, leaveFrame, pinTab, recordOpenedTab, resolveActiveTab, setActiveFrameId, sleep, navigationTimeoutMs, viewedTab } from "./session.js";
 import { cdpSend, cdpSendEffect, withCdp } from "./cdp.js";
-import { ensureBridge, frameVanishedError, installDialogHandler, sendToContent } from "./content.js";
+import { askContent, ensureBridge, frameVanishedError, installDialogHandler, sendToContent } from "./content.js";
 import { inject, tabFrames } from "./inject.js";
 import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl, waitActiveFrameSettled, waitHistoryTraversed, waitNavigationSettled, watchMainFrameCommit } from "./navigation.js";
 import { whileDrawing } from "./rendering.js";
 import { requestFollower } from "./settle.js";
 import { framePlacement, nodeAt, resolveFrameWorld } from "./query.js";
-import { beginAction, frameHolding, readPage } from "./page.js";
+import { beginAction, frameHolding, pressedFrame, readPage } from "./page.js";
 import { rearmNetworkMonitor, takeDialogs } from "./state.js";
 
 // ── Action ─────────────────────────────────────────────────────────────────
@@ -59,7 +59,7 @@ async function runAction(command, tab, requests) {
   if (!["navigate", "back", "forward", "reload"].includes(action.kind)) {
     try {
       // A drag between two elements may cross frames, so it enters neither's.
-      const elements = [action.index, action.source, action.target, action.over].filter(Number.isInteger);
+      const elements = [action.index, action.source, action.target, action.over, action.to].filter(Number.isInteger);
       await beginAction(tab.id, elements.length === 1 ? elements[0] : null, command.snapshot_id);
     } catch (e) {
       return { type: "Action", success: false, error: exceptionErr(e), tab_id: String(tab.id) };
@@ -296,18 +296,10 @@ function printableKeyText(key) {
 async function pressKey(tid, action, operation = "key_press") {
   const descriptor = keyDescriptor(action.key);
   if (descriptor === null) {
-    // Return the wrapped Action shape (`{success:false, error}`) the caller
-    // spreads into the response — a bare `err(...)` would spread to
-    // `{type:"Action", code, message}` with no success/error field, which the
-    // Rust side can't parse as an Action and mislabels ConnectionLost instead of
-    // the InvalidArgument headless returns for the same unknown key.
-    return {
-      success: false,
-      error: err(
-        "InvalidArgument",
-        `Unknown key: ${JSON.stringify(action.key)} — use a single character, a named key (Enter/Tab/Escape/Backspace/Delete/Arrow*/Home/End/PageUp/PageDown/Space/Insert/CapsLock), or F1–F12; modifiers go separately, as ctrl, shift, alt or meta`,
-      ),
-    };
+    throw thrown(err(
+      "InvalidArgument",
+      `Unknown key: ${JSON.stringify(action.key)} — use a single character, a named key (Enter/Tab/Escape/Backspace/Delete/Arrow*/Home/End/PageUp/PageDown/Space/Insert/CapsLock), or F1–F12; modifiers go separately, as ctrl, shift, alt or meta`,
+    ));
   }
   const m = action.modifiers || {};
   const modifiers = modifierMask(m);
@@ -395,11 +387,6 @@ async function pressKey(tid, action, operation = "key_press") {
   // than report a stuck key as success.
   if (chordErr) throw chordErr;
   if (releaseErr) throw releaseErr;
-  // Enter can submit a form, and that navigation is QUEUED — its commit may
-  // land after this response, so hint `navigates` for Enter (the only native
-  // key that loads a document) so `settledActionUrl` waits the PROBE for it
-  // instead of declaring "nothing navigated" and capturing the pre-submit page.
-  return { success: true, navigates: action.key === "Enter" };
 }
 
 // CDP modifier bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8).
@@ -415,8 +402,7 @@ async function pagePoint(tid, tabId, target, { snapshot_id, reveal = false } = {
   let point = target;
   if (!isPoint(target)) {
     const frame = await frameHolding(tabId, target, snapshot_id);
-    const answer = await sendToContent(tabId, { type: "elementPoint", index: target, snapshot_id, reveal }, frame);
-    if (answer.success === false) throw thrown(answer.error);
+    const answer = await askContent(tabId, { type: "elementPoint", index: target, snapshot_id, reveal }, frame);
     point = (await framePlacement(tid, tabId, frame)).onPage(answer.point, answer.viewport);
   }
   const { width, height } = await sendToContent(tabId, { type: "viewport" }, 0);
@@ -425,95 +411,107 @@ async function pagePoint(tid, tabId, target, { snapshot_id, reveal = false } = {
   throw thrown(err("InvalidArgument", `(${x}, ${y}) is outside the ${width}x${height} viewport of the page`));
 }
 
-// Press and release the button at a point of the page. The release goes out also when
-// the press failed: a button left down would turn every later move into a drag.
-async function press(tid, { x, y }, modifiers) {
-  const params = { x, y, button: "left", clickCount: 1, modifiers };
-  let error = null;
-  for (const type of ["mousePressed", "mouseReleased"]) {
-    try {
-      await cdpSend(tid, "Input.dispatchMouseEvent", { ...params, type });
-    } catch (e) {
-      error ??= e;
+// Press and release the button at a point of the page, as `click` says. The release goes
+// out also when the press failed: a button left down would turn every later move into a
+// drag.
+async function press(tid, { x, y }, { double = false, right = false, modifiers } = {}) {
+  const params = { x, y, button: right ? "right" : "left", modifiers: modifierMask(modifiers) };
+  for (let clickCount = 1; clickCount <= (double ? 2 : 1); clickCount++) {
+    let error = null;
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await cdpSendEffect(tid, "Input.dispatchMouseEvent", { ...params, type, clickCount }, "click")
+        .catch((e) => { error ??= e; });
     }
+    if (error) throw error;
   }
-  return error && err("OutcomeUnknown", "Click outcome is unknown; observe before retrying", { operation: "click", reason: String(error) });
+}
+
+// Do `press`, a press of a button or a key, and learn from frame `frameId` what it made
+// of the page: the bridge's `finishPress` names the facts.
+async function watched(tabId, frameId, press) {
+  const ask = (type) => sendToContent(tabId, { type }, frameId, PROBE_MS);
+  await ask("watchPress").catch(() => {});
+  let made;
+  try {
+    await press();
+  } finally {
+    // A frame that cannot tell is one that is being replaced, or has no bridge.
+    made = await ask("finishPress").catch(() => ({ navigates: frameId === 0, frame_navigates: true }));
+  }
+  return made;
+}
+
+const FILE_DIALOG = "Page.fileChooserOpened";
+
+// How long after a click Chrome lets a page open a file dialog.
+const ACTIVATION_MS = 5000;
+
+// Keep the file dialogs that the documents of a session open off the user's screen, until
+// the debugger detaches: each is announced, and with `cancel` also closed.
+async function interceptFileDialogs(tid, { sessionId, cancel = true } = {}) {
+  await cdpSend(tid, "Page.enable", {}, sessionId);
+  await cdpSend(tid, "Page.setInterceptFileChooserDialog", { enabled: true, cancel }, sessionId);
+}
+
+// Send `input`, which names no element, and learn what it made of frame `frameId`, the
+// one it goes into.
+async function sendInput(tabId, frameId, input) {
+  return withCdp(tabId, async (tid) => {
+    const world = frameId === 0 ? null : await resolveFrameWorld(tid, tabId, frameId, "ISOLATED");
+    await interceptFileDialogs(tid, { sessionId: world?.sessionId });
+    return watched(tabId, frameId, () => input(tid));
+  });
 }
 
 // Click whatever the page has at a point. It names no element, so nothing says whether
 // the page still has there what the agent saw.
-async function clickPoint(tabId, action) {
-  return withCdp(tabId, async (tid) => {
+async function clickPoint(tabId, frameId, action) {
+  return sendInput(tabId, frameId, async (tid) => {
     const point = await pagePoint(tid, tabId, action.target);
-    const modifiers = modifierMask(action.modifiers);
-    try {
-      await sendToContent(tabId, { type: "watchClick" }, 0);
-      await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", ...point, modifiers });
-      const error = await press(tid, point, modifiers);
-      if (error) return { success: false, error };
-      const effects = await sendToContent(tabId, { type: "finishClick" }, 0).catch(() => null);
-      return { success: true, ...effects };
-    } finally {
-      await sendToContent(tabId, { type: "clearPointer" }, 0, 3000).catch(() => {});
-    }
+    await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", ...point, modifiers: modifierMask(action.modifiers) });
+    await press(tid, point, action);
   });
 }
 
-async function clickElement(tabId, action, snapshot_id) {
-  const prepare = (watch = false) => sendToContent(tabId, { type: "prepareClick", index: action.target, snapshot_id, watch }, activeFrameId);
+// Click element `action.target`. A file dialog it opens stays open, unseen, with
+// `cancel: false`.
+async function clickElement(tabId, action, snapshot_id, { cancel = true } = {}) {
+  const prepare = () => askContent(tabId, { type: "prepareClick", index: action.target, snapshot_id }, activeFrameId);
   const samePoint = (a, b) => a.x === b.x && a.y === b.y;
-  const moved = { success: false, error: err("InvalidArgument", "Click target moved while the pointer went to it; capture again") };
-  try {
-    return await withCdp(tabId, async (tid) => {
-      const deadline = Date.now() + navigationTimeoutMs();
-      let prep = await prepare();
-      for (;;) {
-        if (prep.success === false) return prep;
-        await sleep(16);
-        const next = await prepare();
-        if (next.success === false) return next;
-        const still = samePoint(next.point, prep.point);
-        prep = next;
-        if (still) break;
-        if (Date.now() >= deadline) return { success: false, error: err("Timeout", "Click target did not become stable", { kind: "click target stability", elapsed_ms: navigationTimeoutMs() }) };
-      }
-      const ready = await prepare(true);
-      if (ready.success === false) return ready;
-      if (!samePoint(ready.point, prep.point)) return moved;
-      const placement = await framePlacement(tid, tabId);
-      const { x, y } = placement.inSession(prep.point, prep.viewport);
-      const page = placement.onPage(prep.point, prep.viewport);
-      const modifiers = modifierMask(action.modifiers);
-      await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", ...page, modifiers });
-      // Arriving can itself move the target or cover it (a `:hover` rule, a menu
-      // that opens), so the point is read again before the press.
-      const verified = await prepare();
-      if (verified.success === false) return verified;
-      if (!samePoint(verified.point, prep.point)) return moved;
-      const covered = { success: false, error: err("InvalidArgument", "Click target is covered by another frame or page element") };
-      if ((await nodeAt(tid, placement.sessionId, x, y)).frameId !== placement.frameId) return covered;
-      // Each <iframe> on the way up must be what the point lands on in the
-      // document that holds it, or that document draws over the frame.
-      let outerX = x;
-      let outerY = y;
-      for (const boundary of placement.boundaries) {
-        outerX += boundary.x;
-        outerY += boundary.y;
-        if ((await nodeAt(tid, boundary.sessionId, outerX, outerY)).backendNodeId !== boundary.owner) return covered;
-      }
-      const error = await press(tid, page, modifiers);
-      if (error) return { success: false, error };
-      const effects = await sendToContent(tabId, { type:"finishClick" }, activeFrameId).catch(() => null);
-      if (effects) {
-        for (const key of ["navigates", "frame_navigates"]) prep[key] = (!effects.click_cancelled && prep[key]) || effects[key];
-        if (effects.click_cancelled) { prep.opens_context = false; prep.target_name = null; }
-        prep.downloads = effects.downloads;
-      }
-      return prep;
-    });
-  } finally {
-    await sendToContent(tabId, { type: "clearPointer" }, activeFrameId, 3000).catch(() => {});
-  }
+  return withCdp(tabId, async (tid) => {
+    const deadline = Date.now() + navigationTimeoutMs();
+    let prep = await prepare();
+    for (;;) {
+      await sleep(16);
+      const next = await prepare();
+      const still = samePoint(next.point, prep.point);
+      prep = next;
+      if (still) break;
+      if (Date.now() >= deadline) throw thrown(timeoutErr("click target stability", navigationTimeoutMs()));
+    }
+    const placement = await framePlacement(tid, tabId);
+    const { x, y } = placement.inSession(prep.point, prep.viewport);
+    const point = placement.onPage(prep.point, prep.viewport);
+    await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", ...point, modifiers: modifierMask(action.modifiers) });
+    // Arriving can itself move the target or cover it (a `:hover` rule, a menu
+    // that opens), so the point is read again before the press.
+    if (!samePoint((await prepare()).point, prep.point)) {
+      throw thrown(err("InvalidArgument", "Click target moved while the pointer went to it; capture again"));
+    }
+    const covered = () => thrown(err("InvalidArgument", "Click target is covered by another frame or page element"));
+    if ((await nodeAt(tid, placement.sessionId, x, y)).frameId !== placement.frameId) throw covered();
+    // Each <iframe> on the way up must be what the point lands on in the
+    // document that holds it, or that document draws over the frame.
+    let outerX = x;
+    let outerY = y;
+    for (const boundary of placement.boundaries) {
+      outerX += boundary.x;
+      outerY += boundary.y;
+      if ((await nodeAt(tid, boundary.sessionId, outerX, outerY)).backendNodeId !== boundary.owner) throw covered();
+    }
+    await interceptFileDialogs(tid, { sessionId: placement.sessionId, cancel });
+    return watched(tabId, activeFrameId, () => press(tid, point, action));
+  });
 }
 
 async function dispatchActionToPage(tab, action, snapshot_id) {
@@ -545,6 +543,11 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
   };
   chrome.tabs.onCreated.addListener(onCreated);
   chrome.webNavigation.onCreatedNavigationTarget.addListener(onNavTarget);
+  let asksForFile = false;
+  const onFileDialog = (source, method) => {
+    if (source.tabId === tab.id && method === FILE_DIALOG) asksForFile = true;
+  };
+  chrome.debugger.onEvent.addListener(onFileDialog);
   const urlBefore = tab.url;
   // Watch for a same-tab navigation the action itself triggers (a link click,
   // a handler setting `location.href`, an Enter that submits) — registered
@@ -552,6 +555,11 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
   // post-action `tabs.get` would miss a navigation still in flight and let the
   // auto-capture snapshot the dying page.
   const navWatch = watchMainFrameCommit(tab.id);
+  const atPoint = action.kind === "click" && isPoint(action.target);
+  const goesInto = atPoint || action.kind === "key_press" || action.target === "focus"
+    ? await pressedFrame(tab.id, atPoint ? action.target : undefined)
+    : activeFrameId;
+  if (goesInto !== 0) enterFrame(goesInto);
   // Snapshot the switched iframe's committed document id before the action: a
   // click that navigates that iframe replaces its document, and a different
   // documentId is how the settle below knows to wait for the new page rather than
@@ -564,17 +572,14 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
   }
 
   try {
-    // `key_press` dispatches a native CDP key event so Tab/Backspace/arrow/
-    // text behaviour actually fires (a synthetic KeyboardEvent only notifies
-    // JS listeners); it still flows through this popup/navigation wrapper
-    // because Enter can submit a form. Every other action runs in the page.
-    let r;
+    // What a press made of the page (`watched`); any other action loads nothing.
+    let made = {};
     if (action.kind === "key_press") {
-      r = await withCdp(tab.id, (tid) => pressKey(tid, action));
+      made = await sendInput(tab.id, goesInto, (tid) => pressKey(tid, action));
     } else if (action.kind === "click") {
       await ensureBridge(tab.id, activeFrameId);
-      r = isPoint(action.target)
-        ? await clickPoint(tab.id, action)
+      made = atPoint
+        ? await clickPoint(tab.id, goesInto, action)
         : await clickElement(tab.id, action, snapshot_id);
     } else {
       // The switched frame must still exist before a bridge action touches it: a
@@ -584,42 +589,13 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
       // exempt: it targets browser FOCUS, not the active frame's bridge. Reuse the
       // frame tree already fetched for the documentId above.
       const frameGone = await frameVanishedError(tab.id, activeFrameId, activeFrames);
-      if (frameGone) {
-        navWatch.dispose();
-        return { type: "Action", success: false, error: frameGone };
-      }
+      if (frameGone) throw thrown(frameGone);
       await ensureBridge(tab.id, activeFrameId);
-      r = action.kind === "type"
-        ? await dispatchType(tab.id, action, snapshot_id)
-        : await sendToContent(tab.id, { type: "executeAction", action, snapshot_id }, activeFrameId);
+      if (action.target === "focus") made = await typeIntoFocus(tab.id, goesInto, action.text);
+      else if (action.kind === "type") await typeInto(tab.id, action, snapshot_id);
+      else await askContent(tab.id, { type: "executeAction", action, snapshot_id }, activeFrameId);
     }
-    const result = { type: "Action", ...r };
-    // `navigates` (a new TOP document), `frame_navigates` (the CURRENT frame) and
-    // `downloads` (the Navigation API saw a download start) are internal bridge
-    // hints, not part of the typed Action response. Browser mode resolves the
-    // destination from its own main-frame watch, but a link click QUEUES its
-    // navigation, so the events can land after this response — `navigates` tells
-    // `settledActionUrl` to wait for that start instead of missing it (e.g. a
-    // `target=_top` link clicked inside a switched iframe), while
-    // `frame_navigates` drives the iframe-internal settle. `downloads` steers the
-    // headless transport's announcement wait and has no browser-mode counterpart,
-    // since downloads there are the user's own browser's business, and
-    // `opens_context`/`target_name` feed the headless frame-tree lookup that
-    // steers it — this side runs no such lookup, and its popup adoption is
-    // driven by `tabs.onCreated` rather than by either hint.
-    // Read what this side uses, then drop every hint. `downloads` MUST go: the
-    // wire response models it as a list of files, so leaking the hint's boolean
-    // fails the host reply's typed parse and turns a click that SUCCEEDED into a
-    // transport error. The others are unmodelled and would merely ride along
-    // ignored — dropped all the same, so the reply carries only its typed shape.
-    const navHint = r.navigates === true;
-    const frameNavigates = r.frame_navigates === true;
-    delete result.navigates;
-    delete result.frame_navigates;
-    delete result.downloads;
-    delete result.opens_context;
-    delete result.target_name;
-    delete result.click_cancelled;
+    const result = { type: "Action", success: true };
 
     // Report the settled destination of a same-tab navigation the action
     // triggered; a non-navigating action adds no url_changed and pays no wait.
@@ -629,7 +605,7 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
     // `settledActionUrl`'s `chrome.tabs.get`/`webNavigation` awaits yield the
     // event loop so that event is delivered first. A single pre-settle check
     // would miss it and leave the pin silently on the opener.
-    const settledUrl = await settledActionUrl(tab.id, urlBefore, navWatch, navHint);
+    const settledUrl = await settledActionUrl(tab.id, urlBefore, navWatch, made.navigates);
     if (settledUrl && settledUrl !== urlBefore) {
       result.url_changed = settledUrl;
     }
@@ -655,7 +631,7 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
       // Re-arm the network monitor at settle — headless re-installs its hook the
       // instant the navigation settles, not at the later `load` event.
       await rearmNetworkMonitor(tab.id);
-    } else if (activeFrameId !== 0 && frameNavigates) {
+    } else if (activeFrameId !== 0 && made.frame_navigates) {
       // A click inside the switched iframe that navigated THAT iframe built a new
       // document without touching the top URL — invisible to the main settle. Wait
       // for it before the auto-capture, or the snapshot is the pre-click page.
@@ -691,11 +667,13 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
       }
     }
 
+    if (asksForFile) result.asks_for_file = true;
     return result;
   } catch (e) {
     return { type: "Action", success: false, error: exceptionErr(e) };
   } finally {
     navWatch.dispose();
+    chrome.debugger.onEvent.removeListener(onFileDialog);
     chrome.tabs.onCreated.removeListener(onCreated);
     chrome.webNavigation.onCreatedNavigationTarget.removeListener(onNavTarget);
   }
@@ -705,82 +683,96 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
 // the target and readies it — a typed control (number, date, …) takes its value
 // there — and any text it hands back goes in as native input, so the page sees
 // the trusted `beforeinput`/`input` of real typing.
-async function dispatchType(tabId, action, snapshot_id) {
-  const { target, text, clear } = action;
-  if (target === "focus") return typeIntoFocus(tabId, text);
-  const ready = await sendToContent(tabId, { type: "prepareType", index: target, text, clear, snapshot_id }, activeFrameId);
-  if (ready?.success === false || typeof ready?.insert !== "string") return ready;
-  await withCdp(tabId, (tid) => cdpSendEffect(tid, "Input.insertText", { text: ready.insert }, "type"));
-  return { success: true };
+async function typeInto(tabId, { target, text, clear }, snapshot_id) {
+  const { insert } = await askContent(tabId, { type: "prepareType", index: target, text, clear, snapshot_id }, activeFrameId);
+  if (typeof insert !== "string") return;
+  await withCdp(tabId, (tid) => cdpSendEffect(tid, "Input.insertText", { text: insert }, "type"));
 }
 
 // Type key by key into whatever has the focus: an application that draws its own
 // fields follows keys, not inserted text.
-async function typeIntoFocus(tabId, text) {
+async function typeIntoFocus(tabId, frameId, text) {
   // The page knows what has the focus, also when that is inside an iframe.
-  const focus = await sendToContent(tabId, { type: "focusTakesText" }, 0);
-  if (focus.success === false) return focus;
+  await askContent(tabId, { type: "focusTakesText" }, 0);
   const named = { "\n": "Enter", "\t": "Tab" };
-  await withCdp(tabId, async (tid) => {
+  return sendInput(tabId, frameId, async (tid) => {
     for (const c of text) await pressKey(tid, { key: named[c] ?? c }, "type");
   });
-  return { success: true, navigates: text.includes("\n") };
 }
 
-async function handleUpload(tabId, action, snapshot_id) {
+// Give files to a file input, or to the page when another control asks for them.
+async function handleUpload(tabId, { paths, to }, snapshot_id) {
   try {
     await ensureBridge(tabId, activeFrameId);
     // Stash the EXACT snapshot element in the content script (object identity;
-    // a stale index is a typed StaleSnapshot here, a non-file element a typed
-    // InvalidArgument), then resolve that stored reference to a CDP objectId in
-    // the content script's ISOLATED world and set the file on THAT object. No
-    // marker attribute and no document-order re-query, so a page can neither
-    // observe nor redirect the target between resolve and sink, and the direct
-    // object reaches a file input inside an open shadow root. Parity: action.rs.
+    // a stale index is a typed StaleSnapshot here), then resolve that stored
+    // reference to a CDP objectId in the content script's ISOLATED world and set
+    // the files on THAT object. No marker attribute and no document-order re-query,
+    // so a page can neither observe nor redirect the target between resolve and
+    // sink, and the direct object reaches a file input inside an open shadow root.
+    // Parity: action.rs.
     try {
-      const prep = await sendToContent(tabId, { type: "prepareUpload", index: action.index, snapshot_id }, activeFrameId);
-      if (prep && prep.success === false) {
-        return { type: "Action", success: false, error: prep.error };
-      }
-
-      const outcome = await withCdp(tabId, async (tid) => {
-        const frame = await resolveFrameWorld(tid, tabId, activeFrameId, "ISOLATED");
-        if (frame == null) {
-          return { success: false, error: otherErr("upload: could not reach the content-script context") };
-        }
-        const ev = await cdpSend(tid, "Runtime.evaluate", {
-          // `isConnected` recheck, not a bare null check: a detached node keeps a
-          // live objectId, so a target the page removed between prepareUpload and
-          // here must resolve to null and become a StaleSnapshot, never a silent
-          // file-set on an orphaned input.
-          expression: "(()=>{const t=window.__webpilot_state.uploadTarget;return t&&t.isConnected?t:null;})()",
-          uniqueContextId: frame.contextId,
-          returnByValue: false,
-        }, frame.sessionId);
-        const objectId = ev?.result?.objectId;
-        if (!objectId) {
-          return { success: false, error: err("StaleSnapshot", "The file input left the DOM before the upload", { index: action.index ?? 0 }) };
-        }
-        try {
-          await cdpSendEffect(tid, "DOM.setFileInputFiles", { objectId, files: [action.path] }, "upload", frame.sessionId);
-        } finally {
-          cdpSend(tid, "Runtime.releaseObject", { objectId }, frame.sessionId).catch(() => {});
-        }
-        return { success: true };
-      });
-      if (outcome.success === false) {
-        return { type: "Action", success: false, error: outcome.error };
-      }
+      const target = await askContent(tabId, { type: "prepareUpload", index: to, snapshot_id, files: paths.length }, activeFrameId);
+      if (target.input) await fillFileInput(tabId, paths, to);
+      else await uploadThrough(tabId, to, paths, snapshot_id);
     } finally {
       // Release the stored reference no matter how the attempt ended — even a
       // failed prepare — so a failed upload never pins a detached node.
       await sendToContent(tabId, { type: "clearUpload" }, activeFrameId, 3000).catch(() => {});
     }
-
     return { type: "Action", success: true };
   } catch (e) {
     return { type: "Action", success: false, error: exceptionErr(e) };
   }
+}
+
+// Set `files` on the file input the bridge stashed.
+async function fillFileInput(tabId, files, index = 0) {
+  await withCdp(tabId, async (tid) => {
+    const frame = await resolveFrameWorld(tid, tabId, activeFrameId, "ISOLATED");
+    if (frame == null) throw thrown(otherErr("upload: could not reach the content-script context"));
+    const ev = await cdpSend(tid, "Runtime.evaluate", {
+      // `isConnected` recheck, not a bare null check: a detached node keeps a
+      // live objectId, so a target the page removed between prepareUpload and
+      // here must resolve to null and become a StaleSnapshot, never a silent
+      // file-set on an orphaned input.
+      expression: "(()=>{const t=window.__webpilot_state.uploadTarget;return t&&t.isConnected?t:null;})()",
+      uniqueContextId: frame.contextId,
+      returnByValue: false,
+    }, frame.sessionId);
+    const objectId = ev?.result?.objectId;
+    if (!objectId) throw thrown(err("StaleSnapshot", "The file input left the DOM before the upload", { index }));
+    try {
+      await cdpSendEffect(tid, "DOM.setFileInputFiles", { objectId, files }, "upload", frame.sessionId);
+    } finally {
+      cdpSend(tid, "Runtime.releaseObject", { objectId }, frame.sessionId).catch(() => {});
+    }
+  });
+}
+
+// Click `control`, and answer the file dialog the page opens for it with `files`.
+async function uploadThrough(tabId, control, files, snapshot_id) {
+  const refused = (what) => thrown(err("InvalidArgument", `[${control}] was clicked, ${what}`));
+  await withCdp(tabId, async (tid) => {
+    let onDialog;
+    const opened = new Promise((open) => {
+      onDialog = (source, method, params) => {
+        if (source.tabId === tabId && method === FILE_DIALOG) open({ ...params, sessionId: source.sessionId });
+      };
+    });
+    chrome.debugger.onEvent.addListener(onDialog);
+    try {
+      await clickElement(tabId, { target: control }, snapshot_id, { cancel: false });
+      const dialog = await Promise.race([opened, sleep(ACTIVATION_MS)]);
+      if (!dialog) throw refused("and the page asked for no file: capture it to see what the click did");
+      const { backendNodeId, mode, sessionId } = dialog;
+      if (backendNodeId == null) throw refused("and the page asked through showOpenFilePicker, which only a person can answer");
+      if (files.length > 1 && mode === "selectSingle") throw refused("and the page takes one file");
+      await cdpSendEffect(tid, "DOM.setFileInputFiles", { backendNodeId, files }, "upload", sessionId);
+    } finally {
+      chrome.debugger.onEvent.removeListener(onDialog);
+    }
+  });
 }
 
 // Native input, which a synthetic event is not: only it makes the page match `:hover`.

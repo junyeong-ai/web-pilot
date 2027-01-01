@@ -960,6 +960,15 @@
     return -1;
   }
 
+  // Which of this window's frames a key goes into, or a press at `point`, and where in
+  // it: -1 when none does.
+  function pressedFrame(point) {
+    const el = point ? deepElementFromPoint(point.x, point.y) : deepActiveElement();
+    if (!el?.contentWindow) return { position: -1 };
+    const { position, x, y, scale_x, scale_y } = iframeView(el, el.getBoundingClientRect());
+    return { position, point: point && { x: (point.x - x) / scale_x, y: (point.y - y) / scale_y } };
+  }
+
   // What a field holds. A password stays out of what an agent reads.
   function fieldValue(el) {
     if (el.isContentEditable) return el.innerText.trim().replace(/\s+/g, " ");
@@ -1212,22 +1221,21 @@
     return null; // not nameable from here — the browser side resolves it
   }
 
-  // A click that loads a document in a context this page cannot name — a
-  // `_blank`/unresolvable target. It settles nothing here, but it is the one
-  // shape where a download leaves no trace in this window: the browser opens a
-  // tab, the response turns out to be an attachment, and the tab is discarded
-  // before anything can be adopted from it.
+  // A document loads in a context this page cannot name, a `_blank` or unresolvable
+  // target. It settles nothing here, but it is the one shape where a download leaves no
+  // trace in this window: the browser opens a tab, the response turns out to be an
+  // attachment, and the tab is discarded before anything can be adopted from it.
   const NEW_CONTEXT = "_newcontext";
 
-  const NO_NAV = { target: null, name: null };
+  const NOWHERE = { target: null, name: null };
 
-  // Where a (non-cancelled) click loads a document: "_self" (this frame),
-  // "_top", "_parent", or `NEW_CONTEXT` when the destination is not a frame this
-  // one can name. `name` carries the raw target name behind a `NEW_CONTEXT`
-  // verdict, so the browser side can settle whether it names an existing frame
-  // after all. Keywords are matched case-insensitively and never against frame
-  // names, so a page that names a frame `_blank` cannot steer the lookup.
-  function navTargetFor(raw) {
+  // Where a document loads for the target name `raw`: "_self" (this frame), "_top",
+  // "_parent", or `NEW_CONTEXT` when that is not a frame this one can name. `name`
+  // carries the raw name behind a `NEW_CONTEXT` verdict, so the browser side can settle
+  // whether it names an existing frame after all. Keywords are matched
+  // case-insensitively and never against frame names, so a page that names a frame
+  // `_blank` cannot steer the lookup.
+  function contextNamed(raw) {
     const keyword = raw.trim().toLowerCase();
     if (keyword === "_blank" || keyword === "_unfencedtop") {
       return { target: NEW_CONTEXT, name: null };
@@ -1242,70 +1250,78 @@
       : { target: NEW_CONTEXT, name: clip(name, 200) };
   }
 
-  // The one derivation both nav hints read, so they can never disagree about
-  // WHETHER — and WHERE — a click navigates. A link counts only as a
-  // non-prevented `a[href]` to a different http(s)/file URL (not a fragment); a
-  // form's submit control counts with no href of its own. The settle layer needs
-  // it derived at click time because the navigation is QUEUED (HTML spec): its
-  // frameStartedLoading can arrive AFTER the click response and miss a one-shot
-  // event drain. `notCanceled` is the click event's dispatch result, so a
-  // preventDefault'd SPA link/button reports no navigation. The frame may be the
-  // top frame or a switched iframe — the settle uses this to catch an
-  // iframe-internal navigation the top-frame `navigates` signal can't see.
-  function navTarget(el, notCanceled) {
-    if (!notCanceled) return NO_NAV;
-    const a = el.closest("a[href]");
-    if (a) {
-      let dest, cur;
-      try {
-        dest = new URL(a.href, location.href);
-        cur = new URL(location.href);
-      } catch {
-        return NO_NAV;
-      }
-      if (dest.protocol !== "http:" && dest.protocol !== "https:" && dest.protocol !== "file:") {
-        return NO_NAV; // javascript:/mailto:/tel:/… never load a document
-      }
-      // A change confined to the fragment is a same-document nav (no load event):
-      // hinting it would burn the settle's whole PROBE waiting for a commit that
-      // never comes.
-      if (dest.origin === cur.origin && dest.pathname === cur.pathname && dest.search === cur.search) {
-        return NO_NAV;
-      }
-      return navTargetFor(a.target || "");
+  const LOADS_DOCUMENT = new Set(["http:", "https:", "file:"]);
+
+  // Where `event`, a click or a submit, loads a document unless the page cancels it.
+  function destinationOf(event) {
+    if (event.type === "submit") {
+      const { target: form, submitter } = event;
+      const of = (attribute) => submitter?.getAttribute(`form${attribute}`) ?? form.getAttribute(attribute) ?? "";
+      const loads = of("method").toLowerCase() !== "dialog" && URL.canParse(of("action"), document.baseURI) &&
+        LOADS_DOCUMENT.has(new URL(of("action"), document.baseURI).protocol);
+      return loads ? contextNamed(of("target")) : NOWHERE;
     }
-    // A submit control submits its associated form on click → a new document
-    // loads, but it carries no `href` so the link path above misses it. (A form
-    // submit always navigates — even to the same URL — so the link's fragment-only
-    // exclusion does not apply.) `type=button`/`reset` don't submit; a `<button>`
-    // with no type defaults to submit.
-    const btn = el.closest('button, input[type="submit"], input[type="image"]');
-    if (btn && btn.form && (btn.tagName !== "BUTTON" || btn.type === "submit")) {
-      return navTargetFor(btn.getAttribute("formtarget") || btn.form.getAttribute("target") || "");
-    }
-    return NO_NAV;
+    const link = event.composedPath().find((node) => node instanceof Element && node.matches("a[href], area[href]"));
+    if (!link || !URL.canParse(link.href)) return NOWHERE;
+    const dest = new URL(link.href);
+    // A change of the fragment alone loads nothing.
+    const samePage = dest.origin === location.origin && dest.pathname === location.pathname && dest.search === location.search;
+    return samePage || !LOADS_DOCUMENT.has(dest.protocol) ? NOWHERE : contextNamed(link.target);
   }
 
-  // Does the navigation land in the ACTIVE frame (where the bridge runs)? Drives
-  // the active-frame settle. `_self` always lands here; `_top`/`_parent` resolve
-  // to an ancestor and land here only when THIS frame is the top (then they are
-  // itself). A nav into an ancestor is not a current-frame load.
-  function frameNavigates(target) {
-    if (target === null || target === NEW_CONTEXT) return false;
-    if (target === "_self") return true;
-    return window.top === window; // _top / _parent of the top frame IS the top
+  // Whether a document that loads in `target` is this frame's.
+  function loadsHere(target) {
+    return target === "_self" || ((target === "_top" || target === "_parent") && window.top === window);
   }
 
-  // Does the navigation load a new TOP document? — the `url_changed` signal
-  // driving the main-frame settle. `_top` always loads the top; `_self` only from
-  // the top frame; `_parent` only from a direct child of the top. A `_top` link
-  // clicked inside a switched iframe IS a top navigation — the active frame does
-  // not move — so this hint must fire for it, not `frameNavigates`.
-  function clickNavigates(target) {
-    if (target === null || target === NEW_CONTEXT) return false;
-    if (target === "_top") return true;
+  // Whether it is the page's.
+  function loadsTop(target) {
     if (target === "_parent") return window.parent === window.top;
-    return window.top === window; // _self
+    return target === "_top" || (target === "_self" && window.top === window);
+  }
+
+  // Record what the next press of a button or a key makes of this document, for
+  // `finishPress`. A document it loads shows outside the page only some time later: the
+  // transport waits for it when this says that one comes.
+  function watchPress() {
+    const listeners = new AbortController();
+    const press = { listeners, asked: [], navigates: false, frame_navigates: false, downloads: false };
+    const onAsk = (event) => press.asked.push({ event, destination: destinationOf(event) });
+    const onNavigate = ({ downloadRequest, destination }) => {
+      if (typeof downloadRequest === "string") press.downloads = true;
+      else if (destination && !destination.sameDocument && LOADS_DOCUMENT.has(new URL(destination.url).protocol)) {
+        if (window === window.top) press.navigates = true;
+        else press.frame_navigates = true;
+      }
+    };
+    const { signal } = listeners;
+    window.addEventListener("click", onAsk, { capture: true, signal });
+    window.addEventListener("submit", onAsk, { capture: true, signal });
+    // The page's own context menu is what a right click is for. Chrome's would open on
+    // the user's screen, so it stays closed once the page has had its say.
+    window.addEventListener("contextmenu", (event) => event.preventDefault(), { signal });
+    window.navigation?.addEventListener("navigate", onNavigate, { signal });
+    state.press?.listeners.abort();
+    state.press = press;
+    return { success: true };
+  }
+
+  async function finishPress() {
+    const { press } = state;
+    // The document the press was in is gone: this one has taken its place in the frame.
+    if (!press) return { navigates: window === window.top, frame_navigates: true };
+    // A form that a script submits begins to load from a task of its own.
+    await queuedWork();
+    press.listeners.abort();
+    const { asked, navigates, frame_navigates, downloads } = press;
+    const granted = downloads ? [] : asked.filter(({ event }) => !event.defaultPrevented).map(({ destination }) => destination);
+    return {
+      navigates: navigates || granted.some(({ target }) => loadsTop(target)),
+      frame_navigates: frame_navigates || granted.some(({ target }) => loadsHere(target)),
+      opens_context: granted.some(({ target }) => target === NEW_CONTEXT),
+      target_name: granted.find(({ name }) => name)?.name ?? null,
+      downloads,
+    };
   }
 
   // Name an element that may be missing from the listing, such as an overlay, in
@@ -1342,10 +1358,9 @@
     return { width: innerWidth, height: innerHeight };
   }
 
-  function prepareClick(msg) {
-    const r = resolveIndex(msg.index);
-    if (r.error) return r.error;
-    const el = r.el;
+  function prepareClick({ index }) {
+    const { el, error } = resolveIndex(index);
+    if (error) return error;
     if (isDisabled(el)) return err("InvalidArgument", "Cannot click a disabled element");
     pressTarget(el).scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const target = pressTarget(el);
@@ -1381,60 +1396,7 @@
       if (point) break;
     }
     if (!point) return err("InvalidArgument", inViewport ? unreachableClick(target, blocker) : "Click target is outside the viewport");
-    if (msg.watch) watchClick(el);
-    const dest = navTarget(el, true);
-    return {
-      success: true,
-      point,
-      viewport: viewportSize(),
-      navigates: clickNavigates(dest.target),
-      frame_navigates: frameNavigates(dest.target),
-      opens_context: dest.target === NEW_CONTEXT,
-      target_name: dest.name,
-    };
-  }
-
-  // Record what the next click does, for `finishClick`: one that passes through `el`,
-  // or without it, as at a point of the page, whichever comes.
-  function watchClick(el = null) {
-    finishClick();
-    const effects = { event: null, dest: NO_NAV, navigates: false, frame_navigates: false, downloads: false };
-    effects.onClick = (event) => {
-      const path = event.composedPath();
-      if (el && !path.includes(el)) return;
-      effects.event = event;
-      if (!el && path[0] instanceof Element) effects.dest = navTarget(path[0], true);
-    };
-    effects.onNavigate = (event) => {
-      if (typeof event.downloadRequest === "string") effects.downloads = true;
-      else if (event.destination && !event.destination.sameDocument && ["http:", "https:", "file:"].includes(new URL(event.destination.url).protocol)) {
-        if (window === window.top) effects.navigates = true;
-        else effects.frame_navigates = true;
-      }
-    };
-    window.addEventListener("click", effects.onClick, true);
-    window.navigation?.addEventListener("navigate", effects.onNavigate);
-    state.pointerEffects = effects;
-  }
-
-  function finishClick() {
-    const effects = state.pointerEffects;
-    if (!effects) return {};
-    if (effects.result) return effects.result;
-    window.removeEventListener("click", effects.onClick, true);
-    window.navigation?.removeEventListener("navigate", effects.onNavigate);
-    const { event, navigates, frame_navigates, downloads } = effects;
-    const click_cancelled = event?.defaultPrevented === true;
-    const { target, name } = click_cancelled ? NO_NAV : effects.dest;
-    effects.result = {
-      click_cancelled,
-      navigates: navigates || clickNavigates(target),
-      frame_navigates: frame_navigates || frameNavigates(target),
-      opens_context: target === NEW_CONTEXT,
-      target_name: name,
-      downloads,
-    };
-    return effects.result;
+    return { success: true, point, viewport: viewportSize() };
   }
 
   // Whether typing without naming an element has somewhere to go. With nothing focused,
@@ -2148,7 +2110,7 @@
     const inputs = collectInteractiveElements().all.filter((el) => el.tagName === "INPUT" && el.type === "file");
     return inputs.length === 1
       ? { el: inputs[0] }
-      : { error: err("InvalidArgument", `There are ${inputs.length} file inputs here, not one: capture, and name the one you mean by its number`) };
+      : { error: err("InvalidArgument", `There are ${inputs.length} file inputs here, not one: name the one you mean, or the control that asks for a file, by its number`) };
   }
 
   // ── Where a pointer goes ─────────────────────────────────────────────────
@@ -2183,6 +2145,8 @@
         return textStill();
       case "framePosition":
         return { position: framePosition(window.parent, window), loading: document.readyState === "loading" };
+      case "pressedFrame":
+        return pressedFrame(msg.point);
       case "placeFrames":
         state.frames = msg.frames;
         return { success: true };
@@ -2193,12 +2157,10 @@
         return { frame: state.frames.find(({ first, next }) => msg.index >= first && msg.index < next)?.frame ?? null };
       case "prepareClick":
         return prepareClick(msg);
-      case "finishClick":
-        return finishClick();
-      case "clearPointer":
-        finishClick();
-        state.pointerEffects = null;
-        return { success: true };
+      case "watchPress":
+        return watchPress();
+      case "finishPress":
+        return finishPress();
       case "executeAction":
         return executeAction(msg.action);
       case "prepareType":
@@ -2218,20 +2180,14 @@
         // file-set sink; the direct reference also reaches a file input inside
         // an open shadow root, which a document-root selector cannot.
         // `requireActionable: false` — the standard upload UX hides the input, and
-        // it sets over CDP regardless of paint; the `type === "file"` guard below
-        // still rejects anything that isn't an actual file input.
-        const r = msg.index == null ? onlyFileInput() : resolveIndex(msg.index, { requireActionable: false });
-        if (r.error) return r.error;
-        const el = r.el;
-        if (!(el instanceof HTMLInputElement) || el.type !== "file") {
-          return err(
-            "InvalidArgument",
-            `[${msg.index}] is not a file input — upload targets <input type=file>`,
-            { index: msg.index },
-          );
-        }
+        // it sets over CDP regardless of paint. Any other control is clicked for the
+        // file dialog it opens.
+        const { el, error } = msg.index == null ? onlyFileInput() : resolveIndex(msg.index, { requireActionable: false });
+        if (error) return error;
+        if (!(el instanceof HTMLInputElement) || el.type !== "file") return { success: true, input: false };
+        if (msg.files > 1 && !el.multiple) return err("InvalidArgument", "The file input takes one file");
         state.uploadTarget = el;
-        return { success: true };
+        return { success: true, input: true };
       }
       case "clearUpload": {
         state.uploadTarget = null;
@@ -2311,9 +2267,6 @@
         return elementPoint(msg);
       case "viewport":
         return { ...viewportSize(), scale: devicePixelRatio };
-      case "watchClick":
-        watchClick();
-        return { success: true };
       case "scrollSettled":
         return scrollSettled();
       case "ping":

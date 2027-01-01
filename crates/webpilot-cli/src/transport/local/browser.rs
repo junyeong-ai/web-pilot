@@ -339,6 +339,7 @@ impl LocalTransport {
                 viewed: false,
             }),
             capture_error: None,
+            asks_for_file: false,
             downloads,
             dialogs: Vec::new(),
         })

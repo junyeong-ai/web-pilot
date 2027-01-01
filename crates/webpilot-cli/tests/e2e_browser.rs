@@ -363,8 +363,7 @@ fn browser_behavioral_flow() {
     // 2c. Upload sets a file on the input the index addressed — snapshot
     //     identity handed to CDP as an object reference (the objectId resolved
     //     in the content-script's ISOLATED world), parity with headless. Prove
-    //     the file landed on #file; uploading onto a non-file element is a typed
-    //     InvalidArgument (exit 7) caught at the bridge before any CDP sink.
+    //     the file landed on #file.
     let cap_up = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap_up), 0);
     let up_snapshot: serde_json::Value =
@@ -383,7 +382,7 @@ fn browser_behavioral_flow() {
     let upload_src = fx.home.join("upload-src.txt");
     std::fs::write(&upload_src, b"payload").expect("write upload fixture");
     let src = upload_src.to_str().unwrap();
-    let up = fx.run(&["action", "upload", &file_index, src]);
+    let up = fx.run(&["action", "upload", src, "--to", &file_index]);
     assert_eq!(code(&up), 0, "upload failed: {}", stdout(&up));
     let fcount = fx.run(&["eval", "document.getElementById('file').files.length"]);
     let fc: serde_json::Value = serde_json::from_str(&stdout(&fcount)).expect("eval json");
@@ -393,19 +392,12 @@ fn browser_behavioral_flow() {
         "upload must place exactly one file on #file: {}",
         stdout(&fcount)
     );
-    let bad = fx.run(&["action", "upload", &button_index, src]);
-    assert_eq!(
-        code(&bad),
-        7,
-        "upload onto a non-file element must be InvalidArgument: {}",
-        stdout(&bad)
-    );
 
     // 2d. The object handoff reaches a file input inside an OPEN SHADOW ROOT —
     //     the snapshot pierces shadow and the ISOLATED-world objectId crosses
     //     the boundary a document-root selector cannot. Parity with headless.
     let shadow_index = index_by_id("shadowfile");
-    let up_shadow = fx.run(&["action", "upload", &shadow_index, src]);
+    let up_shadow = fx.run(&["action", "upload", src, "--to", &shadow_index]);
     assert_eq!(
         code(&up_shadow),
         0,

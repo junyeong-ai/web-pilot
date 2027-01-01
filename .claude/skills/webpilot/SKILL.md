@@ -78,8 +78,10 @@ webpilot action select 9 "Team" --snapshot-id ID && webpilot action click 12 --s
 - What has no number, such as a cell of a canvas or a place on a map, takes a point. Scroll it into view and take
   `capture --include dom,screenshot`: a position in that image is the `X,Y` of `action click`, `hover`, `drag` and
   `scroll --over`. `action type focus "…"` then types into what the click selected.
-- `action type` appends, with `--clear` it replaces. `action upload PATH` fills the page's file input, hidden or not;
-  the page's own upload button opens a system dialog that nothing can drive.
+- `action type` appends, with `--clear` it replaces. `action click N --double` opens what one click selects, and
+  `--right` opens the page's own menu.
+- `action upload PATH... --to N` gives files to a file input, hidden or not, or through the button that asks for them.
+  Without `--to` they go to the page's only file input.
 - `eval`, `dom` and `wait selector` see one frame. `frame` lists the iframes, `frame url "/checkout/"` enters one for
   the commands that follow, and `frame main` leaves it.
 - A page has 15 seconds to load and an `eval` 30 to finish; `--timeout SECONDS` allows more.

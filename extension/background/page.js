@@ -8,7 +8,7 @@
 // its frame for as long as that document lives.
 
 import { PROBE_MS, activeFrameId, enterFrame, sleep } from "./session.js";
-import { BRIDGE_FILES, ensureBridge, sendToContent, sendToContentOnce } from "./content.js";
+import { BRIDGE_FILES, askContent, ensureBridge, sendToContent, sendToContentOnce } from "./content.js";
 import { thrown } from "./errors.js";
 import { askFrames, tabFrames } from "./inject.js";
 
@@ -84,9 +84,22 @@ async function beginAction(tabId, index, snapshot_id) {
 // act in.
 async function frameHolding(tabId, index, snapshot_id) {
   await ensureBridge(tabId, activeFrameId);
-  const answer = await sendToContent(tabId, { type: "beginAction", index, snapshot_id }, activeFrameId);
-  if (answer.success === false) throw thrown(answer.error);
-  return answer.frame ?? activeFrameId;
+  const { frame } = await askContent(tabId, { type: "beginAction", index, snapshot_id }, activeFrameId);
+  return frame ?? activeFrameId;
+}
+
+// The frame that a key goes into, or a press at `point` of the page: each document knows
+// which of its iframes has the focus, or lies there.
+async function pressedFrame(tabId, point) {
+  let frame = 0;
+  for (;;) {
+    const inner = await sendToContentOnce(tabId, { type: "pressedFrame", point }, frame, PROBE_MS).catch(() => null);
+    if (!(inner?.position >= 0)) return frame;
+    const child = (await framePositions(tabId, frame, new Map([[inner.position, null]]), 0)).get(inner.position);
+    if (child === undefined) return frame;
+    frame = child;
+    ({ point } = inner);
+  }
 }
 
 // Put `request` to the frame commands act in and, where an iframe stands in its
@@ -100,7 +113,7 @@ async function readFrames(tabId, request) {
   let nextIndex = first.next_index;
   // `wait` looks again by itself.
   const limitMs = request.peek ? 0 : PROBE_MS;
-  const positions = new Map([[activeFrameId, await framePositions(tabId, activeFrameId, first.lines, limitMs)]]);
+  const positions = new Map([[activeFrameId, await framePositions(tabId, activeFrameId, iframesIn(first.lines), limitMs)]]);
   const queue = first.lines.map((line) => ({ line, frame: activeFrameId, depth: 0, origin: PAGE }));
   while (queue.length > 0) {
     const { line: { parts, heading, iframe: view }, frame, depth, origin } = queue.shift();
@@ -116,7 +129,7 @@ async function readFrames(tabId, request) {
     held.push({ frame: child, first: nextIndex, next: page.next_index });
     nextIndex = page.next_index;
     frames.push({ origin: inner, page });
-    positions.set(child, await framePositions(tabId, child, page.lines, limitMs));
+    positions.set(child, await framePositions(tabId, child, iframesIn(page.lines), limitMs));
     queue.unshift(...page.lines.map((line) => ({ line, frame: child, depth: depth + 1, origin: inner })));
   }
   return { lines, frames, held };
@@ -126,7 +139,7 @@ async function readFrames(tabId, request) {
 // controls" on a full page decides on that.
 async function readFrame(tabId, frameId, request) {
   const page = await sendToContent(tabId, request, frameId);
-  if (page?.success === false) throw thrown(page.error);
+  if (page.success === false) throw thrown(page.error);
   return page;
 }
 
@@ -143,15 +156,19 @@ async function readInside(tabId, positions, view, request) {
   }
 }
 
+// When each iframe in `lines` loads, by its position among the frames of its window.
+function iframesIn(lines) {
+  return new Map(lines.flatMap(({ iframe }) => (iframe?.position >= 0 ? [[iframe.position, iframe.loads]] : [])));
+}
+
 // Ask each frame that `holder` embeds which of its window's frames it is: a map from
-// the position of each iframe in `lines` to its frame, or to null while it is empty
-// and its document still to come.
+// each position in `loads` to its frame, or to null while it is empty and its document
+// still to come.
 //
 // An iframe starts on an empty document and commits its own a moment later, so a page
 // read as soon as it has loaded can run ahead of it: one that loads now is waited for,
 // up to `limitMs`.
-async function framePositions(tabId, holder, lines, limitMs) {
-  const loads = new Map(lines.flatMap(({ iframe }) => (iframe?.position >= 0 ? [[iframe.position, iframe.loads]] : [])));
+async function framePositions(tabId, holder, loads, limitMs) {
   if (loads.size === 0) return new Map();
   const deadline = Date.now() + limitMs;
   for (;;) {
@@ -180,4 +197,4 @@ async function framePositions(tabId, holder, lines, limitMs) {
   }
 }
 
-export { beginAction, frameHolding, readPage, readText, textHolds };
+export { beginAction, frameHolding, pressedFrame, readPage, readText, textHolds };

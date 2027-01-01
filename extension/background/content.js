@@ -124,11 +124,14 @@ const SEND_TIMEOUT_MSG = "Page did not respond in time";
 // query.js runs its own frame-probe + ensureBridge + remaining-budget
 // accounting per round, so the generic retry below — which re-sends with the
 // FULL original budget — would overshoot the agent's deadline.
-function sendToContentOnce(tabId, message, frameId = 0, timeoutMs = 10000) {
-  return Promise.race([
+async function sendToContentOnce(tabId, message, frameId = 0, timeoutMs = 10000) {
+  const answer = await Promise.race([
     chrome.tabs.sendMessage(tabId, message, { frameId }),
     new Promise((_, r) => setTimeout(() => r(new Error(SEND_TIMEOUT_MSG)), timeoutMs)),
   ]);
+  // Chrome resolves to nothing when the document goes away before it answers.
+  if (answer === undefined) throw new Error("The page went away before it answered");
+  return answer;
 }
 
 async function sendToContent(tabId, message, frameId = 0, timeoutMs = 10000) {
@@ -137,7 +140,7 @@ async function sendToContent(tabId, message, frameId = 0, timeoutMs = 10000) {
   try {
     return await sendOnce();
   } catch (firstError) {
-    const replaySafe = new Set(["ping", "readPage", "readText", "textStill", "placeFrames", "beginAction", "focusTakesText", "prepareClick", "finishClick", "prepareUpload", "elementPoint", "viewport", "scrollSettled", "wait", "getHtml", "getText", "getAttr", "getValue", "exportStorage"]);
+    const replaySafe = new Set(["ping", "readPage", "readText", "textStill", "placeFrames", "pressedFrame", "beginAction", "focusTakesText", "prepareClick", "watchPress", "finishPress", "prepareUpload", "elementPoint", "viewport", "scrollSettled", "wait", "getHtml", "getText", "getAttr", "getValue", "exportStorage"]);
     if (!replaySafe.has(message.type)) {
       const operation = message.action?.kind || message.type;
       throw Object.assign(new Error(`Execution outcome unknown for ${operation}; observe before retrying`), {
@@ -158,4 +161,11 @@ async function sendToContent(tabId, message, frameId = 0, timeoutMs = 10000) {
   }
 }
 
-export { BRIDGE_FILES, ensureBridge, frameVanishedError, injectBridgeOnly, installDialogHandler, sendToContent, sendToContentOnce };
+// The bridge's answer to `message`; what it refuses is thrown.
+async function askContent(tabId, message, frameId) {
+  const answer = await sendToContent(tabId, message, frameId);
+  if (answer.success === false) throw thrown(answer.error);
+  return answer;
+}
+
+export { BRIDGE_FILES, askContent, ensureBridge, frameVanishedError, injectBridgeOnly, installDialogHandler, sendToContent, sendToContentOnce };

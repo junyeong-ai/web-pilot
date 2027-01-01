@@ -73,6 +73,7 @@ pub async fn navigate_to<T: Transport>(
             url_changed: _,
             new_tab: _,
             capture_error: _,
+            asks_for_file: _,
             dialogs: _,
         } => lift_error(success, error, downloads),
         ResponseData::Error { error } => Err(error.into()),
