@@ -115,8 +115,8 @@ A command acts in the tab `--tab ID` names, or else in the one pinned tab that e
 
 - No download line: browser mode reports none, and headless stops watching soon after the command. Wait for the path
   in a `Downloading …` line before you read it.
-- An empty `console` or `network`: they record only after `start`, per document, never failed subresources, and the
-  page can forge them.
+- An empty `network`: it records only after `start`, per document, never images and scripts, and the page can forge it.
+  `console read` needs no `start`: Chrome keeps what happened since the page loaded, files that failed to load included.
 - Captured files, downloads and exports in WebPilot's own directory are deleted after seven days. `capture --output
   PATH` puts one where it stays.
 

@@ -125,12 +125,30 @@ const HEARTBEAT_TIMEOUT_S: u64 = 5;
 /// shared reader past one beat without the socket being dead.
 const HEARTBEAT_MAX_MISSES: u32 = 3;
 const PARSE_PREVIEW_CHARS: usize = 200;
+/// Room for the calls and entries Chrome keeps of a page's console, 1000 of each, and
+/// the requests of a page that loads meanwhile.
+const REPORT_BUFFER: usize = 4096;
+
+fn is_report(method: &str) -> bool {
+    method.starts_with("Network.")
+        || matches!(
+            method,
+            "Runtime.consoleAPICalled"
+                | "Runtime.exceptionThrown"
+                | "Runtime.exceptionRevoked"
+                | "Log.entryAdded"
+        )
+}
 
 pub struct CdpClient {
     writer: Arc<Mutex<WsWriter>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next_id: Arc<AtomicU64>,
     events: broadcast::Sender<Value>,
+    /// What a page reports by the hundred, its requests and its console, apart from the
+    /// other events: among them it would push those a download or a context is known by
+    /// out of the buffer.
+    reports: broadcast::Sender<Value>,
     alive: Arc<AtomicBool>,
     reader_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     heartbeat_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -144,12 +162,9 @@ impl CdpClient {
         // a session-killer (a single `console.log` over 16 MiB, replayed by
         // `Runtime.enable` on every reconnect, permanently wedged the engine with
         // `ConnectionLost`; a large `eval` return or DOM capture tripped it too).
-        // The data WebPilot keeps is bounded downstream (DOM/option caps, the
-        // 4096-char monitor clip, the 10 MB fetch ceiling) and the console-buffer
-        // replay is cleared via `Runtime.discardConsoleEntries` before each enable,
-        // so realistic traffic never approaches this; the finite cap stays only as
-        // a last-resort guard against a pathological multi-GB frame OOM-ing the
-        // CLI (which `None` would allow).
+        // The data WebPilot keeps is bounded downstream, so realistic traffic never
+        // approaches this; the finite cap stays only as a last-resort guard against a
+        // pathological multi-GB frame OOM-ing the CLI (which `None` would allow).
         const MAX_CDP_FRAME: usize = 256 << 20;
         let config = WebSocketConfig::default()
             .max_frame_size(Some(MAX_CDP_FRAME))
@@ -175,10 +190,12 @@ impl CdpClient {
         // library/test path that bypasses init (broadcast panics on 0).
         let buffer_size = webpilot::settings::get().cdp.event_buffer.max(1);
         let (events_tx, _) = broadcast::channel::<Value>(buffer_size);
+        let (reports_tx, _) = broadcast::channel::<Value>(REPORT_BUFFER);
 
         // Reader: route id-bearing responses to pending channels; broadcast events.
         let pending_r = pending.clone();
         let events_r = events_tx.clone();
+        let reports_r = reports_tx.clone();
         let alive_r = alive.clone();
         let activity_r = activity.clone();
         let reader_handle = tokio::spawn(async move {
@@ -196,7 +213,8 @@ impl CdpClient {
                                     let _ = sender.send(json);
                                 }
                             } else {
-                                let _ = events_r.send(json);
+                                let report = json["method"].as_str().is_some_and(is_report);
+                                let _ = if report { &reports_r } else { &events_r }.send(json);
                             }
                         }
                         Err(e) => {
@@ -305,6 +323,7 @@ impl CdpClient {
             pending,
             next_id,
             events: events_tx,
+            reports: reports_tx,
             alive,
             reader_handle,
             heartbeat_handle,
@@ -779,6 +798,14 @@ impl CdpSession {
     pub fn subscribe_events(&self) -> SessionEvents {
         SessionEvents {
             rx: self.conn.subscribe_events(),
+            session_id: self.session_id.clone(),
+        }
+    }
+
+    /// As [`Self::subscribe_events`], for the page's requests and its console.
+    pub fn subscribe_reports(&self) -> SessionEvents {
+        SessionEvents {
+            rx: self.conn.reports.subscribe(),
             session_id: self.session_id.clone(),
         }
     }

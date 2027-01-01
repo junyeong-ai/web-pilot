@@ -3,7 +3,9 @@
  *
  * Records the page's `fetch` and `XMLHttpRequest` traffic into
  * `window.__webpilot_network`, the buffer `network read` reads. The page is the
- * store for the same reason the console monitor's is — see monitor-console.js.
+ * store because it is the only one that outlives a CLI process: the command that
+ * arms the monitor and the command that reads it are separate processes, and the
+ * page records continuously between them.
  *
  * The one source both modes install — headless registers it per document
  * (`Page.addScriptToEvaluateOnNewDocument`, MAIN world), browser injects it into
@@ -11,12 +13,15 @@
  */
 
 (() => {
-  // Main frame only — see monitor-console.js.
+  // Only the main frame's buffer is ever read, so hooking a subframe would put
+  // this patch in a third-party document for nothing. Browser mode targets
+  // `frameIds: [0]`; headless registers against every frame of the target, so
+  // the invariant is stated here, where it holds for both.
   if (window !== window.top) return;
 
-  // The buffer and the install sentinel are separate globals — see
-  // monitor-console.js: one flag doing both jobs means clearing it wipes every
-  // entry recorded so far AND wraps `fetch`/XHR a second time.
+  // The buffer and the install sentinel are separate globals: one flag doing both
+  // jobs means clearing it wipes every entry recorded so far AND wraps `fetch`/XHR
+  // a second time.
   if (!Array.isArray(window.__webpilot_network)) {
     window.__webpilot_network = [];
   }
@@ -46,7 +51,8 @@
   // it on so a quiet buffer can never be mistaken for a quiet page.
   window.__webpilot_network_from_start = document.documentElement === null;
 
-  // Max entries kept in the ring buffer — see monitor-console.js.
+  // Max entries kept in the ring buffer. The read reports `truncated` from the
+  // eviction flag set below, never from this number, so the cap lives only here.
   const CAP = 500;
 
   // Intrinsics captured at install, by binding the receiver where one is needed:
@@ -60,9 +66,10 @@
   const perfNow = () => { try { return perfNowRaw.call(perfObj); } catch { return 0; } };
 
   // A captured URL is clipped like the DOM capture so a giant data: URL can't
-  // balloon the buffer or the read's payload. CODEPOINT-safe (a lone surrogate
-  // from a split astral pair breaks the entry's JSON serialization) — see
-  // monitor-console.js.
+  // balloon the buffer or the read's payload. CODEPOINT-safe via Array.from (like
+  // bridge.js's clip): a bare `slice` cuts by UTF-16 code unit and can split an
+  // astral pair into a lone surrogate, which breaks the entry's JSON serialization
+  // through CDP returnByValue / native messaging.
   const MAX = 4096;
   const clip = (s) => {
     if (s.length <= MAX) return s;

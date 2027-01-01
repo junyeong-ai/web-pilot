@@ -4,7 +4,7 @@
 import { PROBE_MS, activeTabBorrowed, activeTabOrThrow, currentPin, navigationTimeoutMs, pageLimitMs, pinTab, recordOpenedTab, restorePin, setActiveFrameId, sleep } from "./session.js";
 import { cdpSend, withCdp } from "./cdp.js";
 import { inject } from "./inject.js";
-import { rearmMonitors } from "./state.js";
+import { rearmNetworkMonitor } from "./state.js";
 
 // ── Navigation settle ───────────────────────────────────────────────────────
 // One predicate for every navigation this worker performs, mirroring the
@@ -370,7 +370,7 @@ async function waitActiveFrameSettled(tabId, frameId, beforeDocId) {
 // `capture --url` and `tab new` so they can't drift: navigate is how an agent
 // REACHES an http page, so it must succeed from a non-http start exactly as
 // headless navigates its bound about:blank — never a `NoPage`. Resets the frame
-// scope and re-arms monitors at settle, mirroring the headless
+// scope and re-arms the monitor at settle, mirroring the headless
 // `navigate_reconnect`. A tab it opened is closed again, and the pin put back, when
 // the navigation fails. Returns the settled tab id and whether the tab is new.
 async function navigateBoundTab(url, { newTab = false } = {}) {
@@ -457,9 +457,9 @@ async function navigateBoundTab(url, { newTab = false } = {}) {
     sameDocument = afterFrame?.documentId === beforeDocId;
   }
   if (!sameDocument) setActiveFrameId(0);
-  // Re-arm console/network hooks at settle (headless parity) so traffic the new
+  // Re-arm the network monitor at settle (headless parity) so traffic the new
   // page fires before `load` is captured, not lost to the `onCompleted` gap.
-  await rearmMonitors(tabId);
+  await rearmNetworkMonitor(tabId);
   return { tabId, opened: !existing };
 }
 

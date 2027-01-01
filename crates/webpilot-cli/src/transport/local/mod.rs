@@ -10,7 +10,7 @@
 //! document (`install_bridge_world`) — the headless mirror of the browser
 //! content script. Per-frame routing splits in two: `bridge_contexts` (the
 //! isolated world, for `__webpilot_handle` calls) and `frame_contexts` (the
-//! MAIN world, for page expressions and monitors). Both are set up in `open`
+//! MAIN world, for page expressions and the network monitor). Both are set up in `open`
 //! and rebound on page swaps (navigation, tab switch). Each context names its
 //! host session, the page's or a cross-site iframe's (`frames`).
 //!
@@ -18,7 +18,7 @@
 //!   - `action`  — page-mutating actions (click/type/scroll/drag/navigate/...)
 //!   - `capture` — DOM extraction, screenshot, PDF, accessibility tree
 //!   - `query`   — eval, wait, dom get/set, fetch
-//!   - `state`   — cookies, console + network monitoring, session
+//!   - `state`   — cookies, console, network monitoring, session
 //!   - `browser` — tab list/switch/new/close, frame list/switch, status
 //!   - `frames`  — the frame forest across renderer processes
 //!   - `device`  — the emulated device, held by a page inside Chrome
@@ -123,20 +123,19 @@ pub struct LocalTransport {
     time_limit: Option<std::time::Duration>,
     /// Active frame for evaluation. `None` means the page's main world.
     pub(crate) active_frame_id: Arc<Mutex<Option<String>>>,
-    /// Whether the console / network monitors are armed. Their hooks live on
-    /// `window` and are wiped by every full-document navigation, so an armed
-    /// monitor rides on [`Self::monitor_hooks`] rather than on any one document.
-    pub(crate) console_monitoring: Arc<AtomicBool>,
+    /// Whether the network monitor is armed. Its hook lives on `window` and is wiped
+    /// by every full-document navigation, so an armed monitor rides on
+    /// [`Self::network_hook`] rather than on any one document.
     pub(crate) network_monitoring: Arc<AtomicBool>,
-    /// `Page.addScriptToEvaluateOnNewDocument` identifier per armed monitor, so
+    /// `Page.addScriptToEvaluateOnNewDocument` identifier of the armed monitor, so
     /// its hook enters each document BEFORE the document's own scripts — a page's
-    /// startup `console.log` / `fetch` is otherwise recorded nowhere. Chrome scopes
+    /// startup `fetch` is otherwise recorded nowhere. Chrome scopes
     /// the registration to the CDP session and drops it on disconnect, so the
     /// record is meaningful only for `page`'s session: it is re-established per
     /// process and cleared wherever the pinned page is swapped. Reconciled against
-    /// the `eval` gate at every command by `ensure_monitor_hooks`, so a deny that
+    /// the `eval` gate at every command by `ensure_network_hook`, so a deny that
     /// lands mid-session stops the injection instead of riding a stale grant.
-    monitor_hooks: Mutex<HashMap<Monitor, String>>,
+    network_hook: Mutex<Option<String>>,
     /// Shared lock on the named context's liveness file, held for this
     /// transport's whole lifetime (`None` for the default context). It is the
     /// signal a concurrent `gc_expired_contexts` probes with a non-blocking
@@ -247,7 +246,7 @@ impl LocalTransport {
         // start` in one process must keep recording through navigations run
         // from later processes, exactly as the browser-mode service worker's
         // per-tab monitoring survives because the worker itself persists.
-        let (console_armed, network_armed) = read_persisted_monitors(browser_context_id.as_deref());
+        let network_armed = network_marker(browser_context_id.as_deref()).exists();
 
         let transport = Self {
             browser,
@@ -264,11 +263,10 @@ impl LocalTransport {
             tab: tab.map(str::to_owned),
             time_limit: None,
             active_frame_id: Arc::new(Mutex::new(restored_active)),
-            console_monitoring: Arc::new(AtomicBool::new(console_armed)),
             network_monitoring: Arc::new(AtomicBool::new(network_armed)),
             _context_lock: context_lock,
             download_behavior: None,
-            monitor_hooks: Mutex::new(HashMap::new()),
+            network_hook: Mutex::new(None),
         };
         // The headless-only commands that reach `page()` directly never pass
         // through `send`, which does this for every other.
@@ -1111,7 +1109,7 @@ impl LocalTransport {
         self.frame_contexts = frame_contexts;
         self.bridge_contexts = bridge_contexts;
         self.main_frame_id = main_frame_id;
-        self.monitor_hooks.lock().await.clear();
+        *self.network_hook.lock().await = None;
         self.remote_frames.lock().await.clear();
         self.load_frame_scope().await;
         // Before `tab new`'s own load runs, so that load carries the device's
@@ -1607,16 +1605,16 @@ impl Transport for LocalTransport {
                 return Err(WebPilotError::TabUnresponsive { tab_id: target }.into());
             }
         }
-        // Armed monitors answer to the browser's per-document injection the same
-        // way the download behaviour does: their hooks must already be registered
+        // An armed network monitor answers to the browser's per-document injection the
+        // same way the download behaviour does: its hook must already be registered
         // when a command builds a new document, and the registration must still
         // match the `eval` verdict this command reads — so it is reconciled per
         // command rather than at arming time, which a later deny or a fresh
         // process would leave behind. AFTER the dead-pin guard above: a command
-        // that is about to be refused must not first put MAIN-world hooks on the
+        // that is about to be refused must not first put a MAIN-world hook on the
         // survivor page the agent has not been told it is on.
         if !self.page_held {
-            self.ensure_monitor_hooks().await;
+            self.ensure_network_hook().await;
         }
 
         let observes = observes(&command);
@@ -1719,7 +1717,6 @@ impl Transport for LocalTransport {
                 .await
             }
             Command::CookieDelete { url, name } => self.do_cookie_delete(&url, &name).await,
-            Command::ConsoleStart => self.do_console_start().await,
             Command::ConsoleRead { since } => self.do_console_read(since).await,
             Command::ConsoleClear => self.do_console_clear().await,
             Command::NetworkStart => self.do_network_start().await,
@@ -1850,68 +1847,24 @@ pub(super) fn clear_persisted_active_tab(browser_context_id: Option<&str>) {
 
 // ── Armed-monitor persistence ─────────────────────────────────────────────
 //
-// `console start` / `network start` arm a per-context recording intent that
-// must outlive the CLI process that issued it — the hooks live on the page's
-// `window` and are wiped by every full-document navigation, so whichever
-// later process drives a navigation is the one that has to re-install them.
-// One marker file per monitor: file creation is atomic, so two processes
-// arming different monitors concurrently can never lose each other's flag
-// (a shared read-modify-write JSON could). Arming is monotonic within a
-// session — nothing disarms short of `quit`, which removes the markers
-// alongside the tab/frame pins.
+// `network start` arms a per-context recording intent that must outlive the CLI
+// process that issued it — the hook lives on the page's `window` and is wiped by
+// every full-document navigation, so whichever later process drives a navigation is
+// the one that has to re-install it. Arming is monotonic within a session — nothing
+// disarms short of `quit`, which removes the marker alongside the tab/frame pins.
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Monitor {
-    Console,
-    Network,
-}
-
-impl Monitor {
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Monitor::Console => "console",
-            Monitor::Network => "network",
-        }
-    }
-
-    /// The command whose gate governs this monitor's injection — the same one
-    /// `start` is enforced against, so re-checking it per command can neither
-    /// widen nor narrow what arming was permitted to do.
-    pub(super) fn start_command(self) -> Command {
-        match self {
-            Monitor::Console => Command::ConsoleStart,
-            Monitor::Network => Command::NetworkStart,
-        }
-    }
-}
-
-fn monitor_marker(kind: Monitor, browser_context_id: Option<&str>) -> PathBuf {
+fn network_marker(browser_context_id: Option<&str>) -> PathBuf {
     let key = browser_context_id.unwrap_or("default");
-    dirs::runtime_dir().join(format!("monitor_{}_{key}", kind.name()))
+    dirs::runtime_dir().join(format!("monitor_network_{key}"))
 }
 
-fn read_persisted_monitors(browser_context_id: Option<&str>) -> (bool, bool) {
-    (
-        monitor_marker(Monitor::Console, browser_context_id).exists(),
-        monitor_marker(Monitor::Network, browser_context_id).exists(),
-    )
-}
-
-pub(super) fn persist_monitor_armed(
-    kind: Monitor,
-    browser_context_id: Option<&str>,
-) -> std::io::Result<()> {
+pub(super) fn persist_network_monitoring(browser_context_id: Option<&str>) -> std::io::Result<()> {
     // Presence is the whole signal (an empty file), so the write needs no
     // atomicity — but it must not be swallowed: this marker is what makes later
     // CLI processes re-register the monitor's hook, so a failed write means
-    // `console start` didn't persist and the next process would silently run
+    // `network start` didn't persist and the next process would silently run
     // with no monitor.
-    std::fs::write(monitor_marker(kind, browser_context_id), b"")
-}
-
-fn clear_persisted_monitors(browser_context_id: Option<&str>) {
-    let _ = std::fs::remove_file(monitor_marker(Monitor::Console, browser_context_id));
-    let _ = std::fs::remove_file(monitor_marker(Monitor::Network, browser_context_id));
+    std::fs::write(network_marker(browser_context_id), b"")
 }
 
 // ── Module-private helpers ────────────────────────────────────────────────
@@ -2010,7 +1963,6 @@ fn command_needs_active_page(command: &Command) -> bool {
         | Command::Fetch { .. }
         | Command::FrameList
         | Command::FrameSwitch { .. }
-        | Command::ConsoleStart
         | Command::ConsoleRead { .. }
         | Command::ConsoleClear
         | Command::NetworkStart
@@ -2055,7 +2007,6 @@ fn observes(command: &Command) -> Observes {
         | Command::Fetch { .. }
         | Command::FrameList
         | Command::FrameSwitch { .. }
-        | Command::ConsoleStart
         | Command::ConsoleRead { .. }
         | Command::ConsoleClear
         | Command::NetworkStart
@@ -2210,15 +2161,6 @@ pub(super) async fn attach_to_page(
     }
     // Page.enable makes dialog responses the attached client's responsibility.
     cdp.spawn_dialog_responder(dialogs.clone());
-    // Clear Chrome's native console buffer BEFORE enabling Runtime: `Runtime.enable`
-    // REPLAYS the buffer, and Chrome keeps every console argument UNCLIPPED and
-    // unbounded — but WebPilot reads console only through its own MAIN-world hook
-    // (`window.__webpilot_console`), never this buffer, so the replay is pure
-    // overhead. Discarding first means a page's runaway `console.log` can neither
-    // re-transfer on every re-attach (a latency cliff) nor grow Chrome's memory
-    // without bound across a long session.
-    let _ = cdp.send("Runtime.discardConsoleEntries", None).await;
-    cdp.send("Runtime.enable", None).await?;
     Ok(AttachedPage {
         session: cdp,
         held: false,
@@ -2229,17 +2171,10 @@ pub(super) async fn attach_to_page(
 /// `executionContextCreated` for every existing context — the only way to
 /// recover the per-frame context ids after a navigation or a bridge-world
 /// reinstall, since `Runtime.disable`/`enable` emits no `executionContextsCleared`.
-/// The native console buffer is discarded between: `Runtime.enable` REPLAYS it,
-/// and Chrome keeps every console argument UNCLIPPED and unbounded, but WebPilot
-/// reads console only through its MAIN-world hook (`window.__webpilot_console`),
-/// never this buffer — so the replay is pure overhead (a per-reprime latency
-/// cliff + unbounded Chrome memory). This is the SINGLE place the
-/// discard-before-enable invariant lives for the re-emit sites, so a new one
-/// can't reopen the console-replay wedge by forgetting it. (Browser mode's twin
-/// is `cdpReemitContexts` in cdp.js.)
+/// Chrome tells what the console holds with it, 10 MB at most, which goes to those who
+/// subscribe to reports. (Browser mode's twin is `cdpReemitContexts` in cdp.js.)
 async fn reemit_execution_contexts(page: &CdpSession) {
     let _ = page.send("Runtime.disable", None).await;
-    let _ = page.send("Runtime.discardConsoleEntries", None).await;
     let _ = page.send("Runtime.enable", None).await;
 }
 
@@ -2386,8 +2321,7 @@ async fn install_bridge_world(page: &CdpSession) -> Result<()> {
 /// split each frame's contexts into the two maps the `LocalTransport` routes
 /// against: the frame's default (`isDefault`) context is its MAIN world (page
 /// expressions); the `BRIDGE_WORLD`-named context is where the bridge runs.
-/// `Runtime.enable` is issued by `attach_to_page` before this spawns, so events
-/// flow from first connection.
+/// `reemit_execution_contexts` makes Chrome announce those that exist.
 /// Prime a freshly-attached page session into a ready state — spawn its context
 /// listener (tracked on the session so `Drop` reaps it), register the bridge
 /// world, resolve the main frame id, and force a context re-emit — all WITHOUT
@@ -2504,7 +2438,7 @@ fn spawn_frame_context_listener(
 pub(crate) fn clear_context_state(browser_context_id: &str) {
     TabRecord::clear_context(Some(browser_context_id));
     clear_persisted_active_tab(Some(browser_context_id));
-    clear_persisted_monitors(Some(browser_context_id));
+    let _ = std::fs::remove_file(network_marker(Some(browser_context_id)));
     let _ = device::clear_device(Some(browser_context_id));
 }
 

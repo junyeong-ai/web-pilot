@@ -15,7 +15,7 @@ mod common;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use common::{HOLD_FOREVER, code, iframes_read, spawn_server, stdout, wait_for};
+use common::{HOLD_FOREVER, code, iframes_read, spawn_server, stdout};
 
 const BIN: &str = env!("CARGO_BIN_EXE_webpilot");
 
@@ -363,18 +363,10 @@ fn headless_behavioral_flow() {
         stdout(&fx.run(&["wait", "--timeout", "3", "selector", "#shadowbtn"]))
     );
 
-    // 1d. `console read` / `network read` BEFORE the corresponding `start` is a
-    //     typed not-active error (exit 7), not an empty buffer reported as
-    //     success — which an agent would misread as "the page logged nothing /
-    //     made no requests" when the monitor was simply never armed. (Same
-    //     empty-success-vs-typed-not-found theme as `cookie get`.) Runs before any
-    //     `console start` below.
-    assert_eq!(
-        code(&fx.run(&["console", "read"])),
-        7,
-        "console read before console start must be a typed not-active error (exit 7), not an empty success: {}",
-        stdout(&fx.run(&["console", "read"]))
-    );
+    // 1d. `network read` BEFORE `network start` is a typed not-active error (exit 7),
+    //     not an empty buffer reported as success — which an agent would misread as
+    //     "the page made no requests" when the monitor was simply never armed. (Same
+    //     empty-success-vs-typed-not-found theme as `cookie get`.)
     assert_eq!(
         code(&fx.run(&["network", "read"])),
         7,
@@ -386,12 +378,6 @@ fn headless_behavioral_flow() {
     // hook-absent guard (the `undefined` sentinel) in a document an `eval` deny
     // kept the monitor out of, turning a later read into an empty success while
     // the monitor is off.
-    assert_eq!(
-        code(&fx.run(&["console", "clear"])),
-        7,
-        "console clear before start must be typed (sentinel-preserving), not a buffer-creating success: {}",
-        stdout(&fx.run(&["console", "clear"]))
-    );
     assert_eq!(
         code(&fx.run(&["network", "clear"])),
         7,
@@ -1904,10 +1890,10 @@ fn headless_behavioral_flow() {
 
     // 3. A link click that navigates reports `url_changed`, `--capture`
     //    returns the NEW document (settle: committed + parsed, never the dying
-    //    page), and armed monitors keep recording across the navigation even
+    //    page), and an armed monitor keeps recording across the navigation even
     //    though every step here is a separate process.
-    let started = fx.run(&["console", "start"]);
-    assert_eq!(code(&started), 0, "console start: {}", stdout(&started));
+    let started = fx.run(&["network", "start"]);
+    assert_eq!(code(&started), 0, "network start: {}", stdout(&started));
     let cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap), 0);
     let nav_index = index_of(&cap, "nav");
@@ -2017,68 +2003,19 @@ fn headless_behavioral_flow() {
     );
 
     let _ = fx.run(&["action", "navigate", &base]);
-    let logged = fx.run(&["eval", "console.log('e2e-monitor-marker')"]);
-    assert_eq!(code(&logged), 0);
-    let logs = fx.run(&["console", "read"]);
+    let asked = fx.run(&["eval", "fetch('/e2e-monitor-marker').then(() => 1)"]);
+    assert_eq!(code(&asked), 0);
+    let requests = fx.run(&["network", "read"]);
     assert!(
-        stdout(&logs).contains("e2e-monitor-marker"),
-        "monitors must stay armed across a link-click navigation: {}",
-        stdout(&logs)
-    );
-
-    // 3a-clip. A runaway `console.log` is clipped like the DOM capture: a
-    //     10000-char arg must come back capped (~4096) with a marker, never the
-    //     whole string ballooning the buffer and the read's CDP payload.
-    let _ = fx.run(&["console", "clear"]);
-    let _ = fx.run(&["eval", "console.log('Z'.repeat(10000)); 'logged'"]);
-    let clip_read = fx.run(&["console", "read"]);
-    let cr: serde_json::Value = serde_json::from_str(&stdout(&clip_read)).expect("clip read json");
-    let clipped_msg = cr["entries"]
-        .as_array()
-        .and_then(|a| {
-            a.iter()
-                .find(|e| e["message"].as_str().is_some_and(|m| m.starts_with('Z')))
-        })
-        .and_then(|e| e["message"].as_str())
-        .expect("clipped entry");
-    assert!(
-        clipped_msg.chars().count() < 5000 && clipped_msg.contains("chars]"),
-        "a 10000-char log must be clipped with a marker, not stored whole: len={}",
-        clipped_msg.chars().count()
-    );
-    // ...and the clip is CODEPOINT-safe: a 5000-emoji log (each an astral pair)
-    // must clip at the 4096-codepoint boundary WITHOUT splitting a surrogate
-    // pair — a lone surrogate would break the entry's JSON serialization through
-    // CDP returnByValue and the read would fail. A clean exit 0 + a marker proves
-    // it round-tripped intact. (`Z` above is ASCII; this is the surrogate case.)
-    let _ = fx.run(&["console", "clear"]);
-    let _ = fx.run(&["eval", "console.log('😀'.repeat(5000)); 'logged'"]);
-    let emoji_read = fx.run(&["console", "read"]);
-    assert_eq!(
-        code(&emoji_read),
-        0,
-        "an emoji-clip read must not break serialization with a lone surrogate: {}",
-        stdout(&emoji_read)
-    );
-    let er: serde_json::Value =
-        serde_json::from_str(&stdout(&emoji_read)).expect("emoji read json");
-    assert!(
-        er["entries"]
-            .as_array()
-            .and_then(|a| a
-                .iter()
-                .find(|e| e["message"].as_str().is_some_and(|m| m.contains("😀"))))
-            .and_then(|e| e["message"].as_str())
-            .is_some_and(|m| m.contains("chars]")),
-        "the emoji log must be clipped with a marker and read back intact: {}",
-        stdout(&emoji_read)
+        stdout(&requests).contains("e2e-monitor-marker"),
+        "the monitor must stay armed across a link-click navigation: {}",
+        stdout(&requests)
     );
 
     // 3a-fetchthrow. `fetch()` with no args throws SYNCHRONOUSLY (a TypeError,
     //     not a rejected promise). The recorded network entry must be stamped
     //     errored, not left dangling in-flight (duration 0, no status) forever —
     //     and the page must still see the exception.
-    let _ = fx.run(&["network", "start"]);
     let _ = fx.run(&["eval", "try { fetch(); } catch (e) {} 'done'"]);
     let nthrow = fx.run(&["network", "read"]);
     let nt: serde_json::Value = serde_json::from_str(&stdout(&nthrow)).expect("net throw json");
@@ -2089,84 +2026,17 @@ fn headless_behavioral_flow() {
         "a synchronous fetch() throw must stamp the entry errored, not leave it dangling: {}",
         stdout(&nthrow)
     );
-    let _ = fx.run(&["console", "clear"]);
     let _ = fx.run(&["network", "clear"]);
 
-    // 3a-safe. A page that booby-traps Array.prototype.push must NOT break its
-    //     OWN console.log: the monitor hook wraps recording in try/catch and
-    //     calls the original unconditionally. `ok` is true only if console.log
-    //     returned normally despite a throwing push (pre-fix it threw).
-    let safe = fx.run(&[
-        "eval",
-        "const op = Array.prototype.push; Array.prototype.push = function(){ throw new Error('x'); }; \
-         let ok = false; try { console.log('safe-probe'); ok = true; } catch (e) {} \
-         Array.prototype.push = op; ok",
-    ]);
-    let sj: serde_json::Value = serde_json::from_str(&stdout(&safe)).expect("safe eval json");
-    assert_eq!(
-        sj["result"].as_str(),
-        Some("true"),
-        "a throwing Array.prototype.push must not break the page's own console.log: {}",
-        stdout(&safe)
-    );
-    let _ = fx.run(&["console", "clear"]);
-
-    // 3a-trunc. `truncated` reflects ACTUAL eviction, not `length >= cap`: at
-    //     exactly the cap (500) nothing has been dropped yet, so truncated is
-    //     false; one more entry evicts the oldest and flips it true.
-    let _ = fx.run(&[
-        "eval",
-        "for (let i = 0; i < 500; i++) console.log('row' + i); 'filled'",
-    ]);
-    let at_cap = fx.run(&["console", "read"]);
-    let ac: serde_json::Value = serde_json::from_str(&stdout(&at_cap)).expect("at-cap json");
-    assert_eq!(
-        ac["truncated"],
-        false,
-        "a buffer at exactly the cap with nothing evicted must not be truncated: {}",
-        stdout(&at_cap)
-    );
-    let _ = fx.run(&["eval", "console.log('overflow'); 'over'"]);
-    let over = fx.run(&["console", "read"]);
-    let ov: serde_json::Value = serde_json::from_str(&stdout(&over)).expect("over json");
-    assert_eq!(
-        ov["truncated"],
-        true,
-        "one entry past the cap evicts the oldest and must report truncated: {}",
-        stdout(&over)
-    );
-    let _ = fx.run(&["console", "clear"]);
-    // ...and clear resets the eviction flag, so a fresh small buffer is not truncated.
-    let _ = fx.run(&["eval", "console.log('after-clear'); 'x'"]);
-    let post_clear = fx.run(&["console", "read"]);
-    let pc: serde_json::Value =
-        serde_json::from_str(&stdout(&post_clear)).expect("post-clear json");
-    assert_eq!(
-        pc["truncated"],
-        false,
-        "clear must reset the eviction flag — a fresh buffer is not truncated: {}",
-        stdout(&post_clear)
-    );
-
-    // 3a-load. A page's OWN startup output — a `console.log` from an inline
-    //     script and a `fetch` fired while the document is still parsing — is in
-    //     the buffer. Nothing injected once the navigation settles could see it:
-    //     the hooks are registered per document, so they run ahead of the page's
-    //     first script. No sleep is involved, so the assertion cannot be racing
-    //     an arrival: by the time `navigate` returns, either the hook was there
-    //     when the script ran or the entry does not exist at all.
-    let _ = fx.run(&["console", "clear"]);
-    let _ = fx.run(&["network", "clear"]);
+    // 3a-load. A page's OWN startup requests — a `fetch` fired while the document is
+    //     still parsing — are in the buffer. Nothing injected once the navigation
+    //     settles could see them: the hook is registered per document, so it runs
+    //     ahead of the page's first script. No sleep is involved, so the assertion
+    //     cannot be racing an arrival: by the time `navigate` returns, either the hook
+    //     was there when the script ran or the entry does not exist at all.
     assert_eq!(
         code(&fx.run(&["action", "navigate", &format!("{base}/loadlog")])),
         0
-    );
-    let load_console = fx.run(&["console", "read"]);
-    assert!(
-        stdout(&load_console).contains("loadwindow-console-marker"),
-        "a log the page emits while parsing must be captured, not lost to the \
-         window before the monitor arrives: {}",
-        stdout(&load_console)
     );
     let load_network = fx.run(&["network", "read"]);
     assert!(
@@ -2174,17 +2044,15 @@ fn headless_behavioral_flow() {
         "a fetch the page fires while parsing must be captured: {}",
         stdout(&load_network)
     );
-    // And each read SAYS it covered the load, which is what makes an empty buffer
-    // on some other page mean "the page reported nothing" rather than "nothing was
+    // And the read SAYS it covered the load, which is what makes an empty buffer
+    // on some other page mean "the page requested nothing" rather than "nothing was
     // watching".
-    for (what, out) in [("console", &load_console), ("network", &load_network)] {
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&stdout(out)).expect("read json")["covers_load"],
-            serde_json::Value::Bool(true),
-            "a {what} read of a document WebPilot drove must report that it covered the load: {}",
-            stdout(out)
-        );
-    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout(&load_network)).expect("read json")["covers_load"],
+        serde_json::Value::Bool(true),
+        "a read of a document WebPilot drove must report that it covered the load: {}",
+        stdout(&load_network)
+    );
     // The registration reaches every frame of the target, so the install script
     // gates on the top frame: only the main frame's buffer is ever read, and
     // patching a subframe would put the hook in a third-party document for
@@ -2194,7 +2062,7 @@ fn headless_behavioral_flow() {
     // ERROR whose message contains it — which is what a subframe that has not
     // attached produces, and it would pass a substring check without ever
     // reaching the subframe.
-    let subframe_hook = fx.run(&["eval", "frames[0].__webpilot_console_patched === undefined"]);
+    let subframe_hook = fx.run(&["eval", "frames[0].__webpilot_network_patched === undefined"]);
     assert_eq!(
         code(&subframe_hook),
         0,
@@ -2213,12 +2081,11 @@ fn headless_behavioral_flow() {
     // 3a-coverage. The one document a WebPilot process cannot reach: the page
     //     navigates itself once the process that drove it there has exited, so the
     //     document it lands on is built with nothing attached and its startup
-    //     output is recorded nowhere. That is unfixable — no process is there to
+    //     requests are recorded nowhere. That is unfixable — no process is there to
     //     register anything — so the read must SAY so instead of answering with
-    //     the same empty buffer a quiet page gives, which is exactly how a
-    //     "console errors" check passes a broken deploy. Re-driving the load
-    //     closes it, and the read then claims the coverage it has.
-    let _ = fx.run(&["console", "clear"]);
+    //     the same empty buffer a quiet page gives. Re-driving the load closes it,
+    //     and the read then claims the coverage it has. The console needs none of
+    //     this: Chrome records it with nobody attached.
     let _ = fx.run(&["network", "clear"]);
     assert_eq!(
         code(&fx.run(&["action", "navigate", &format!("{base}/selfnav")])),
@@ -2231,222 +2098,37 @@ fn headless_behavioral_flow() {
     // longer than the navigate above takes to return, so the gap is real, not a
     // race: an overlap would make `covers_load` true and fail loudly here.
     std::thread::sleep(std::time::Duration::from_millis(2500));
-    let uncovered = fx.run(&["console", "read"]);
-    let uncovered_json: serde_json::Value =
-        serde_json::from_str(&stdout(&uncovered)).expect("console read json");
-    assert_eq!(
-        uncovered_json["covers_load"],
-        serde_json::Value::Bool(false),
-        "a document built while no process was attached must not be reported as covered: {}",
-        stdout(&uncovered)
-    );
-    assert!(
-        !stdout(&uncovered).contains("loadwindow-console-marker"),
-        "the landed document's startup log is genuinely out of reach — if it is \
-         here, coverage is being under-reported: {}",
-        stdout(&uncovered)
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&stdout(&fx.run(&["network", "read"])))
-            .expect("network read json")["covers_load"],
-        serde_json::Value::Bool(false),
-        "the network read of the same document must report the same gap"
-    );
-    // Re-driving the load puts the recorder in ahead of the document's first
-    // script, so the same page now reads as covered — with its startup output.
-    assert_eq!(code(&fx.run(&["action", "reload"])), 0, "reload failed");
-    let covered = fx.run(&["console", "read"]);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&stdout(&covered)).expect("console read json")["covers_load"],
-        serde_json::Value::Bool(true),
-        "a load WebPilot drove must read as covered: {}",
-        stdout(&covered)
-    );
-    assert!(
-        stdout(&covered).contains("loadwindow-console-marker"),
-        "and it must carry the startup output the uncovered read was missing: {}",
-        stdout(&covered)
-    );
-
-    // 3a-error. `console read` reports what the page REPORTS, not only what it
-    //     was asked to print: an exception that reached the top of the stack and
-    //     a rejection nothing handled are in the buffer, each named by its own
-    //     `source` rather than flattened into an `error` an agent would have to
-    //     tell apart by reading the message. Two things must NOT be there: the
-    //     error the page cancelled, because the browser prints nothing for it
-    //     either and inventing one would fail a healthy page, and the subresource
-    //     that failed, whose element-level event names no reason — an entry from
-    //     it could only say that something failed, in words WebPilot composed.
-    let _ = fx.run(&["console", "clear"]);
-    assert_eq!(
-        code(&fx.run(&["action", "navigate", &format!("{base}/pageerror")])),
-        0
-    );
-    // Both entries are at least a task behind the scripts that raised them — the
-    // dispatch, then the commit the recorder holds them for — and `navigate`
-    // returns at `readyState: interactive`. Wait for them rather than racing.
-    let errs = wait_for(
-        std::time::Duration::from_secs(10),
-        "the page's exception and rejection to reach the console buffer",
-        || {
-            let read = fx.run(&["console", "read"]);
-            let parsed: serde_json::Value = serde_json::from_str(&stdout(&read)).ok()?;
-            let entries = parsed["entries"].as_array()?;
-            let carries = |source: &str| entries.iter().any(|e| e["source"] == source);
-            let asserted = entries.iter().any(|e| {
-                e["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("assert-marker"))
-            });
-            (carries("exception") && carries("rejection") && asserted).then_some(read)
-        },
-    );
-    let ej: serde_json::Value = serde_json::from_str(&stdout(&errs)).expect("console read json");
-    let entries = ej["entries"].as_array().expect("entries array");
-    let with_source = |source: &str| -> Vec<String> {
-        entries
-            .iter()
-            .filter(|e| e["source"] == source)
-            .map(|e| e["message"].as_str().unwrap_or_default().to_string())
-            .collect()
+    let covers_load = || {
+        let read = stdout(&fx.run(&["network", "read"]));
+        serde_json::from_str::<serde_json::Value>(&read).expect("network read json")["covers_load"]
+            .as_bool()
     };
-    let exceptions = with_source("exception");
-    assert!(
-        exceptions
-            .iter()
-            .any(|m| m.contains("pageErrorMarker") && m.contains("/pageerror")),
-        "an uncaught exception must be captured, carrying the browser's own text \
-         and the location it names: {}",
-        stdout(&errs)
-    );
-    assert!(
-        with_source("rejection")
-            .iter()
-            .any(|m| m.contains("rejection-marker")),
-        "an unhandled rejection must be captured, typed as a rejection: {}",
-        stdout(&errs)
-    );
-    // A failed assertion is printed by the browser at error level; a passing one
-    // prints nothing and must record nothing.
-    assert!(
-        with_source("console")
-            .iter()
-            .any(|m| m == "Assertion failed: assert-marker"),
-        "a failed assertion must be captured with the console's own label: {}",
-        stdout(&errs)
-    );
-    assert!(
-        !stdout(&errs).contains("passing-assert-marker"),
-        "a passing assertion prints nothing and must record nothing: {}",
-        stdout(&errs)
-    );
     assert_eq!(
-        entries.iter().filter(|e| e["level"] != "error").count(),
-        0,
-        "an exception and a rejection are error-level, like the console shows them: {}",
-        stdout(&errs)
+        covers_load(),
+        Some(false),
+        "a document built while no process was attached must not be reported as covered"
     );
-    // The two exclusions, pinned by the buffer holding NOTHING else. A substring
-    // check would miss the subresource, whose event carries no message to match
-    // on — which is the very reason it is excluded.
-    assert_eq!(
-        entries.len(),
-        3,
-        "the buffer must hold the exception, the rejection and the failed \
-         assertion and nothing more — not the error the page cancelled, not the \
-         assertion that passed, and not the subresource that failed: {}",
-        stdout(&errs)
-    );
-
-    // 3a-order. An entry held for its cancellation verdict is stamped as it
-    //     ENTERS the buffer, not as its event fired. The timestamp is what an
-    //     agent feeds back to `--since`, so a `console.log` recorded during the
-    //     hold would otherwise sort after an exception that fired before it and
-    //     carry the cursor past it — losing the exception on the next read.
-    let _ = fx.run(&["console", "clear"]);
-    assert_eq!(
-        code(&fx.run(&["action", "navigate", &format!("{base}/heldorder")])),
-        0
-    );
-    let held = wait_for(
-        std::time::Duration::from_secs(10),
-        "the held exception and the log recorded during the hold",
-        || {
-            let read = fx.run(&["console", "read"]);
-            let parsed: serde_json::Value = serde_json::from_str(&stdout(&read)).ok()?;
-            let entries = parsed["entries"].as_array().cloned().unwrap_or_default();
-            (entries.len() >= 2).then_some(entries)
-        },
-    );
-    let stamps: Vec<u64> = held
-        .iter()
-        .map(|e| e["timestamp"].as_u64().unwrap_or_default())
-        .collect();
+    let unattended = fx.run(&["console", "read"]);
     assert!(
-        stamps.windows(2).all(|w| w[0] <= w[1]),
-        "the buffer's timestamps must not run backwards — `--since` reads from \
-         them: {:?} in {}",
-        stamps,
-        stdout(&fx.run(&["console", "read"]))
+        stdout(&unattended).contains("loadwindow-console-marker"),
+        "what the page logged while nothing was attached must be there: {}",
+        stdout(&unattended)
+    );
+    assert_eq!(code(&fx.run(&["action", "reload"])), 0, "reload failed");
+    assert_eq!(
+        covers_load(),
+        Some(true),
+        "a load WebPilot drove must read as covered"
     );
 
     // 3a-shape. A buffer whose entries this build cannot read must not leave
     //     through the empty list — that is the shape a quiet page gives. Chrome
     //     outlives the process that hooked a document, so an upgraded binary can
     //     meet a recorder from an older build whose entries carry a shape it does
-    //     not know; a page can write entries of its own for the same effect. Both
-    //     answer with a typed error naming the recorder, never `entries: []`.
-    let _ = fx.run(&["console", "clear"]);
-    // A page writing entries of its own does NOT make the recorder the wrong one:
-    // the junk is dropped, as it always was, and the real entries still read.
-    let _ = fx.run(&[
-        "eval",
-        "window.__webpilot_console.push({ shape: 'junk', timestamp: Date.now() }); \
-         console.log('still-readable'); 'pushed'",
-    ]);
-    let with_junk = fx.run(&["console", "read"]);
-    assert_eq!(
-        code(&with_junk),
-        0,
-        "an entry the page wrote must be dropped, not fail the read: {}",
-        stdout(&with_junk)
-    );
-    assert!(
-        stdout(&with_junk).contains("still-readable"),
-        "the real entry must still come back: {}",
-        stdout(&with_junk)
-    );
-    // The recorder's own shape stamp is what names a recorder from another build
-    // — the entries cannot, and inferring from them would call a page's junk an
-    // upgrade and a timestamp-less entry nothing at all.
-    let _ = fx.run(&["eval", "window.__webpilot_console_shape = 0; 'aged'"]);
-    let stale = fx.run(&["console", "read"]);
-    assert_eq!(
-        code(&stale),
-        7,
-        "a document whose recorder writes another shape must be a typed error, not \
-         an empty success: {}",
-        stdout(&stale)
-    );
-    assert!(
-        stdout(&stale).contains("not written by this build's recorder"),
-        "the error must name the cause: {}",
-        stdout(&stale)
-    );
-    // …and it does not depend on the `--since` window: the recorder is wrong
-    // whatever slice of the buffer is being asked for.
-    let stale_since = fx.run(&["console", "read", "--since", "1"]);
-    assert_eq!(
-        code(&stale_since),
-        7,
-        "the verdict is about the recorder, not the window: {}",
-        stdout(&stale_since)
-    );
-    // The network monitor carries the same stamp and the same verdict — it is
-    // the same mechanism, and only a test naming it keeps the two read paths
-    // from drifting.
+    //     not know. The recorder's own stamp names it, whatever slice of the buffer
+    //     is being asked for.
     let _ = fx.run(&["eval", "window.__webpilot_network_shape = 0; 'aged'"]);
-    let stale_net = fx.run(&["network", "read"]);
+    let stale_net = fx.run(&["network", "read", "--since", "1"]);
     assert_eq!(
         code(&stale_net),
         7,
@@ -2459,56 +2141,32 @@ fn headless_behavioral_flow() {
         stdout(&stale_net)
     );
     let _ = fx.run(&["action", "reload"]);
-    let _ = fx.run(&["console", "clear"]);
     let _ = fx.run(&["network", "clear"]);
 
     // 3b. The `eval` gate covers monitor injection: a deny that lands AFTER
-    //     `console start` must stop the MAIN-world hooks from reaching the next
-    //     document — `ensure_monitor_hooks` re-checks the gate before every
+    //     `network start` must stop the MAIN-world hook from reaching the next
+    //     document — `ensure_network_hook` re-checks the gate before every
     //     command and removes the registration (browser mode mirrors this via
-    //     host-attached verdicts). First confirm a log IS captured while allowed,
-    //     so the deny case can't pass on a timing miss.
-    let _ = fx.run(&["console", "clear"]);
+    //     the host-attached verdict). First confirm a request IS captured while
+    //     allowed, so the deny case can't pass on a timing miss.
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
-    let _ = fx.run(&["eval", "console.log('postnav-monitor-marker')"]);
+    let _ = fx.run(&["eval", "fetch('/postnav').then(() => 1)"]);
     assert!(
-        stdout(&fx.run(&["console", "read"])).contains("postnav-monitor-marker"),
-        "an armed monitor must capture a log on the document navigated to"
-    );
-    let _ = fx.run(&["console", "clear"]);
-    // Arm the network monitor too, so the suppressed-read signal below is
-    // pinned for BOTH monitors (each has its own hook and its own read path).
-    assert_eq!(
-        code(&fx.run(&["network", "start"])),
-        0,
-        "network start (deny setup) failed"
+        stdout(&fx.run(&["network", "read"])).contains("/postnav"),
+        "an armed monitor must capture a request of the document navigated to"
     );
     let deny = fx.run(&["policy", "set", "--operation", "eval", "--verdict", "deny"]);
     assert_eq!(code(&deny), 0, "policy set eval deny: {}", stdout(&deny));
     let _ = fx.run(&["action", "navigate", &base]);
     assert_eq!(
-        code(&fx.run(&["action", "navigate", &format!("{base}/log")])),
+        code(&fx.run(&["action", "navigate", &format!("{base}/loadlog")])),
         0,
         "navigate is allowed (only eval was denied)"
     );
-    std::thread::sleep(std::time::Duration::from_millis(700));
     // The suppressed monitor is EXPLICIT: the armed flag survived but this
-    // document carries no hook, so `console read` is a typed InvalidArgument
-    // naming the suppression — never an empty success the agent would read as
-    // "the page logged nothing".
-    let suppressed_read = fx.run(&["console", "read"]);
-    assert_eq!(
-        code(&suppressed_read),
-        7,
-        "console read on an eval-deny-suppressed monitor must be InvalidArgument (7), not empty success: {}",
-        stdout(&suppressed_read)
-    );
-    assert!(
-        stdout(&suppressed_read).contains("not installed"),
-        "the suppressed-monitor error must name the cause: {}",
-        stdout(&suppressed_read)
-    );
-    // The network monitor's read path carries the same explicit signal.
+    // document carries no hook, so the read is a typed InvalidArgument naming the
+    // suppression — never an empty success the agent would read as "the page
+    // requested nothing".
     let suppressed_net = fx.run(&["network", "read"]);
     assert_eq!(
         code(&suppressed_net),
@@ -2523,7 +2181,7 @@ fn headless_behavioral_flow() {
     );
     let _ = fx.run(&["network", "clear"]);
     let _ = fx.run(&["policy", "clear"]);
-    // Restore the working page for the steps below (the deny test left us on /log).
+    // Restore the working page for the steps below.
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
 
     // 3c. An armed monitor must survive a navigation WebPilot did NOT drive (a
@@ -2531,10 +2189,8 @@ fn headless_behavioral_flow() {
     //     session is alive, so the registration that would have hooked the new
     //     document is gone with the process that made it — the monitor would
     //     silently go dead from there on. The next command re-registers, which
-    //     also arms the document already open, so a log emitted after the
+    //     also arms the document already open, so a request made after the
     //     out-of-band nav is still captured.
-    let _ = fx.run(&["console", "start"]);
-    let _ = fx.run(&["console", "clear"]);
     // A bare eval that sets location.href is an OUT-OF-BAND nav — not an `action
     // navigate`, so navigate_reconnect's post-nav reinstall never runs for it.
     let _ = fx.run(&[
@@ -2548,11 +2204,11 @@ fn headless_behavioral_flow() {
         0,
         "out-of-band nav must reach the /frame document"
     );
-    let _ = fx.run(&["eval", "console.log('oob-recovered')"]);
+    let _ = fx.run(&["eval", "fetch('/oob-recovered').then(() => 1)"]);
     assert!(
-        stdout(&fx.run(&["console", "read"])).contains("oob-recovered"),
+        stdout(&fx.run(&["network", "read"])).contains("/oob-recovered"),
         "an armed monitor must re-arm on open after an out-of-band navigation and \
-         capture a log emitted in the new document (open re-applies armed monitors)"
+         capture a request of the new document (open re-applies an armed monitor)"
     );
     // Restore the working page for the steps below.
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
@@ -2706,14 +2362,13 @@ fn headless_behavioral_flow() {
         stdout(&nt_click)
     );
 
-    // 6c. Armed monitors follow the pin across a tab-new MOVE, not just a
-    //     same-tab navigation, and they follow it EARLY: `tab new` routes through
+    // 6c. An armed monitor follows the pin across a tab-new MOVE, not just a
+    //     same-tab navigation, and follows it EARLY: `tab new` routes through
     //     `do_tab_switch`, whose session is fresh (a registration is scoped to the
-    //     session that made it), so the hooks must be registered on it before the
-    //     requested URL is loaded. The new tab's own startup log is the proof —
+    //     session that made it), so the hook must be registered on it before the
+    //     requested URL is loaded. The new tab's own startup request is the proof —
     //     a re-arm after that load settles could not produce it. (Browser-mode
     //     mirror: the monitor-follow step in e2e_browser.)
-    let _ = fx.run(&["console", "clear"]);
     let mtab = fx.run(&["tab", "new", &format!("{base}/loadlog")]);
     assert_eq!(
         code(&mtab),
@@ -2721,11 +2376,11 @@ fn headless_behavioral_flow() {
         "tab new for monitor-follow failed: {}",
         stdout(&mtab)
     );
-    let mread = fx.run(&["console", "read"]);
+    let mread = fx.run(&["network", "read"]);
     assert!(
-        stdout(&mread).contains("loadwindow-console-marker"),
-        "an armed console monitor must follow the pin onto a new tab in time for \
-         that tab's own startup log: {}",
+        stdout(&mread).contains("/loadfetch"),
+        "an armed network monitor must follow the pin onto a new tab in time for \
+         that tab's own startup request: {}",
         stdout(&mread)
     );
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
@@ -4673,6 +4328,7 @@ fn headless_behavioral_flow() {
     common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_pointer_contract(|args| fx.run(args), &base);
     common::assert_point_contract(|args| fx.run(args), &base);
+    common::assert_console_contract(|args| fx.run(args), &base);
 
     // A control that takes a press is listed whether or not it is painted, and two
     // that read the same say which row they are in. What only holds controls is

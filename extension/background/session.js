@@ -1,10 +1,10 @@
-// Worker session state: the active tab/frame pins, armed-monitor flags, and
+// Worker session state: the active tab/frame pins, the armed-monitor flag, and
 // host-pushed config — persisted across MV3 suspensions and restored before
 // any command runs. Mirrors the persisted-pin state in transport/local/mod.rs.
 
-// A module cycle (session -> state -> session), safe because `rearmMonitors` is a
+// A module cycle (session -> state -> session), safe because `rearmNetworkMonitor` is a
 // hoisted function declaration that is only called after both modules evaluated.
-import { rearmMonitors } from "./state.js";
+import { rearmNetworkMonitor } from "./state.js";
 
 // The tab the running command acts in, and its frame scope: the pinned tab, or the
 // one the command's request names (`enterTab`). Each tab keeps its scope in
@@ -31,16 +31,16 @@ let inNamedTab = false;
 // document it loads between two commands is looked after as the pinned tab's are.
 const openedTabs = new Set();
 // The armed-monitor intent is AGENT-level, not per-tab — the headless model
-// exactly (one persisted flag per kind, re-armed on the pinned tab at every
-// pin move and navigation settle). Keying it by tab id would tie the intent to
+// exactly (one persisted flag, re-armed on the pinned tab at every pin move and
+// navigation settle). Keying it by tab id would tie the intent to
 // one tab's lifetime: closing the pinned tab would silently disarm a monitor
 // the agent started and never stopped, and the next `read` would claim
 // "monitoring is not active" — a lie about the agent's own state.
-const monitoringState = { console: false, network: false };
+const monitoringState = { network: false };
 
 // An MV3 service worker is killed when idle and restarted on the next event,
 // losing in-memory state. The pin, the per-tab records and the monitoring
-// flags are persisted to session storage and restored here before any command
+// flag are persisted to session storage and restored here before any command
 // runs — otherwise the first command after a restart would silently target the
 // wrong tab or the main frame instead of the iframe the agent had switched to.
 //
@@ -69,10 +69,7 @@ function ensureRestored() {
       Object.assign(frameScopes, data?.frameScopes);
       Object.assign(observedDocuments, data?.observedDocuments);
       actIn(pin);
-      if (data?.monitoring) {
-        monitoringState.console = !!data.monitoring.console;
-        monitoringState.network = !!data.monitoring.network;
-      }
+      monitoringState.network = data?.monitoring?.network === true;
       sessionRestored = true;
     })().finally(() => {
       // Drop the in-flight promise so a rejected attempt re-runs next time;
@@ -157,7 +154,7 @@ async function enterTab(tabId) {
   if (!tab) throw tabGone(tabId);
   inNamedTab = true;
   actIn({ tabId: tab.id, borrowed: false });
-  await rearmMonitors(tab.id);
+  await rearmNetworkMonitor(tab.id);
 }
 
 function leaveTab() {
@@ -196,12 +193,7 @@ function restorePin(previous) {
 }
 
 function saveMonitoringState() {
-  chrome.storage.session?.set({
-    monitoring: {
-      console: monitoringState.console,
-      network: monitoringState.network,
-    },
-  });
+  chrome.storage.session?.set({ monitoring: monitoringState });
 }
 
 function sleep(ms) {
@@ -330,14 +322,14 @@ async function resolveActiveTab() {
 
 // The tab a read observes. With nothing pinned it borrows the tab the user is
 // viewing, so the commands that follow act on the page this read reported. A
-// borrow is a pin move, so armed monitors follow it as they follow every other.
+// borrow is a pin move, so an armed monitor follows it as it follows every other.
 async function resolveTabForRead() {
   const tab = await activeTabOrThrow();
   if (tab) return tab.url?.startsWith("http") ? tab : null;
   const viewed = await viewedTab();
   if (!viewed?.url?.startsWith("http")) return null;
   pinTab(viewed.id, { borrowed: true });
-  await rearmMonitors(viewed.id);
+  await rearmNetworkMonitor(viewed.id);
   return viewed;
 }
 

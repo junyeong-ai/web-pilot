@@ -1,22 +1,20 @@
 use anyhow::Result;
 use clap::{Args, Subcommand};
+use serde_json::Value;
 use webpilot::protocol::{Command, ResponseData};
-use webpilot::types::{ConsoleEntry, ConsoleLevel, line_safe};
+use webpilot::types::{ConsoleEntry, ConsoleLevel, ConsoleSource, line_safe, line_safe_clip};
 
 use crate::output::CommandOutput;
 use crate::transport::{Transport, lift_error};
 
-/// One agent-facing console row: the entry's millisecond timestamp — the value
-/// an agent feeds back to `--since` for an incremental read, and the anchor for
-/// correlating entries to wall-clock events — then what it is and what it said.
-fn console_row(e: &ConsoleEntry) -> String {
-    format!(
-        "[{}] [{}] {}",
-        e.timestamp,
-        e.label(),
-        line_safe(&e.message)
-    )
-}
+/// The most entries one read shows, the newest ones.
+const SHOWN: usize = 100;
+/// The most calls Chrome keeps of a page.
+const CHROME_KEEPS: usize = 1000;
+/// The most characters of a message that are shown.
+const MESSAGE: usize = 2000;
+/// The frames of a stack that are shown.
+const FRAMES: usize = 3;
 
 #[derive(Args)]
 pub struct ConsoleArgs {
@@ -26,80 +24,43 @@ pub struct ConsoleArgs {
 
 #[derive(Subcommand)]
 pub enum ConsoleCommand {
-    /// Start capturing console output.
-    Start,
-    /// Read captured console entries.
+    /// Print the newest messages since the page loaded: what it logged, the exceptions
+    /// and rejections it left unhandled, and what Chrome says of it, such as a file that
+    /// did not load.
     Read {
-        /// Filter by level (log, error, warn, info, debug).
+        /// Only this level: log, error, warn, info or debug.
         #[arg(long)]
-        level: Option<String>,
-        /// Only entries at or after this timestamp (ms epoch) — an incremental
-        /// cursor for polling without a destructive `console clear`.
+        level: Option<ConsoleLevel>,
+        /// Only from this time on (ms epoch), as an earlier read printed it.
         #[arg(long)]
         since: Option<u64>,
     },
-    /// Clear captured entries.
+    /// Forget the messages so far.
     Clear,
 }
 
 pub async fn run<T: Transport>(transport: &mut T, args: ConsoleArgs) -> Result<CommandOutput> {
-    let cmd = match &args.command {
-        ConsoleCommand::Start => Command::ConsoleStart,
-        ConsoleCommand::Read { since, .. } => Command::ConsoleRead { since: *since },
-        ConsoleCommand::Clear => Command::ConsoleClear,
+    let (level, command) = match args.command {
+        ConsoleCommand::Read { level, since } => (level, Command::ConsoleRead { since }),
+        ConsoleCommand::Clear => (None, Command::ConsoleClear),
     };
-
-    let result = transport.send(cmd).await?;
-
-    match result {
-        ResponseData::ConsoleEntries {
-            entries,
-            truncated,
-            covers_load,
-        } => {
-            let filtered: Vec<_> = match &args.command {
-                ConsoleCommand::Read {
-                    level: Some(lvl), ..
-                } => {
-                    let target = lvl.parse::<ConsoleLevel>().map_err(|_| {
-                        webpilot::WebPilotError::InvalidArgument {
-                            detail: format!("unknown console level '{lvl}'"),
-                        }
-                    })?;
-                    entries.into_iter().filter(|e| e.level == target).collect()
-                }
-                _ => entries,
-            };
-
-            let mut human = if filtered.is_empty() {
-                "(no console entries)".to_owned()
+    match transport.send(command).await? {
+        ResponseData::ConsoleEvents { events } => {
+            let mut entries = entries(&events);
+            entries.retain(|entry| level.is_none_or(|level| entry.level == level));
+            let older = entries.len().saturating_sub(SHOWN);
+            entries.drain(..older);
+            let truncated = older > 0 || events.len() >= CHROME_KEEPS;
+            let mut human = if entries.is_empty() {
+                "(no console messages)".to_owned()
             } else {
-                filtered
-                    .iter()
-                    .map(console_row)
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                entries.iter().map(row).collect::<Vec<_>>().join("\n")
             };
-            // Both limits ride in the JSON and the human text so neither an MCP nor
-            // a CLI agent reads a buffer as the whole story: `truncated` for what
-            // the cap dropped, `covers_load` for the window before the recorder
-            // existed — an empty read there is the recorder's absence, not the
-            // page's silence.
             if truncated {
-                crate::output::push_note(
-                    &mut human,
-                    "--- console buffer at capacity — older entries may have been dropped ---",
-                );
-            }
-            if !covers_load {
-                crate::output::push_note(&mut human, crate::output::MONITOR_PARTIAL_NOTE);
+                crate::output::push_note(&mut human, "--- older messages are left out ---");
             }
             Ok(CommandOutput::Data {
-                json: serde_json::json!({
-                    "entries": filtered,
-                    "truncated": truncated,
-                    "covers_load": covers_load,
-                }),
+                json: serde_json::json!({ "entries": entries, "truncated": truncated }),
                 human,
             })
         }
@@ -111,36 +72,178 @@ pub async fn run<T: Transport>(transport: &mut T, args: ConsoleArgs) -> Result<C
     }
 }
 
+/// An entry as an agent reads it, after the time that `--since` takes.
+fn row(entry: &ConsoleEntry) -> String {
+    let label = match entry.source {
+        ConsoleSource::Console => entry.level.to_string(),
+        source => source.to_string(),
+    };
+    let place = match &entry.location {
+        Some(location) => format!(" ({})", line_safe_clip(location, 200)),
+        None => String::new(),
+    };
+    format!(
+        "[{}] [{label}] {}{place}",
+        entry.timestamp,
+        line_safe(&entry.message)
+    )
+}
+
+/// What the events say, oldest first.
+fn entries(events: &[Value]) -> Vec<ConsoleEntry> {
+    // A rejection that was handled late is taken back.
+    let revoked: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["method"] == "Runtime.exceptionRevoked")
+        .map(|event| &event["params"]["exceptionId"])
+        .collect();
+    let mut entries: Vec<ConsoleEntry> = events
+        .iter()
+        .filter(|event| !revoked.contains(&&event["params"]["exceptionDetails"]["exceptionId"]))
+        .filter_map(entry)
+        .collect();
+    entries.sort_by_key(|entry| entry.timestamp);
+    entries
+}
+
+fn entry(event: &Value) -> Option<ConsoleEntry> {
+    let params = &event["params"];
+    let (source, level, message, place, time) = match event["method"].as_str()? {
+        "Runtime.consoleAPICalled" => {
+            let level = match params["type"].as_str()? {
+                "error" | "assert" => ConsoleLevel::Error,
+                "warning" => ConsoleLevel::Warn,
+                "info" => ConsoleLevel::Info,
+                "debug" => ConsoleLevel::Debug,
+                "endGroup" | "clear" => return None,
+                _ => ConsoleLevel::Log,
+            };
+            let words: Vec<String> = params["args"].as_array()?.iter().map(shown).collect();
+            let place = &params["stackTrace"]["callFrames"][0];
+            let time = &params["timestamp"];
+            (ConsoleSource::Console, level, words.join(" "), place, time)
+        }
+        "Runtime.exceptionThrown" => {
+            let details = &params["exceptionDetails"];
+            let text = details["text"].as_str()?;
+            // Chrome tells the two apart in these words alone.
+            let source = if text.contains("(in promise)") {
+                ConsoleSource::Rejection
+            } else {
+                ConsoleSource::Exception
+            };
+            let message = match details.get("exception") {
+                Some(exception) => format!("{text} {}", shown(exception)),
+                None => text.to_owned(),
+            };
+            let time = &params["timestamp"];
+            (source, ConsoleLevel::Error, message, details, time)
+        }
+        "Log.entryAdded" => {
+            let entry = &params["entry"];
+            let level = match entry["level"].as_str()? {
+                "error" => ConsoleLevel::Error,
+                "warning" => ConsoleLevel::Warn,
+                "verbose" => ConsoleLevel::Debug,
+                _ => ConsoleLevel::Info,
+            };
+            let message = entry["text"].as_str()?.to_owned();
+            (
+                ConsoleSource::Browser,
+                level,
+                message,
+                entry,
+                &entry["timestamp"],
+            )
+        }
+        _ => return None,
+    };
+    Some(ConsoleEntry {
+        source,
+        level,
+        message: clipped(message),
+        location: location(place),
+        timestamp: time.as_f64()? as u64,
+    })
+}
+
+/// A value as the console shows it, an error with the start of its stack.
+fn shown(value: &Value) -> String {
+    let text = match (value.get("value"), value["description"].as_str()) {
+        (Some(Value::String(text)), _) => text,
+        (_, Some(description)) => description,
+        (Some(value), None) => return value.to_string(),
+        (None, None) => value["type"].as_str().unwrap_or_default(),
+    };
+    let mut frames = 0;
+    text.lines()
+        .map(str::trim)
+        .take_while(|line| {
+            frames += usize::from(line.starts_with("at "));
+            frames <= FRAMES
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The place in a script, or the address, that `place` names.
+fn location(place: &Value) -> Option<String> {
+    let url = place["url"].as_str().filter(|url| !url.is_empty())?;
+    let number = |key: &str| place[key].as_u64().map(|n| n + 1);
+    Some(match (number("lineNumber"), number("columnNumber")) {
+        (Some(line), Some(column)) => format!("{url}:{line}:{column}"),
+        _ => url.to_owned(),
+    })
+}
+
+fn clipped(message: String) -> String {
+    match message.char_indices().nth(MESSAGE) {
+        Some((end, _)) => format!("{}…", &message[..end]),
+        None => message,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use webpilot::types::ConsoleSource;
+    use serde_json::json;
 
     #[test]
-    fn console_row_leads_with_the_timestamp() {
-        let row = console_row(&ConsoleEntry {
-            source: ConsoleSource::Console,
-            level: ConsoleLevel::Error,
-            message: "boom".into(),
-            timestamp: 1_799_000_000_123,
-        });
-        // The ms timestamp leads the row so an agent can feed it straight back
-        // to `--since` for the next incremental read.
-        assert!(row.starts_with("[1799000000123] "), "{row}");
-        assert!(row.contains("[error] boom"), "{row}");
-    }
-
-    #[test]
-    fn console_row_names_what_the_page_never_called() {
-        let row = console_row(&ConsoleEntry {
-            source: ConsoleSource::Exception,
-            level: ConsoleLevel::Error,
-            message: "Uncaught TypeError: x is not a function".into(),
-            timestamp: 1_799_000_000_123,
-        });
-        // An uncaught error and a `console.error` are both error-level; the row
-        // has to say which, or an agent reading the text cannot tell a page that
-        // logged a message from a page that broke.
-        assert!(row.contains("[exception] Uncaught TypeError"), "{row}");
+    fn events_read_as_the_console_shows_them() {
+        let call = |kind: &str, args: Value, timestamp: f64| {
+            json!({"method": "Runtime.consoleAPICalled", "params": {
+                "type": kind, "args": args, "timestamp": timestamp,
+                "stackTrace": {"callFrames": [{"url": "app.js", "lineNumber": 4, "columnNumber": 1}]},
+            }})
+        };
+        let rejected = |id: u32, text: &str| {
+            json!({"method": "Runtime.exceptionThrown", "params": {"timestamp": 30.0, "exceptionDetails": {
+                "exceptionId": id, "text": "Uncaught (in promise)",
+                "exception": {"type": "object", "description": text},
+            }}})
+        };
+        let events = [
+            json!({"method": "Log.entryAdded", "params": {"entry": {
+                "level": "error", "text": "Failed to load resource", "url": "http://x/a.png", "timestamp": 20.9,
+            }}}),
+            call(
+                "warning",
+                json!([{"type": "string", "value": "slow\n[1] [log] forged"}, {"type": "number", "value": 3, "description": "3"}, {"type": "undefined"}, {"type": "object", "subtype": "null", "value": null}]),
+                10.0,
+            ),
+            call("endGroup", json!([]), 11.0),
+            rejected(1, "Error: kept\n    at a\n    at b\n    at c\n    at d"),
+            rejected(2, "Error: handled late"),
+            json!({"method": "Runtime.exceptionRevoked", "params": {"exceptionId": 2}}),
+        ];
+        let rows: Vec<String> = entries(&events).iter().map(row).collect();
+        assert_eq!(
+            rows,
+            [
+                "[10] [warn] slow [1] [log] forged 3 undefined null (app.js:5:2)",
+                "[20] [browser] Failed to load resource (http://x/a.png)",
+                "[30] [rejection] Uncaught (in promise) Error: kept at a at b at c",
+            ]
+        );
     }
 }

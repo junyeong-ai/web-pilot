@@ -536,8 +536,7 @@ fn mcp_long_lived_transport_flow() {
     );
     assert!(clicked.ok(), "{}", clicked.text());
 
-    // The monitors reach MCP through the CLI handlers: arm, record, filter.
-    assert!(mcp.tool("browser_console", json!({"action":"start"})).ok());
+    // The logs reach MCP through the CLI handlers.
     assert!(
         mcp.tool(
             "browser_eval",
@@ -545,7 +544,7 @@ fn mcp_long_lived_transport_flow() {
         )
         .ok()
     );
-    let errors = mcp.tool("browser_console", json!({"action":"read","level":"error"}));
+    let errors = mcp.tool("browser_console", json!({"level":"error"}));
     assert!(errors.ok(), "{}", errors.text());
     let entries = errors.text();
     assert!(

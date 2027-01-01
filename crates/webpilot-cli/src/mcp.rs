@@ -905,23 +905,28 @@ async fn call_tool<T: Transport>(
             frame::run(transport, frame::FrameArgs { command }).await
         }
         "browser_console" => {
-            let command = match monitor_action(args)? {
-                MonitorAction::Start => console::ConsoleCommand::Start,
-                MonitorAction::Read => console::ConsoleCommand::Read {
-                    level: args.get("level").and_then(Value::as_str).map(str::to_owned),
+            let command = match log_action(args, &["read", "clear"])? {
+                "clear" => console::ConsoleCommand::Clear,
+                _ => console::ConsoleCommand::Read {
+                    level: args
+                        .get("level")
+                        .map(|level| serde_json::from_value(level.clone()))
+                        .transpose()
+                        .map_err(|e| WebPilotError::InvalidArgument {
+                            detail: format!("invalid level: {e}"),
+                        })?,
                     since: args.get("since").and_then(Value::as_u64),
                 },
-                MonitorAction::Clear => console::ConsoleCommand::Clear,
             };
             console::run(transport, console::ConsoleArgs { command }).await
         }
         "browser_network" => {
-            let command = match monitor_action(args)? {
-                MonitorAction::Start => network::NetworkCommand::Start,
-                MonitorAction::Read => network::NetworkCommand::Read {
+            let command = match log_action(args, &["start", "read", "clear"])? {
+                "start" => network::NetworkCommand::Start,
+                "clear" => network::NetworkCommand::Clear,
+                _ => network::NetworkCommand::Read {
                     since: args.get("since").and_then(Value::as_u64),
                 },
-                MonitorAction::Clear => network::NetworkCommand::Clear,
             };
             network::run(transport, network::NetworkArgs { command }).await
         }
@@ -1043,32 +1048,26 @@ fn screenshot_content(output: &CommandOutput) -> std::result::Result<Vec<Value>,
     ])
 }
 
-enum MonitorAction {
-    Start,
-    Read,
-    Clear,
-}
-
-/// The `action` of a monitor tool. Its filters belong to `read`; on another
-/// action they are rejected rather than dropped.
-fn monitor_action(args: &Value) -> std::result::Result<MonitorAction, WebPilotError> {
-    let action = match str_arg(args, "action")?.as_str() {
-        "start" => MonitorAction::Start,
-        "read" => return Ok(MonitorAction::Read),
-        "clear" => MonitorAction::Clear,
-        other => {
-            return Err(WebPilotError::InvalidArgument {
-                detail: format!("unknown monitor action: {other} (expected start, read, or clear)"),
-            });
-        }
+/// The `action` of a tool that reads a log, one of `known`, `read` when it names none.
+/// The filters belong to `read`; on another action they are rejected rather than dropped.
+fn log_action<'a>(args: &Value, known: &[&'a str]) -> std::result::Result<&'a str, WebPilotError> {
+    let invalid = |detail| WebPilotError::InvalidArgument { detail };
+    let asked = match args.get("action") {
+        None => "read",
+        Some(action) => action.as_str().unwrap_or_default(),
     };
-    match ["level", "since"]
+    let action = known.iter().find(|action| **action == asked);
+    let action = action.ok_or_else(|| {
+        invalid(format!(
+            "unknown action: {asked} (expected one of {})",
+            known.join(", ")
+        ))
+    })?;
+    let filter = ["level", "since"]
         .into_iter()
-        .find(|key| args.get(key).is_some())
-    {
-        Some(key) => Err(WebPilotError::InvalidArgument {
-            detail: format!("{key} applies to action=read only"),
-        }),
+        .find(|key| args.get(key).is_some());
+    match filter.filter(|_| *action != "read") {
+        Some(filter) => Err(invalid(format!("{filter} applies to action=read only"))),
         None => Ok(action),
     }
 }
@@ -1462,15 +1461,14 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_console",
             "title": "Console messages",
-            "description": "Record the page's console messages, uncaught exceptions, and unhandled rejections: start recording, read the entries (optionally one level, or those at or after a timestamp), or clear them. A read states when the recorder missed the page load; in headless, reloading with recording on covers the next load.",
+            "description": "Read the newest console messages since the page loaded: what it logged, the exceptions and rejections it left unhandled, and what Chrome says of it, such as a file that did not load.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["start", "read", "clear"] },
-                    "level": { "type": "string", "enum": ["log", "error", "warn", "info", "debug"], "description": "Only entries of this level (read only)." },
-                    "since": { "type": "integer", "minimum": 0, "description": "Only entries at or after this millisecond timestamp (read only)." },
+                    "action": { "type": "string", "enum": ["read", "clear"], "default": "read", "description": "clear forgets the messages so far." },
+                    "level": { "type": "string", "enum": ["log", "error", "warn", "info", "debug"], "description": "Only messages of this level (read only)." },
+                    "since": { "type": "integer", "minimum": 0, "description": "Only messages at or after this millisecond timestamp (read only)." },
                 },
-                "required": ["action"],
                 "additionalProperties": false,
             },
             "annotations": { "destructiveHint": false, "idempotentHint": true },
@@ -2058,14 +2056,13 @@ mod tests {
     }
 
     #[test]
-    fn monitor_filters_belong_to_read() {
+    fn log_filters_belong_to_read() {
+        let log_action = |args: &Value| log_action(args, &["start", "read", "clear"]);
+        let filtered = json!({"level": "error", "since": 1});
+        assert!(matches!(log_action(&filtered), Ok("read")));
         assert!(matches!(
-            monitor_action(&json!({"action": "read", "level": "error", "since": 1})),
-            Ok(MonitorAction::Read)
-        ));
-        assert!(matches!(
-            monitor_action(&json!({"action": "start"})),
-            Ok(MonitorAction::Start)
+            log_action(&json!({"action": "start"})),
+            Ok("start")
         ));
         for args in [
             json!({"action": "start", "level": "error"}),
@@ -2073,7 +2070,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    monitor_action(&args),
+                    log_action(&args),
                     Err(WebPilotError::InvalidArgument { .. })
                 ),
                 "{args}"

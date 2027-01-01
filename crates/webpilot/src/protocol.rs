@@ -13,8 +13,7 @@ use crate::capture::{CaptureField, CaptureOpts};
 use crate::error::WebPilotError;
 use crate::snapshot::{DomSnapshot, PageText};
 use crate::types::{
-    ConsoleEntry, CookieInfo, Dialog, Download, FrameInfo, NetworkEntry, PinState, PolicyKey,
-    SameSite, TabInfo,
+    CookieInfo, Dialog, Download, FrameInfo, NetworkEntry, PinState, PolicyKey, SameSite, TabInfo,
 };
 use crate::wait::WaitCondition;
 
@@ -166,7 +165,6 @@ pub enum Command {
         url: String,
         name: String,
     },
-    ConsoleStart,
     ConsoleRead {
         /// Only entries with `timestamp >= since` (ms epoch) — the incremental
         /// cursor that lets an agent poll without re-reading or a destructive
@@ -205,7 +203,6 @@ impl Command {
             Self::CookieSet { .. } => "cookie_set",
             Self::CookieDelete { .. } => "cookie_delete",
             Self::SessionImport { .. } => "session_import",
-            Self::ConsoleStart => "console_start",
             Self::ConsoleClear => "console_clear",
             Self::NetworkStart => "network_start",
             Self::NetworkClear => "network_clear",
@@ -289,11 +286,11 @@ impl Command {
                 DomProperty::Text | DomProperty::Attr { .. } => PolicyKey::DomSet,
             }),
             Command::TabClose { .. } => Some(PolicyKey::TabClose),
-            // `console start` / `network start` install monitoring hooks by
-            // executing JS in the page's MAIN world — agent-initiated code
-            // injection, gated by the same key as `eval`. Reading or clearing
-            // the captured buffer afterwards is bookkeeping and stays ungated.
-            Command::ConsoleStart | Command::NetworkStart => Some(PolicyKey::Eval),
+            // `network start` installs its hook by executing JS in the page's MAIN
+            // world — agent-initiated code injection, gated by the same key as
+            // `eval`. Reading or clearing the captured buffer afterwards is
+            // bookkeeping and stays ungated.
+            Command::NetworkStart => Some(PolicyKey::Eval),
             // Cookie reads return live session-cookie *values*, so the same
             // `cookie list` key gates both `cookie list` and `cookie get`.
             Command::CookieList { .. } => Some(PolicyKey::CookieList),
@@ -541,35 +538,25 @@ pub enum ResponseData {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<WebPilotError>,
     },
-    ConsoleEntries {
-        entries: Vec<ConsoleEntry>,
-        /// The monitor buffer is full (capped at 500), so older entries may have
-        /// been evicted — an honest "this read may be incomplete" signal so a
-        /// missing early entry never reads as a confident absence. Conservative:
-        /// true whenever the buffer is at capacity, false otherwise.
+    /// What the page's console holds, as the events by which Chrome tells it. An
+    /// object's `description` is its content.
+    ConsoleEvents {
+        events: Vec<serde_json::Value>,
+    },
+    NetworkEntries {
+        entries: Vec<NetworkEntry>,
+        /// The monitor's buffer, which holds 500, is full: older requests may have
+        /// been evicted, so one that is missing here may still have been made.
         #[serde(default)]
         truncated: bool,
         /// Whether the recorder was in place before this document's first script,
-        /// which is what decides whether an empty buffer means "the page reported
+        /// which is what decides whether an empty buffer means "the page requested
         /// nothing" or "nothing was watching". False for a document built while no
         /// WebPilot process was attached — one loaded between two CLI invocations,
         /// or a popup, which is already loading when its target appears — and
         /// always false in browser mode, which injects at navigation settle. The
         /// recorder stamps it from the null `documentElement` only a document-start
-        /// injection sees; a missing field reads as false, so a peer that cannot
-        /// answer never claims coverage it has not got.
-        #[serde(default)]
-        covers_load: bool,
-    },
-    NetworkEntries {
-        entries: Vec<NetworkEntry>,
-        /// As `ConsoleEntries::truncated`: the buffer is at its 500-entry cap, so
-        /// older requests may have been evicted from this read.
-        #[serde(default)]
-        truncated: bool,
-        /// As `ConsoleEntries::covers_load`: whether the recorder was in place
-        /// before this document's first script, so a buffer with no requests in it
-        /// is the page's silence rather than the recorder's absence.
+        /// injection sees.
         #[serde(default)]
         covers_load: bool,
     },

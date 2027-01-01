@@ -4,7 +4,7 @@
 // Both modes run this file: headless registers it on every new document,
 // browser mode injects it into the pinned tab's documents as they commit.
 //
-// Best-effort, like the monitors: a page can restore the native functions or
+// Best-effort, like the network monitor: a page can restore the native functions or
 // write into the record, so a read validates each entry's shape and an agent
 // treats an empty record as no evidence either way.
 (() => {

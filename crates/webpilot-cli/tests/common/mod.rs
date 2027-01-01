@@ -158,53 +158,28 @@ pub const CSP_FRAME: &str = r#"<!doctype html><html><head><title>cspframe</title
 pub const SLOW: &str = r#"<!doctype html><html><head><title>slow-final</title></head>
 <body><h1 id="arrived">arrived</h1></body></html>"#;
 
-/// Emits a console log a beat AFTER it loads, so the message lands only if a
-/// monitor is (re)armed on the new document — the signal the
-/// eval-deny-stops-monitor-rearm assertion keys on, in both modes.
-pub const LOG: &str = r#"<!doctype html><html><head><title>log-page</title></head>
-<body><script>setTimeout(function(){console.log('postnav-monitor-marker')},200)</script></body></html>"#;
-
 /// Logs from an inline script and fetches while the document is still parsing —
-/// output no injection made after the load could ever see. It also carries an
-/// iframe that logs its own marker, which must NOT reach the buffer: only the
-/// main frame's is read, so hooking a subframe would put WebPilot's patch in a
-/// third-party document for nothing.
+/// requests no injection made after the load could ever see. It also carries an
+/// iframe, which the network recorder must leave alone: only the main frame's buffer
+/// is read, so hooking a subframe would put WebPilot's patch in a third-party document
+/// for nothing.
 pub const LOADLOG: &str = r##"<!doctype html><html><head><title>loadlog</title>
 <script>console.log('loadwindow-console-marker')</script></head>
-<body><script>fetch('/loadfetch')</script><iframe src="/loadframe"></iframe></body></html>"##;
+<body><script>fetch('/loadfetch')</script><iframe src="/second"></iframe></body></html>"##;
 
-/// Everything the page's console shows while the document is still parsing that
-/// a plain `console.log` would not produce: an exception that reaches the top of
-/// the stack, one the page CANCELS (the browser prints nothing for it, so the
-/// monitor must not either), a rejection nothing handles, a failed assertion —
-/// and a passing one plus a subresource that fails, neither of which the browser
-/// prints.
+/// What a page can have in its console: an exception that reaches the top of the
+/// stack, one the page CANCELS (which Chrome does not show), a rejection nothing
+/// handles and one that is handled late, a failed assertion and a passing one, an
+/// object, and a file that does not load.
 pub const PAGE_ERROR: &str = r##"<!doctype html><html><head><title>pageerror</title>
 <script>window.addEventListener("error", function (e) { if (e.message.indexOf("cancelled") >= 0) e.preventDefault(); });</script>
 </head><body>
 <script>null.pageErrorMarker;</script>
-<script>throw new Error("cancelled-error-marker");</script>
-<script>Promise.reject(new Error("rejection-marker"));</script>
-<script>console.assert(true, "passing-assert-marker"); console.assert(false, "assert-marker");</script>
-<img src="/notanimage">
+<script>throw new Error("cancelled-marker");</script>
+<script>Promise.reject(new Error("rejection-marker")); const late = Promise.reject(new Error("handled-marker")); setTimeout(() => late.catch(() => {}), 0);</script>
+<script>console.assert(true, "passing-marker"); console.assert(false, "assert-marker"); console.log("loaded", { items: [1, "a"] });</script>
+<img src="/empty503">
 </body></html>"##;
-
-/// An exception held for its cancellation verdict while a `console.log` is
-/// recorded in the meantime: the inner timer is queued before the throw unwinds,
-/// so it runs during the hold, and it burns past a millisecond boundary so the
-/// two entries cannot share a timestamp. The buffer's timestamps must still not
-/// run backwards — they are the cursor `--since` reads from.
-pub const HELD_ORDER: &str = r##"<!doctype html><html><head><title>heldorder</title></head>
-<body><script>
-setTimeout(function () {
-  setTimeout(function () {
-    var until = Date.now() + 5;
-    while (Date.now() < until) {}
-    console.log("held-order-marker");
-  }, 0);
-  null.heldOrderProbe;
-}, 0);
-</script></body></html>"##;
 
 /// One click, two files — the second started a beat LATER, from a timer the
 /// handler set. The first transfer is a tiny blob, so it finishes before the
@@ -232,10 +207,6 @@ function exp(name) {
 /// empty buffer here is the recorder's absence, not the page's silence.
 pub const SELF_NAV: &str = r##"<!doctype html><html><head><title>selfnav</title></head>
 <body><script>setTimeout(function () { location.href = "/loadlog"; }, 1500);</script></body></html>"##;
-
-/// The iframe of `/loadlog`.
-pub const LOAD_FRAME: &str = r#"<!doctype html><html><head><title>loadframe</title></head>
-<body><script>console.log('loadwindow-subframe-marker')</script></body></html>"#;
 
 /// The cross-site child of `/crossparent`: a payment widget of the shape that
 /// lives in another site's iframe. `#receipt` loads another document in it, and
@@ -531,8 +502,6 @@ pub fn spawn_server() -> String {
                 } else if req.starts_with("GET /slow") {
                     std::thread::sleep(std::time::Duration::from_millis(800));
                     (SLOW, "")
-                } else if req.starts_with("GET /heldorder") {
-                    (HELD_ORDER, "")
                 } else if req.starts_with("GET /heldload") {
                     (HELD_LOAD, "")
                 } else if req.starts_with("GET /pageerror") {
@@ -543,10 +512,6 @@ pub fn spawn_server() -> String {
                     (SELF_NAV, "")
                 } else if req.starts_with("GET /dldeferred") {
                     (DEFERRED_DOWNLOAD, "")
-                } else if req.starts_with("GET /loadframe") {
-                    (LOAD_FRAME, "")
-                } else if req.starts_with("GET /log") {
-                    (LOG, "")
                 } else if req.starts_with("GET /latealert") {
                     (LATE_ALERT, "")
                 } else if req.starts_with("GET /unsaved") {
@@ -1079,6 +1044,49 @@ pub fn assert_point_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
     assert_eq!(code(&outside), 7, "{}", stdout(&outside));
     let left = ok(&["action", "click", "20,20"]);
     assert!(left.contains("/second"), "{left}");
+}
+
+/// The console tells what the page logged and what went wrong in it, whether or not
+/// anything was attached then.
+pub fn assert_console_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
+    let read = |args: &[&str]| -> Vec<serde_json::Value> {
+        let output = run(&[&["console", "read"], args].concat());
+        let read: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("console json");
+        read["entries"].as_array().expect("entries").clone()
+    };
+    run(&["action", "navigate", &format!("{base}/pageerror")]);
+    let entries = wait_for(std::time::Duration::from_secs(10), "the console", || {
+        Some(read(&[])).filter(|entries| entries.len() >= 5)
+    });
+    let told = |source: &str| -> Vec<String> {
+        let of = entries.iter().filter(|entry| entry["source"] == source);
+        of.map(|entry| {
+            format!(
+                "{} {} {}",
+                entry["level"], entry["message"], entry["location"]
+            )
+        })
+        .collect()
+    };
+    let [exception] = &told("exception")[..] else {
+        panic!("the cancelled one is not shown: {entries:?}")
+    };
+    assert!(exception.contains("pageErrorMarker") && exception.contains("/pageerror:"));
+    let [rejection] = &told("rejection")[..] else {
+        panic!("the one handled late is taken back: {entries:?}")
+    };
+    assert!(rejection.contains("rejection-marker"), "{rejection}");
+    let logged = told("console");
+    assert!(
+        matches!(&logged[..], [failed, loaded] if failed.starts_with("\"error\"") && failed.contains("assert-marker")
+            && loaded.contains(r#"loaded {\"items\":[1,\"a\"]}"#)),
+        "{logged:?}"
+    );
+    assert!(told("browser")[0].contains("/empty503"), "{entries:?}");
+
+    assert_eq!(read(&["--level", "log"]).len(), 1);
+    assert_eq!(code(&run(&["console", "clear"])), 0);
+    assert!(read(&[]).is_empty());
 }
 
 /// A command that names a tab acts there, in view or not, and leaves the pinned tab

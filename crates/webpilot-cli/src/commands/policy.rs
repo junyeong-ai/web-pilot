@@ -21,7 +21,7 @@ pub struct PolicyArgs {
 #[derive(Subcommand)]
 pub enum PolicyCommand {
     /// Set a safety policy for an operation. Keys gate by effect: any action
-    /// kind, plus `eval` (also covers `console`/`network start` injection, the
+    /// kind, plus `eval` (also covers `network start` injection, the
     /// `frame find` predicate and `dom set-html`), `fetch`, `dom_set`
     /// (`dom set-text`, `dom set-attr`), `tab_close`,
     /// `cookie_list` (covers `cookie list` and `cookie get`), `cookie_set`,

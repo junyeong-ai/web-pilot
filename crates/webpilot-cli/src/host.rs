@@ -529,16 +529,13 @@ async fn handle_one_cli_request(
         // any field the strict `Command` types don't model already stripped.
         "command": serde_json::to_value(&command).expect("Command serializes (static shape)"),
         "tab": tab,
-        // The service worker re-injects MAIN-world console/network hooks after
+        // The service worker re-injects the network monitor's MAIN-world hook after
         // every navigation but never reads the policy store (the host is the sole
-        // sink); carry the current `eval`-gate verdicts so its re-arm honours a
-        // deny that landed after the monitor started — keeping the enforce
-        // boundary identical to headless `ensure_monitor_hooks`, which re-checks
-        // the very same gate before every command.
-        "monitor_policy": {
-            "console": crate::policy::enforce(&webpilot::protocol::Command::ConsoleStart).is_ok(),
-            "network": crate::policy::enforce(&webpilot::protocol::Command::NetworkStart).is_ok(),
-        },
+        // sink); carry the current `eval`-gate verdict so its re-arm honours a deny
+        // that landed after the monitor started — keeping the enforce boundary
+        // identical to headless `ensure_network_hook`, which re-checks the very same
+        // gate before every command.
+        "may_monitor": crate::policy::enforce(&webpilot::protocol::Command::NetworkStart).is_ok(),
     });
 
     // Reject a command too large for the Native Messaging frame BEFORE

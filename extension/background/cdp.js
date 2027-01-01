@@ -78,24 +78,11 @@ async function cdpSendEffect(tabId, method, params, operation, sessionId, limitM
   }
 }
 
-// Enable the Runtime domain with Chrome's native console buffer discarded first.
-// `Runtime.enable` REPLAYS that buffer, and Chrome keeps every console argument
-// unclipped and unbounded — but WebPilot reads console only through its MAIN-world
-// hook (`window.__webpilot_console`), never this buffer, so the replay is pure
-// overhead (re-transferred on every enable, plus unbounded Chrome memory). The
-// discard is best-effort; the enable is the operation. The browser-mode twin of
-// headless `reemit_execution_contexts` / the connect-time prime in mod.rs, so the
-// discard-before-enable invariant holds in BOTH modes.
-async function cdpEnableRuntime(tabId, sessionId) {
-  cdpSend(tabId, "Runtime.discardConsoleEntries", {}, sessionId).catch(() => {});
-  await cdpSend(tabId, "Runtime.enable", {}, sessionId);
-}
-
-// Toggle the domain so existing contexts re-announce into our listener,
-// discarding the console buffer between (see `cdpEnableRuntime`).
+// Toggle the domain so existing contexts re-announce into our listener. Chrome tells
+// what the console holds with it, 10 MB at most.
 async function cdpReemitContexts(tabId) {
-  await cdpSend(tabId, "Runtime.disable", {});
-  await cdpEnableRuntime(tabId);
+  await cdpSend(tabId, "Runtime.disable");
+  await cdpSend(tabId, "Runtime.enable");
 }
 
-export { cdpSend, cdpSendEffect, cdpEnableRuntime, cdpReemitContexts, isStaleContext, withCdp };
+export { cdpSend, cdpSendEffect, cdpReemitContexts, isStaleContext, withCdp };

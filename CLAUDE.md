@@ -51,7 +51,7 @@ and what neither the code, the output nor an error tells them at the moment they
 
 - **State is re-established per command.** A CLI command is a short process, `webpilot mcp` and the NM host live for a
   session, and Chrome outlives them all. What a command depends on (tab, frame, download behaviour, device emulation,
-  monitor hooks) is read from the browser and the persisted record each time. Cached in the process or set once at
+  the network hook) is read from the browser and the persisted record each time. Cached in the process or set once at
   startup, it goes stale in one of these lifetimes.
 - **An effect is never sent twice.** When its reply is lost it may have run: it returns `OutcomeUnknown` and no
   reconnect replays it. A failure after the effect, such as the `--capture` snapshot, is reported beside the success

@@ -3,7 +3,7 @@
 
 import { applyHostConfig, setCommandLimit } from "./session.js";
 import { processCommand } from "./router.js";
-import { setMonitorPolicy } from "./state.js";
+import { setMayMonitor } from "./state.js";
 
 const NM_HOST = "com.webpilot.host";
 const KEEPALIVE_INTERVAL = 25000;
@@ -69,7 +69,7 @@ let commandQueue = Promise.resolve();
 const QUEUE_EXEMPT = new Set(["Status", "Ping", "WaitCancel"]);
 
 function handleHostMessage(request, port) {
-  const { id, command, tab, monitor_policy } = request;
+  const { id, command, tab, may_monitor } = request;
   // The host pushes its resolved settings alongside every Pong; apply them
   // before the command-only early return below would drop the message.
   if (request.result?.type === "Config") {
@@ -83,16 +83,16 @@ function handleHostMessage(request, port) {
     // the current `eval` policy, not the last queued command's (possibly stale)
     // one — matching headless, which reads the live store on every re-install.
     // Queued commands still apply their own verdict in order inside the queue.
-    if (monitor_policy) setMonitorPolicy(monitor_policy);
+    setMayMonitor(may_monitor);
     processCommandWithKeepAlive(port, { id, command });
     return;
   }
-  // Adopt this command's monitor verdicts INSIDE the queue, the instant before
-  // it runs — not on arrival — so a later command's verdicts can't overwrite an
+  // Adopt this command's monitor verdict INSIDE the queue, the instant before
+  // it runs — not on arrival — so a later command's verdict can't overwrite an
   // earlier command's before that earlier one (and its post-nav re-arm) runs.
   commandQueue = commandQueue
     .then(() => {
-      if (monitor_policy) setMonitorPolicy(monitor_policy);
+      setMayMonitor(may_monitor);
       setCommandLimit(command.timeout_ms);
       return processCommandWithKeepAlive(port, { id, command, tab });
     })

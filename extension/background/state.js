@@ -1,53 +1,46 @@
-// State-keeping commands: console/network monitors, cookies, session
+// State-keeping commands: console, network monitoring, cookies, session
 // export/import. Mirrors transport/local/state.rs.
 
 import { err, exceptionErr, noPageErr, otherErr, topErr } from "./errors.js";
 import { activeFrameId, monitoringState, resolveActiveTab, resolveTabForRead, saveMonitoringState } from "./session.js";
+import { cdpReemitContexts, cdpSend, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, sendToContent } from "./content.js";
 import { askFrames, inject, tabFrames } from "./inject.js";
 
-// The recorders, injected from this extension's own package — the same files
-// headless embeds, so what a monitor records cannot change in one mode and not
-// the other.
-const CONSOLE_MONITOR = "content/monitor-console.js";
+// The recorder, injected from this extension's own package — the same file headless
+// embeds, so what it records cannot change in one mode and not the other.
 const NETWORK_MONITOR = "content/monitor-network.js";
 
 // Session export schema version, enforced on import (a higher version is rejected
 // rather than half-applied). Mirrors headless SESSION_SCHEMA_VERSION.
 const SESSION_SCHEMA_VERSION = 1;
 
-// Latest console/network policy verdicts, pushed by the host alongside every
-// command (the service worker never reads the policy store — the host is the
-// sole sink). A denied monitor is NOT re-armed after a navigation, mirroring
-// headless `ensure_monitor_hooks`, which re-checks `enforce(ConsoleStart /
-// NetworkStart)` before every command: so an `eval` deny stops the MAIN-world
-// hooks in BOTH modes, not just headless. The armed set is kept untouched, so
-// re-allowing `eval` re-arms on the next navigation — same as the headless flag.
+// Whether the `eval` policy allows the network monitor's hook, pushed by the host
+// alongside every command (the service worker never reads the policy store — the host
+// is the sole sink). A denied monitor is NOT re-armed after a navigation, mirroring
+// headless `ensure_network_hook`. The armed state is kept untouched, so re-allowing
+// `eval` re-arms on the next navigation — same as the headless flag.
 //
 // Default DENY (fail-closed): an MV3 service worker is evicted when idle, and a
-// navigation's `onCompleted` can fire after the relaunch but before the host has
-// pushed a fresh verdict. Defaulting to allow would re-inject the MAIN-world
-// hooks during that warmup window even under an `eval` deny — a fail-OPEN gap
-// headless never has (it reads the live store on every re-install). Re-arm stays
-// blocked until the first command carries the real verdict.
-let monitorPolicy = { console: false, network: false };
-function setMonitorPolicy(mp) {
-  monitorPolicy = {
-    console: mp?.console !== false,
-    network: mp?.network !== false,
-  };
+// navigation can settle after the relaunch but before the host has pushed a fresh
+// verdict. Defaulting to allow would re-inject the MAIN-world hook during that warmup
+// window even under an `eval` deny — a fail-OPEN gap headless never has (it reads the
+// live store on every re-install).
+let mayMonitor = false;
+function setMayMonitor(allowed) {
+  mayMonitor = allowed === true;
 }
 
-// ── Console / network monitoring injection ─────────────────────────────────
+// ── Network monitoring injection ───────────────────────────────────────────
 
-// Re-arm any ARMED console/network hooks on `tabId`'s new main document — the
-// MAIN-world fetch/console patches, independent of the bridge. Injected right
-// after `waitNavigationSettled` rather than at the `load`-time
-// `webNavigation.onCompleted`, or a fetch/console the new page emits after
-// DOMContentLoaded but before a slow `load` is lost from the buffer.
+// Re-arm an ARMED network monitor on `tabId`'s new main document — a MAIN-world
+// `fetch` patch, independent of the bridge. Injected right after
+// `waitNavigationSettled` rather than at the `load`-time `webNavigation.onCompleted`,
+// or a fetch the new page makes after DOMContentLoaded but before a slow `load` is
+// lost from the buffer.
 //
-// The window before that — a page's own startup output — is where the two modes
-// part. Headless registers the hooks per document (`ensure_monitor_hooks`), which
+// The window before that — a page's own startup requests — is where the two modes
+// part. Headless registers the hook per document (`ensure_network_hook`), which
 // browser mode cannot match: a document-start MAIN-world injection is either a
 // registered content script, which matches URLs and so would reach every tab the
 // USER is browsing, or a debugger attach held for the session, which leaves
@@ -58,32 +51,20 @@ function setMonitorPolicy(mp) {
 // follows the pin": every pin move (tab switch / new / popup adoption / a
 // read's borrow) re-arms the new working tab. A no-op unless armed, so a plain
 // navigation pays nothing.
-async function rearmMonitors(tabId) {
-  // `&& monitorPolicy.X`: re-injecting a MAIN-world hook is the same effect
-  // `console start` / `network start` are gated on (`eval`), so a deny that
-  // landed after arming must stop the re-arm too — exactly as headless
-  // `ensure_monitor_hooks` re-checks the gate. The armed flag is left intact.
-  if (monitoringState.console && monitorPolicy.console) {
-    try {
-      await injectMonitor(tabId, CONSOLE_MONITOR);
-    } catch {}
-  }
-  if (monitoringState.network && monitorPolicy.network) {
-    try {
-      await injectMonitor(tabId, NETWORK_MONITOR);
-    } catch {}
-  }
+async function rearmNetworkMonitor(tabId) {
+  if (monitoringState.network && mayMonitor) await injectNetworkMonitor(tabId).catch(() => {});
 }
 
-// MAIN world because the hooks must see the PAGE's own `console`/`fetch`, and
-// `frameIds: [0]` because only the main frame's buffer is ever read.
-async function injectMonitor(tabId, file) {
+// MAIN world because the hook must see the PAGE's own `fetch`, and `frameIds: [0]`
+// because only the main frame's buffer is ever read.
+async function injectNetworkMonitor(tabId) {
   await inject({
     target: { tabId, frameIds: [0] },
     world: "MAIN",
-    files: [file],
+    files: [NETWORK_MONITOR],
   });
 }
+
 // ── Cookies ────────────────────────────────────────────────────────────────
 
 async function handleCookieList(url) {
@@ -250,146 +231,74 @@ function chromeSameSite(wire) {
   return wire === "none" ? "no_restriction" : wire || "unspecified";
 }
 
-// ── Console / network log ──────────────────────────────────────────────────
+// ── Console ────────────────────────────────────────────────────────────────
 
-async function handleConsoleStart() {
-  const tab = await resolveActiveTab();
-  if (!tab) return { type: "CommandResult", success: false, error: noPageErr() };
+// What the page's console holds: enabling a domain makes Chrome tell a session
+// everything it has recorded of the document.
+async function handleConsoleRead(since) {
+  const tab = await resolveTabForRead();
+  if (!tab) return topErr(noPageErr());
+  const kinds = new Set(["Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Runtime.exceptionRevoked", "Log.entryAdded"]);
+  const events = [];
+  const onEvent = (source, method, params) => {
+    if (source.tabId !== tab.id || source.sessionId || !kinds.has(method)) return;
+    const time = params.timestamp ?? params.entry?.timestamp ?? Infinity;
+    if (time >= (since ?? 0)) events.push({ method, params });
+  };
   try {
-    await injectMonitor(tab.id, CONSOLE_MONITOR);
-    monitoringState.console = true;
-    saveMonitoringState();
-    return { type: "CommandResult", success: true };
+    await withCdp(tab.id, async (tid) => {
+      chrome.debugger.onEvent.addListener(onEvent);
+      try {
+        await cdpReemitContexts(tid);
+        await cdpSend(tid, "Log.enable");
+        await cdpSend(tid, "Log.disable");
+      } finally {
+        chrome.debugger.onEvent.removeListener(onEvent);
+      }
+      const values = events.flatMap(({ params }) => params.args ?? params.exceptionDetails?.exception ?? []);
+      await Promise.all(values.map((value) => describeValue(tid, value)));
+    });
+    return { type: "ConsoleEvents", events };
   } catch (e) {
-    return { type: "CommandResult", success: false, error: exceptionErr(e) };
+    return topErr(exceptionErr(e));
   }
 }
 
-async function handleConsoleRead(since) {
-  // Reading before `console start` would return an empty buffer (success) —
-  // indistinguishable from "the page logged nothing" — so an agent could
-  // conclude there were no messages when the monitor was simply never armed.
-  // Fail loud, matching headless do_console_read, and before resolving the tab
-  // so a read refused for the agent's own state borrows nothing.
-  if (!monitoringState.console) {
-    return topErr(
-      err("InvalidArgument", "console monitoring is not active — start the console monitor first"),
-    );
-  }
-  const tab = await resolveTabForRead();
-  if (!tab) return topErr(noPageErr());
-  try {
-    const r = await inject({
-      target: { tabId: tab.id, frameIds: [0] },
-      world: "MAIN",
-      args: [since || 0, ["log", "warn", "error", "info", "debug"], ["console", "exception", "rejection"]],
-      // Filter by `timestamp >= since` (the incremental cursor) AND sanitize to
-      // the same shape headless returns: drop any entry whose `level` is not a
-      // known ConsoleLevel or whose `source` is not a known ConsoleSource (the
-      // MAIN-world buffer is page-reachable and only best-effort), and coerce
-      // `message` to a string — so the CLI deserializes an identical
-      // `Vec<ConsoleEntry>` in both modes and a tampered entry can't break the
-      // read or leak a wire shape headless would never emit. `truncated` is the
-      // eviction flag (older entries actually dropped), like headless.
-      func: (s, levels, sources) => {
-        // `undefined` (no hook in THIS document — the re-arm was suppressed by
-        // an eval policy deny, headless parity) is distinct from empty.
-        const all = window.__webpilot_console;
-        if (all === undefined) return { missing: true };
-        // The recorder stamps the shape it writes; a document hooked by another
-        // build carries a different one, and its entries would otherwise be
-        // dropped one by one into the empty list a quiet page gives.
-        if (window.__webpilot_console_shape !== 2) return { stale: true };
-        return {
-          entries: all
-            .filter((e) => e && levels.includes(e.level) && sources.includes(e.source) && e.timestamp >= s)
-            .map((e) => ({
-              source: e.source,
-              level: e.level,
-              message: typeof e.message === "string" ? e.message : "",
-              // Coerce to 0 anything the CLI's `u64` can't carry — not just a
-              // non-number but a NON-INTEGER or negative one (a page-reachable
-              // buffer can hold `1.5` / `-1` / `NaN`). Headless does exactly this
-              // via `as_u64().unwrap_or(0)`, which yields `None` (→ 0) for a
-              // fractional/negative value; a bare `typeof === "number"` check
-              // would forward `1.5`, failing the CLI's whole-response decode as a
-              // misleading ConnectionLost where headless keeps the entry.
-              timestamp: Number.isInteger(e.timestamp) && e.timestamp >= 0 ? e.timestamp : 0,
-            })),
-          // Driven by the eviction flag, not `length >= cap` (headless parity):
-          // a buffer at exactly the cap with nothing dropped isn't truncated.
-          truncated: window.__webpilot_console_dropped === true,
-          // Whether the recorder was in place before this document's first script.
-          // Browser mode injects at navigation settle, so this is false here and
-          // the read says so rather than letting an empty buffer read as a quiet
-          // page — the same field headless answers true for a document it drove.
-          covers_load: window.__webpilot_console_from_start === true,
-        };
-      },
-    });
-    const out = r?.[0]?.result || { entries: [], truncated: false, covers_load: false };
-    if (out.missing) {
-      return topErr(err(
-        "InvalidArgument",
-        "the console monitor is not installed in this document — an `eval` policy deny stops it being installed in a new document; check `webpilot policy list`, then start the console monitor",
-      ));
-    }
-    if (out.stale) {
-      return topErr(err(
-        "InvalidArgument",
-        "this document's console entries were not written by this build's recorder — reload the page (or navigate) so it carries a current one, then start the console monitor",
-      ));
-    }
-    return {
-      type: "ConsoleEntries",
-      entries: out.entries,
-      truncated: out.truncated,
-      covers_load: out.covers_load === true,
-    };
-  } catch (e) {
-    // A scripting failure means we could not read the buffer — surface it
-    // typed instead of reporting an empty (but successful) read, which would
-    // hide the failure exactly as headless never does (it propagates).
-    return topErr(exceptionErr(e));
-  }
+// Make the description of a plain object or an array its content, unless telling it
+// would run code of the page.
+async function describeValue(tid, value) {
+  const plain = value.subtype ? value.subtype === "array" : value.type === "object";
+  if (!plain || !value.objectId) return;
+  const answer = await cdpSend(tid, "Runtime.callFunctionOn", {
+    objectId: value.objectId,
+    functionDeclaration: "function () { return JSON.stringify(this).slice(0, 4000) }",
+    returnByValue: true,
+    throwOnSideEffect: true,
+  }).catch(() => null);
+  if (typeof answer?.result?.value === "string") value.description = answer.result.value;
 }
 
 async function handleConsoleClear() {
   const tab = await resolveActiveTab();
   if (!tab) return topErr(noPageErr());
   try {
-    // Sentinel-preserving (headless parity): an unconditional `= []` would
-    // CREATE the buffer in a document whose hook was never installed (an
-    // `eval` deny suppressed the re-arm), and the read's hook-absent guard —
-    // which keys on `undefined` — would then report an empty success while
-    // the monitor is in fact off.
-    const [hit] = await inject({
-      target: { tabId: tab.id, frameIds: [0] },
-      world: "MAIN",
-      func: () => {
-        if (window.__webpilot_console === undefined) return false;
-        window.__webpilot_console = [];
-        window.__webpilot_console_dropped = false;
-        return true;
-      },
+    await withCdp(tab.id, async (tid) => {
+      await cdpSend(tid, "Runtime.discardConsoleEntries");
+      await cdpSend(tid, "Log.clear");
     });
-    if (hit?.result !== true) {
-      return topErr(err(
-        "InvalidArgument",
-        "the console monitor is not installed in this document — an `eval` policy deny stops it being installed in a new document; check `webpilot policy list`, then start the console monitor",
-      ));
-    }
     return { type: "CommandResult", success: true };
   } catch (e) {
     return topErr(exceptionErr(e));
   }
 }
 
+// ── Network log ────────────────────────────────────────────────────────────
+
 async function handleNetworkStart() {
   const tab = await resolveActiveTab();
   if (!tab) return { type: "CommandResult", success: false, error: noPageErr() };
   try {
-    await injectMonitor(tab.id, NETWORK_MONITOR);
+    await injectNetworkMonitor(tab.id);
     monitoringState.network = true;
     saveMonitoringState();
     return { type: "CommandResult", success: true };
@@ -399,8 +308,9 @@ async function handleNetworkStart() {
 }
 
 async function handleNetworkRead(since) {
-  // See handleConsoleRead: an empty read before `network start` would read as
-  // "no requests" rather than "monitor not armed". Fail loud, before borrowing.
+  // An empty read before `network start` would read as "the page requested nothing"
+  // rather than "nothing was watching". Fail loud, and before resolving the tab, so a
+  // read refused for the agent's own state borrows nothing.
   if (!monitoringState.network) {
     return topErr(
       err("InvalidArgument", "network monitoring is not active — start the network monitor first"),
@@ -421,12 +331,13 @@ async function handleNetworkRead(since) {
       // value would otherwise pass and fail the CLI's `Option<u32>` decode as a
       // misleading ConnectionLost, where headless's per-entry `.ok()` just drops it.
       func: (s) => {
-        // `undefined` (no hook in THIS document) is distinct from empty —
-        // headless parity, see handleConsoleRead.
+        // `undefined` (no hook in THIS document — the re-arm was suppressed by an
+        // eval policy deny) is distinct from empty.
         const all = window.__webpilot_network;
         if (all === undefined) return { missing: true };
-        // See handleConsoleRead — a recorder from another build is named, not
-        // inferred from the entries it left.
+        // The recorder stamps the shape it writes; a document hooked by another
+        // build carries a different one, and its entries would otherwise be dropped
+        // one by one into the empty list a quiet page gives.
         if (window.__webpilot_network_shape !== 2) return { stale: true };
         const readable = (e) =>
           e &&
@@ -450,8 +361,8 @@ async function handleNetworkRead(since) {
           entries: all.filter(readable),
           // The eviction flag, not `length >= cap` (headless parity).
           truncated: window.__webpilot_network_dropped === true,
-          // See the console read: browser mode injects at navigation settle, so no
-          // request the document made before then is in this buffer.
+          // Browser mode injects at navigation settle, so no request the document made
+          // before then is in this buffer, and the read says so.
           covers_load: window.__webpilot_network_from_start === true,
         };
       },
@@ -485,7 +396,10 @@ async function handleNetworkClear() {
   const tab = await resolveActiveTab();
   if (!tab) return topErr(noPageErr());
   try {
-    // Sentinel-preserving — see handleConsoleClear.
+    // Sentinel-preserving (headless parity): an unconditional `= []` would CREATE
+    // the buffer in a document whose hook was never installed, and the read's
+    // hook-absent guard — which keys on `undefined` — would then report an empty
+    // success while the monitor is in fact off.
     const [hit] = await inject({
       target: { tabId: tab.id, frameIds: [0] },
       world: "MAIN",
@@ -795,4 +709,4 @@ async function takeDialogs(tabId) {
   return taken.splice(0);
 }
 
-export { handleConsoleClear, handleConsoleRead, handleConsoleStart, handleCookieDelete, handleCookieList, handleCookieSet, handleNetworkClear, handleNetworkRead, handleNetworkStart, handleSessionExport, handleSessionImport, rearmMonitors, setMonitorPolicy, takeDialogs };
+export { handleConsoleClear, handleConsoleRead, handleCookieDelete, handleCookieList, handleCookieSet, handleNetworkClear, handleNetworkRead, handleNetworkStart, handleSessionExport, handleSessionImport, rearmNetworkMonitor, setMayMonitor, takeDialogs };
