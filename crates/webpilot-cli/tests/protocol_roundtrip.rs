@@ -21,6 +21,8 @@ where
 fn action_click_round_trips() {
     let a = Action::Click {
         target: Target::Element(7),
+        double: false,
+        right: false,
         modifiers: Default::default(),
     };
     let v = serde_json::to_value(&a).unwrap();
@@ -160,6 +162,8 @@ fn command_policy_key_gates_by_effect() {
             snapshot_id: None,
             action: Action::Click {
                 target: Target::Element(1),
+                double: false,
+                right: false,
                 modifiers: Default::default()
             },
             capture: false,
@@ -369,6 +373,8 @@ fn every_command_round_trips_with_a_stable_wire_shape_and_gate() {
             snapshot_id: None,
             action: Action::Click {
                 target: Target::Element(1),
+                double: false,
+                right: false,
                 modifiers: Modifiers::default(),
             },
             capture: false,
@@ -513,6 +519,7 @@ fn response_action_carries_typed_error() {
             url_changed: None,
             new_tab: None,
             capture_error: None,
+            asks_for_file: false,
             downloads: Vec::new(),
             dialogs: Vec::new(),
         },
@@ -589,6 +596,8 @@ fn action_kind_matches_action_wire_tag() {
         (
             Action::Click {
                 target: Target::Element(1),
+                double: false,
+                right: false,
                 modifiers: Default::default(),
             },
             ActionKind::Click,
@@ -651,8 +660,8 @@ fn action_kind_matches_action_wire_tag() {
         ),
         (
             Action::Upload {
-                index: Some(1),
-                path: "/tmp/x".into(),
+                paths: vec!["/tmp/x".into()],
+                to: Some(1),
             },
             ActionKind::Upload,
             "upload",

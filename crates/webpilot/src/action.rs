@@ -80,6 +80,14 @@ pub enum Action {
         /// An element's number, or a point of the viewport in CSS pixels.
         #[arg(value_name = "INDEX|X,Y")]
         target: Target,
+        /// Press twice, which opens a file or a row where one press selects it.
+        #[arg(long)]
+        #[serde(default)]
+        double: bool,
+        /// Press the right button, which opens the page's own context menu.
+        #[arg(long, conflicts_with = "double")]
+        #[serde(default)]
+        right: bool,
         #[command(flatten)]
         #[serde(default)]
         modifiers: Modifiers,
@@ -157,13 +165,15 @@ pub enum Action {
         option: String,
     },
 
-    /// Attach a file to a file input.
-    #[command(allow_missing_positional = true)]
+    /// Give the page files.
     Upload {
-        /// The input's number. Not needed when the page has one.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<std::path::PathBuf>,
+        /// The file input, or the control that asks for a file when it is clicked. Not
+        /// needed when the page has one file input.
+        #[arg(long, value_name = "INDEX")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        index: Option<ElementIndex>,
-        path: std::path::PathBuf,
+        to: Option<ElementIndex>,
     },
 
     /// Drag from one element or point of the page to another.
@@ -253,6 +263,19 @@ impl Action {
         ) {
             return invalid("clear replaces the value of an element; name it by its index".into());
         }
+        if matches!(
+            self,
+            Self::Click {
+                double: true,
+                right: true,
+                ..
+            }
+        ) {
+            return invalid("a click is double or right, not both".into());
+        }
+        if matches!(self, Self::Upload { paths, .. } if paths.is_empty()) {
+            return invalid("an upload needs a file".into());
+        }
         match (self.elements().next(), snapshot_id) {
             (Some(_), None | Some("")) => invalid(
                 "an action on an element needs the snapshot_id its index came from (--snapshot-id ID)"
@@ -274,7 +297,7 @@ impl Action {
             Self::Click { target, .. } | Self::Hover { target } => [target.index(), None],
             Self::Scroll { over, .. } => [over.and_then(Target::index), None],
             Self::Drag { source, target, .. } => [source.index(), target.index()],
-            Self::Upload { index, .. } => [index, None],
+            Self::Upload { to, .. } => [to, None],
             Self::Type { target, .. } => match target {
                 TextTarget::Element(index) => [Some(index), None],
                 TextTarget::Focus => [None, None],
@@ -336,6 +359,8 @@ mod tests {
     fn action_serializes_with_kind_tag() {
         let a = Action::Click {
             target: Target::Element(3),
+            double: false,
+            right: false,
             modifiers: Default::default(),
         };
         let v = serde_json::to_value(&a).unwrap();
@@ -369,6 +394,8 @@ mod tests {
     fn a_snapshot_goes_with_an_element_and_only_with_one() {
         let click = |target| Action::Click {
             target,
+            double: false,
+            right: false,
             modifiers: Default::default(),
         };
         let (element, point) = (

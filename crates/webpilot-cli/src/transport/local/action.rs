@@ -6,12 +6,15 @@
 
 use anyhow::Result;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use webpilot::protocol::ResponseData;
 use webpilot::types::Download;
 use webpilot::{Action, ScrollDir, Target, TextTarget, WebPilotError};
 
 use super::LocalTransport;
+use super::frames::Host;
 use super::page::PageRead;
+use crate::cdp::CdpSession;
 
 /// History traversal direction — typed so the probe and the page expression
 /// derive from one discriminant instead of string inspection.
@@ -39,6 +42,58 @@ pub(super) fn main_frame_navigated(ev: &Value) -> Option<&Value> {
     }
     let frame = ev.pointer("/params/frame")?;
     frame.get("parentId").is_none().then_some(frame)
+}
+
+/// What a click presses, as CDP takes it.
+#[derive(Clone, Copy)]
+struct Press {
+    button: &'static str,
+    times: u32,
+    modifiers: u32,
+}
+
+impl Press {
+    const PLAIN: Self = Self {
+        button: "left",
+        times: 1,
+        modifiers: 0,
+    };
+}
+
+/// What a press made of the page, as the bridge's `finishPress` tells it.
+#[derive(Default, serde::Deserialize)]
+struct Made {
+    /// A new TOP document loads.
+    navigates: bool,
+    /// A new document loads in the frame that was acted in: the only sign of it, since
+    /// the page's URL does not show it.
+    frame_navigates: bool,
+    /// A document loads in a context the frame cannot name.
+    #[serde(default)]
+    opens_context: bool,
+    /// The name that context was asked for by.
+    #[serde(default)]
+    target_name: Option<String>,
+    /// A download begins, which loads no document: Chrome will announce it.
+    #[serde(default)]
+    downloads: bool,
+}
+
+/// How long after a click Chrome lets a page open a file dialog.
+const ACTIVATION: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Keep the file dialogs that the documents of `session` open off the screen, where
+/// nobody answers them: each is announced, and with `cancel` also closed.
+async fn intercept_file_dialogs(session: &CdpSession, cancel: bool) -> Result<()> {
+    let params = json!({ "enabled": true, "cancel": cancel });
+    session
+        .send("Page.setInterceptFileChooserDialog", Some(params))
+        .await?;
+    Ok(())
+}
+
+fn opens_file_dialog(event: &Value) -> bool {
+    event["method"] == "Page.fileChooserOpened"
 }
 
 /// CDP modifier bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8).
@@ -283,15 +338,8 @@ impl LocalTransport {
                 let downloads = self.downloads_from(&mut download_events, false).await;
                 return Ok(self.settled_action_result(capture, None, downloads).await);
             }
-            Action::Upload { index, path } => {
-                // Upload resolves the index in the ACTIVE
-                // frame's bridge world and sets the file on a frame-independent CDP
-                // objectId (`DOM.setFileInputFiles`), with no viewport coordinate
-                // or main-document lookup — so it works on a file input inside a
-                // switched iframe, and gating it would be a constraint the
-                // mechanism doesn't need.
-                let path = path.clone();
-                self.do_upload(*index, &path, snapshot_id).await?;
+            Action::Upload { paths, to } => {
+                self.do_upload(*to, paths, snapshot_id).await?;
                 let downloads = self.downloads_from(&mut download_events, false).await;
                 return Ok(self.settled_action_result(capture, None, downloads).await);
             }
@@ -305,6 +353,21 @@ impl LocalTransport {
         // the browser registers after the action's round-trip is reported by
         // the next capture.
         let url_before = self.bound_target_url().await;
+        let goes_into = match &action {
+            Action::KeyPress { .. }
+            | Action::Type {
+                target: TextTarget::Focus,
+                ..
+            } => self.pressed_frame(None).await,
+            Action::Click {
+                target: Target::Point { x, y },
+                ..
+            } => self.pressed_frame(Some((*x, *y))).await,
+            _ => self.scoped_frame().await,
+        };
+        if goes_into != self.main_frame_id {
+            *self.active_frame_id.lock().await = Some(goes_into.clone());
+        }
         // Snapshot the switched iframe's bridge context before the action: a click
         // that navigates that iframe replaces its document (a new execution
         // context), and a context id different from this one is how the settle
@@ -317,106 +380,76 @@ impl LocalTransport {
         let mut target_events = self.browser.subscribe_events();
         let mut page_events = self.page.subscribe_events();
         let mut frame_events = self.page.subscribe_events();
+        // A key goes to whatever has the focus, also where no bridge runs.
+        let host = match &action {
+            Action::KeyPress { .. } if goes_into == self.main_frame_id => Host::Page,
+            _ => self.bridge_context_of(&goes_into).await?.host,
+        };
+        let session = self.require_host_session(&host).await?;
+        let mut file_dialogs = session.subscribe_events();
+        intercept_file_dialogs(&session, true).await?;
 
-        // `key_press` dispatches a native CDP key event (real Tab/Backspace/
-        // arrow/text behaviour), but still flows through the navigation +
-        // popup detection below because Enter can submit a form. Every other
-        // page-mutating action runs in the page via the bridge.
-        let (nav_hint, frame_navigates, download_hint, opens_context, named_frame) = match &action {
-            Action::KeyPress { key, modifiers } => {
-                self.do_key_press(key, modifiers)
-                    .await
-                    .map_err(|error| super::unconfirmed_effect(error, "key_press"))?;
-                // Enter can submit a form, and that navigation is QUEUED (HTML
-                // spec) — its start event may land after the key-dispatch response,
-                // so the buffered drain alone can miss it and `--capture` would
-                // snapshot the pre-submit page. Hint `nav` conservatively for Enter
-                // so the settle waits (PROBE-bound) for the commit, exactly as a
-                // link click's `navigates` hint does. A non-submitting Enter just
-                // pays that short probe. Other keys never navigate.
-                (key == "Enter", false, false, false, None)
+        let made = match &action {
+            Action::KeyPress { key, modifiers } => self
+                .watched(&goes_into, self.do_key_press(key, modifiers))
+                .await
+                .map_err(|error| super::unconfirmed_effect(error, "key_press"))?,
+            Action::Click {
+                target,
+                double,
+                right,
+                modifiers,
+            } => {
+                let press = Press {
+                    button: if *right { "right" } else { "left" },
+                    times: if *double { 2 } else { 1 },
+                    modifiers: modifier_mask(modifiers),
+                };
+                match target {
+                    Target::Element(index) => self.do_click(*index, press, snapshot_id).await?,
+                    Target::Point { .. } => {
+                        let point = self.page_point(*target, None, false).await?;
+                        self.watched(&goes_into, self.press(point, press)).await?
+                    }
+                }
+            }
+            Action::Type {
+                target: TextTarget::Focus,
+                text,
+                ..
+            } => self.type_into_focus(&goes_into, text).await?,
+            Action::Type {
+                target: TextTarget::Element(index),
+                text,
+                clear,
+            } => {
+                self.do_type(*index, text, *clear, snapshot_id).await?;
+                Made::default()
             }
             _ => {
-                let action_json = serde_json::to_value(&action)?;
-                // Without a context to act in nothing was sent, so the outcome is known.
-                self.bridge_context_id().await?;
-                let raw = if let Action::Click { target, modifiers } = &action {
-                    match target {
-                        Target::Element(index) => {
-                            self.do_click(*index, modifiers, snapshot_id).await?
-                        }
-                        Target::Point { .. } => self.click_point(*target, modifiers).await?,
-                    }
-                } else if let Action::Type {
-                    target,
-                    text,
-                    clear,
-                } = &action
-                {
-                    match target {
-                        TextTarget::Element(index) => {
-                            self.do_type(*index, text, *clear, snapshot_id).await?
-                        }
-                        TextTarget::Focus => self.type_into_focus(text).await?,
-                    }
-                } else {
-                    self
-                    .invoke_bridge(&json!({"type": "executeAction", "action": action_json, "snapshot_id": snapshot_id}))
-                    .await.map_err(|error| super::unconfirmed_effect(error, action.kind().to_string()))?
-                };
-                let resp = Self::parse_bridge_response(raw)?;
-                // `navigates`: a click that will load a new TOP document (drives
-                // `url_changed` + the main settle). `frame_navigates`: the same for
-                // the CURRENT frame — the only signal for an iframe-internal nav
-                // under a switched frame, which the top URL never reflects.
-                let navigates = resp
-                    .get("navigates")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let frame_navigates = resp
-                    .get("frame_navigates")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                // The Navigation API told the bridge this click began a download.
-                // Chrome will announce it, so the drain below waits for it — a
-                // download loads no document, so nothing else in the settle would.
-                let downloads = resp
-                    .get("downloads")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                // The click loads a document in a context this page cannot name.
-                // It settles nothing here, but it decides whether a missing popup
-                // below means "the tab became a download".
-                let opens_context = resp
-                    .get("opens_context")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                // A target NAME the clicking frame could not resolve. The frame
-                // tree is the authority on browsing-context names, so a match
-                // there means the click loads an EXISTING frame of this page
-                // rather than opening a context.
-                let named_frame = match resp.get("target_name").and_then(Value::as_str) {
-                    Some(name) => self.frame_named(name).await,
-                    None => None,
-                };
-                // A name reaches here only alongside the bridge's own
-                // new-context verdict, so resolving it is the one thing that can
-                // withdraw that verdict.
-                let opens_context = opens_context && named_frame.is_none();
-                (
-                    navigates,
-                    frame_navigates,
-                    downloads,
-                    opens_context,
-                    named_frame,
-                )
+                let request = json!({
+                    "type": "executeAction", "action": action, "snapshot_id": snapshot_id,
+                });
+                let answer = self
+                    .invoke_bridge(&request)
+                    .await
+                    .map_err(|error| super::unconfirmed_effect(error, action.kind().to_string()))?;
+                Self::parse_bridge_response(answer)?;
+                Made::default()
             }
         };
+        // The frame tree is the authority on browsing-context names, so a match there
+        // means that an EXISTING frame of this page loads rather than a new context.
+        let named_frame = match &made.target_name {
+            Some(name) => self.frame_named(name).await,
+            None => None,
+        };
+        let opens_context = made.opens_context && named_frame.is_none();
 
         // Sample the acted-on page before any pin move, so `url_changed`
         // reports this tab's navigation, never the popup's URL.
         let landed = self
-            .settled_action_url(&mut page_events, &url_before, nav_hint)
+            .settled_action_url(&mut page_events, &url_before, made.navigates)
             .await;
         let url_changed = (!landed.is_empty() && landed != url_before).then_some(landed);
 
@@ -450,7 +483,7 @@ impl LocalTransport {
             // top-only pushState with no switched frame lands here; await_live is a
             // no-op when the document didn't actually change.)
             self.await_live_bridge_context().await;
-        } else if has_active_frame && frame_navigates {
+        } else if has_active_frame && made.frame_navigates {
             // A click inside the switched iframe that navigated THAT iframe built a
             // new document in it without touching the top URL — invisible to the
             // main settle. Wait for the active frame's bridge context to name the
@@ -496,7 +529,7 @@ impl LocalTransport {
             &mut download_events,
             &self.downloads_dir(),
             &acted_on,
-            download_hint || vanished_context,
+            made.downloads || vanished_context,
         )
         .await;
         let downloads = self.credit_downloads(sweep, acted_on_frames).await;
@@ -520,6 +553,13 @@ impl LocalTransport {
         } else {
             (None, None)
         };
+        let asks_for_file = loop {
+            match file_dialogs.try_recv() {
+                Ok(event) if opens_file_dialog(&event) => break true,
+                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break false,
+            }
+        };
 
         Ok(ResponseData::Action {
             success: true,
@@ -529,6 +569,7 @@ impl LocalTransport {
             url_changed,
             new_tab,
             capture_error,
+            asks_for_file,
             downloads,
             dialogs: self.take_dialogs().await,
         })
@@ -574,6 +615,7 @@ impl LocalTransport {
             url_changed,
             new_tab: None,
             capture_error,
+            asks_for_file: false,
             downloads,
             dialogs: self.take_dialogs().await,
         }
@@ -603,7 +645,7 @@ impl LocalTransport {
         text: &str,
         clear: bool,
         snapshot_id: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<()> {
         let ready = self
             .invoke_bridge(&json!({
                 "type": "prepareType", "index": index, "text": text, "clear": clear,
@@ -611,19 +653,19 @@ impl LocalTransport {
             }))
             .await
             .map_err(|error| super::unconfirmed_effect(error, "type"))?;
-        let prepared = Self::parse_bridge_response(ready.clone())?;
+        let prepared = Self::parse_bridge_response(ready)?;
         if let Some(text) = prepared.get("insert").and_then(Value::as_str) {
             self.page
                 .send("Input.insertText", Some(json!({ "text": text })))
                 .await
                 .map_err(|error| super::unconfirmed_effect(error, "type"))?;
         }
-        Ok(ready)
+        Ok(())
     }
 
     /// Type key by key into whatever has the focus: an application that draws its own
     /// fields follows keys, not inserted text.
-    async fn type_into_focus(&self, text: &str) -> Result<Value> {
+    async fn type_into_focus(&self, frame: &str, text: &str) -> Result<Made> {
         // The page knows what has the focus, also when that is inside an iframe.
         let request = json!({ "type": "focusTakesText" });
         let limit = webpilot::settings::timeouts().cdp_send;
@@ -631,129 +673,117 @@ impl LocalTransport {
             self.invoke_bridge_in(&self.main_frame_id, &request, limit)
                 .await?,
         )?;
-        for c in text.chars() {
-            let key = match c {
-                '\n' => "Enter".to_owned(),
-                '\t' => "Tab".to_owned(),
-                c => c.to_string(),
-            };
-            self.do_key_press(&key, &webpilot::action::Modifiers::default())
-                .await
-                .map_err(|error| super::unconfirmed_effect(error, "type"))?;
-        }
-        Ok(json!({ "success": true, "navigates": text.contains('\n') }))
+        let typed = async {
+            for c in text.chars() {
+                let key = match c {
+                    '\n' => "Enter".to_owned(),
+                    '\t' => "Tab".to_owned(),
+                    c => c.to_string(),
+                };
+                self.do_key_press(&key, &webpilot::action::Modifiers::default())
+                    .await?;
+            }
+            Ok(())
+        };
+        self.watched(frame, typed)
+            .await
+            .map_err(|error| super::unconfirmed_effect(error, "type").into())
     }
 
-    async fn do_click(
-        &self,
-        index: u32,
-        modifiers: &webpilot::action::Modifiers,
-        snapshot_id: Option<&str>,
-    ) -> Result<Value> {
-        let prepare = |watch: bool| async move {
-            Self::parse_bridge_response(
-                self.invoke_bridge(&json!({
-                    "type": "prepareClick", "index": index, "snapshot_id": snapshot_id, "watch": watch,
-                }))
-                .await?,
-            )
-        };
-        let outcome = async {
-            let limit = webpilot::settings::timeouts().navigation;
-            let deadline = tokio::time::Instant::now() + limit;
-            let mut prep = prepare(false).await?;
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-                let next = prepare(false).await?;
-                let still = next["point"] == prep["point"];
-                prep = next;
-                if still {
-                    break;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(WebPilotError::Timeout {
-                        kind: "click target stability".into(),
-                        elapsed_ms: limit.as_millis() as u64,
-                    }
-                    .into());
-                }
+    async fn do_click(&self, index: u32, press: Press, snapshot_id: Option<&str>) -> Result<Made> {
+        let request = json!({ "type": "prepareClick", "index": index, "snapshot_id": snapshot_id });
+        let request = &request;
+        let prepare =
+            || async move { Self::parse_bridge_response(self.invoke_bridge(request).await?) };
+        let limit = webpilot::settings::timeouts().navigation;
+        let deadline = tokio::time::Instant::now() + limit;
+        let mut prep = prepare().await?;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+            let next = prepare().await?;
+            let still = next["point"] == prep["point"];
+            prep = next;
+            if still {
+                break;
             }
-            let moved = || WebPilotError::InvalidArgument {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(WebPilotError::Timeout {
+                    kind: "click target stability".into(),
+                    elapsed_ms: limit.as_millis() as u64,
+                }
+                .into());
+            }
+        }
+        let placement = self.frame_placement(self.scoped_frame().await).await?;
+        let (point, viewport) = (measured(&prep, "point")?, viewport(&prep)?);
+        let (x, y) = placement.in_host(point, viewport);
+        let (page_x, page_y) = placement.on_page(point, viewport);
+        self.page.send("Input.dispatchMouseEvent", Some(json!({"type":"mouseMoved", "x":page_x, "y":page_y, "modifiers":press.modifiers}))).await?;
+        // Arriving can itself move the target or cover it (a `:hover` rule, a
+        // menu that opens), so the point is read again before the press.
+        if prepare().await?["point"] != prep["point"] {
+            return Err(WebPilotError::InvalidArgument {
                 detail: "Click target moved while the pointer went to it; capture again".into(),
-            };
-            if prepare(true).await?["point"] != prep["point"] {
-                return Err(moved().into());
             }
-            let placement = self.frame_placement(self.scoped_frame().await).await?;
-            let (point, viewport) = (measured(&prep, "point")?, viewport(&prep)?);
-            let (x, y) = placement.in_host(point, viewport);
-            let (page_x, page_y) = placement.on_page(point, viewport);
-            let params = json!({"x":page_x,"y":page_y,"button":"left","clickCount":1,"modifiers":modifier_mask(modifiers)});
-            self.page.send("Input.dispatchMouseEvent", Some(json!({"type":"mouseMoved", "x":page_x, "y":page_y, "modifiers":modifier_mask(modifiers)}))).await?;
-            // Arriving can itself move the target or cover it (a `:hover` rule, a
-            // menu that opens), so the point is read again before the press.
-            if prepare(false).await?["point"] != prep["point"] {
-                return Err(moved().into());
-            }
-            let covered = || WebPilotError::InvalidArgument { detail:"Click target is covered by another frame or page element".into() };
-            let session = self.require_host_session(&placement.host).await?;
-            if super::frames::node_at(&session, x, y).await?["frameId"].as_str() != Some(placement.frame.as_str()) {
+            .into());
+        }
+        let covered = || WebPilotError::InvalidArgument {
+            detail: "Click target is covered by another frame or page element".into(),
+        };
+        let session = self.require_host_session(&placement.host).await?;
+        if super::frames::node_at(&session, x, y).await?["frameId"].as_str()
+            != Some(placement.frame.as_str())
+        {
+            return Err(covered().into());
+        }
+        // Each <iframe> on the way up must be what the point lands on in the
+        // document that holds it, or that document draws over the frame.
+        let (mut outer_x, mut outer_y) = (x, y);
+        for boundary in &placement.boundaries {
+            outer_x += boundary.origin.0;
+            outer_y += boundary.origin.1;
+            let outer = self.require_host_session(&boundary.host).await?;
+            if super::frames::node_at(&outer, outer_x, outer_y).await?["backendNodeId"]
+                != boundary.owner
+            {
                 return Err(covered().into());
             }
-            // Each <iframe> on the way up must be what the point lands on in the
-            // document that holds it, or that document draws over the frame.
-            let (mut outer_x, mut outer_y) = (x, y);
-            for boundary in &placement.boundaries {
-                outer_x += boundary.origin.0;
-                outer_y += boundary.origin.1;
-                let outer = self.require_host_session(&boundary.host).await?;
-                if super::frames::node_at(&outer, outer_x, outer_y).await?["backendNodeId"] != boundary.owner {
-                    return Err(covered().into());
-                }
-            }
-            let pressed = self.page.send("Input.dispatchMouseEvent", Some({let mut p=params.clone();p["type"]=json!("mousePressed");p})).await;
-            let released = self.page.send("Input.dispatchMouseEvent", Some({let mut p=params;p["type"]=json!("mouseReleased");p})).await;
-            pressed.map_err(|error| super::unconfirmed_effect(error, "click"))?;
-            released.map_err(|error| super::unconfirmed_effect(error, "click"))?;
-            if let Ok(effects) = self.invoke_bridge(&json!({"type":"finishClick"})).await {
-                let cancelled = effects["click_cancelled"] == true;
-                for key in ["navigates", "frame_navigates"] {
-                    prep[key] = json!((!cancelled && prep[key] == true) || effects[key] == true);
-                }
-                if cancelled { prep["opens_context"] = json!(false); prep["target_name"] = Value::Null; }
-                prep["downloads"] = effects["downloads"].clone();
-            }
-            Ok(prep)
-        }.await;
-        let _ = self.invoke_bridge(&json!({"type":"clearPointer"})).await;
-        outcome
+        }
+        self.watched(
+            &self.scoped_frame().await,
+            self.press((page_x, page_y), press),
+        )
+        .await
     }
 
+    /// Give `paths` to a file input, or to the page when another control asks for them.
     async fn do_upload(
         &self,
-        index: Option<u32>,
-        path: &std::path::Path,
+        to: Option<u32>,
+        paths: &[std::path::PathBuf],
         snapshot_id: Option<&str>,
     ) -> Result<()> {
-        // File inputs cannot be filled by page JS, so CDP must set the file by
+        // File inputs cannot be filled by page JS, so CDP must set the files by
         // node — and the node has to be the EXACT element the index addressed.
         // The bridge stashes that snapshot element by object identity (a stale
-        // index is typed StaleSnapshot here, a non-file element a typed
-        // InvalidArgument); we then resolve the stored reference to a CDP
-        // objectId and set the file on THAT object. There is no marker attribute
-        // and no document-order re-query, so a page can neither observe nor
+        // index is typed StaleSnapshot here); we then resolve the stored reference
+        // to a CDP objectId and set the files on THAT object. There is no marker
+        // attribute and no document-order re-query, so a page can neither observe nor
         // redirect the target between resolve and sink, and the direct object
         // reaches a file input inside an open shadow root that a document-root
         // selector never could.
+        let request = json!({
+            "type": "prepareUpload", "index": to, "snapshot_id": snapshot_id, "files": paths.len(),
+        });
         let outcome = async {
-            let prep = self
-                .invoke_bridge(
-                    &json!({"type": "prepareUpload", "index": index, "snapshot_id": snapshot_id}),
-                )
-                .await?;
-            Self::parse_bridge_response(prep)?;
-            self.set_upload_target_file(index.unwrap_or_default(), path)
-                .await
+            let target = Self::parse_bridge_response(self.invoke_bridge(&request).await?)?;
+            match to.filter(|_| target["input"] == false) {
+                Some(control) => self.upload_through(control, paths, snapshot_id).await,
+                None => {
+                    self.set_upload_target_files(to.unwrap_or_default(), paths)
+                        .await
+                }
+            }
         }
         .await;
 
@@ -764,13 +794,64 @@ impl LocalTransport {
         outcome
     }
 
-    /// Set `path` on the file input the bridge stashed as `state.uploadTarget`,
+    /// Click `control`, and answer the file dialog the page opens for it with `paths`.
+    async fn upload_through(
+        &self,
+        control: u32,
+        paths: &[std::path::PathBuf],
+        snapshot_id: Option<&str>,
+    ) -> Result<()> {
+        let host = self.bridge_context_id().await?.host;
+        let session = self.require_host_session(&host).await?;
+        let mut events = session.subscribe_events();
+        intercept_file_dialogs(&session, false).await?;
+        self.do_click(control, Press::PLAIN, snapshot_id).await?;
+        let opened = tokio::time::timeout(ACTIVATION, async {
+            loop {
+                match events.recv().await {
+                    Ok(event) if opens_file_dialog(&event) => break Some(event),
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break None,
+                }
+            }
+        })
+        .await;
+        let refused = |what: &str| WebPilotError::InvalidArgument {
+            detail: format!("[{control}] was clicked, {what}"),
+        };
+        let dialog = opened.ok().flatten().ok_or_else(|| {
+            refused("and the page asked for no file: capture it to see what the click did")
+        })?;
+        let Some(input) = dialog.pointer("/params/backendNodeId") else {
+            return Err(refused(
+                "and the page asked through showOpenFilePicker, which only a person can answer",
+            )
+            .into());
+        };
+        if paths.len() > 1 && dialog.pointer("/params/mode") == Some(&json!("selectSingle")) {
+            return Err(refused("and the page takes one file").into());
+        }
+        session
+            .send(
+                "DOM.setFileInputFiles",
+                Some(json!({ "backendNodeId": input, "files": paths })),
+            )
+            .await
+            .map_err(|error| super::unconfirmed_effect(error, "upload"))?;
+        Ok(())
+    }
+
+    /// Set `paths` on the file input the bridge stashed as `state.uploadTarget`,
     /// resolved to a CDP objectId in the active context — but only while it is
     /// still in the DOM. A detached node keeps a live objectId, so the
     /// `isConnected` recheck (not a null check alone) is what turns a target the
     /// page removed between `prepareUpload` and here into a typed `StaleSnapshot`,
     /// never a silent file-set on an orphaned input.
-    async fn set_upload_target_file(&self, index: u32, path: &std::path::Path) -> Result<()> {
+    async fn set_upload_target_files(
+        &self,
+        index: u32,
+        paths: &[std::path::PathBuf],
+    ) -> Result<()> {
         let (object_id, host) = self
             .eval_object_id(
                 "(()=>{const t=window.__webpilot_state.uploadTarget;return t&&t.isConnected?t:null;})()",
@@ -782,7 +863,7 @@ impl LocalTransport {
         let outcome = session
             .send(
                 "DOM.setFileInputFiles",
-                Some(json!({"objectId": object_id, "files": [path.to_string_lossy()]})),
+                Some(json!({ "objectId": object_id, "files": paths })),
             )
             .await;
         let _ = session
@@ -795,49 +876,46 @@ impl LocalTransport {
         Ok(())
     }
 
-    /// Click whatever the page has at a point. It names no element, so nothing says
-    /// whether the page still has there what the agent saw.
-    async fn click_point(
-        &self,
-        target: Target,
-        modifiers: &webpilot::action::Modifiers,
-    ) -> Result<Value> {
-        let (x, y) = self.page_point(target, None, false).await?;
-        let main = self.main_frame_id.clone();
-        let tell = |kind: &str| {
-            let message = json!({ "type": kind });
-            let main = &main;
-            async move { self.invoke_bridge_in(main, &message, super::PROBE).await }
+    /// Do `press`, a press of a button or a key, and learn from `frame` what it made of
+    /// the page.
+    async fn watched(&self, frame: &str, press: impl Future<Output = Result<()>>) -> Result<Made> {
+        let ask = |kind: &str| {
+            let request = json!({ "type": kind });
+            async move { self.invoke_bridge_in(frame, &request, super::PROBE).await }
         };
-        tell("watchClick").await?;
-        let event = |kind: &str| {
+        let _ = ask("watchPress").await;
+        let pressed = press.await;
+        let made = ask("finishPress").await;
+        pressed?;
+        // A frame that cannot tell is one that is being replaced, or has no bridge.
+        made.and_then(|made| Ok(serde_json::from_value(made)?))
+            .or_else(|_| {
+                Ok(Made {
+                    navigates: frame == self.main_frame_id,
+                    frame_navigates: true,
+                    ..Made::default()
+                })
+            })
+    }
+
+    /// Press and release the button at a point of the page. The release goes out also
+    /// when the press failed: a button left down would turn every later move into a drag.
+    async fn press(&self, (x, y): (f64, f64), press: Press) -> Result<()> {
+        let event = |kind: &str, count: u32| {
             let params = json!({
-                "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1,
-                "modifiers": modifier_mask(modifiers),
+                "type": kind, "x": x, "y": y, "button": press.button, "clickCount": count,
+                "modifiers": press.modifiers,
             });
             self.page.send("Input.dispatchMouseEvent", Some(params))
         };
-        let moved = self
-            .page
-            .send(
-                "Input.dispatchMouseEvent",
-                Some(json!({"type": "mouseMoved", "x": x, "y": y, "modifiers": modifier_mask(modifiers)})),
-            )
-            .await;
-        let clicked = match moved {
-            Ok(_) => {
-                let pressed = event("mousePressed").await;
-                let released = event("mouseReleased").await;
-                pressed
-                    .and(released)
-                    .map_err(|error| super::unconfirmed_effect(error, "click").into())
-            }
-            Err(error) => Err(error),
-        };
-        let effects = tell("finishClick").await;
-        let _ = tell("clearPointer").await;
-        clicked?;
-        Ok(effects.unwrap_or_else(|_| json!({})))
+        for count in 1..=press.times {
+            let pressed = event("mousePressed", count).await;
+            let released = event("mouseReleased", count).await;
+            pressed
+                .and(released)
+                .map_err(|error| super::unconfirmed_effect(error, "click"))?;
+        }
+        Ok(())
     }
 
     /// The point of the page's viewport that a pointer goes to for `target`, scrolled

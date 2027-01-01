@@ -150,6 +150,16 @@ impl Origin {
 /// empty while its document is still to come.
 type Positions = HashMap<i64, Option<String>>;
 
+/// When each iframe in `lines` loads, by its position among the frames of its window.
+fn iframes_in(lines: &[FrameLine]) -> HashMap<i64, Option<Loads>> {
+    lines
+        .iter()
+        .filter_map(|line| line.iframe.as_ref())
+        .filter(|view| view.position >= 0)
+        .map(|view| (view.position, view.loads))
+        .collect()
+}
+
 /// A line still to be put on the page, and the frame it is in.
 struct Pending {
     line: FrameLine,
@@ -270,6 +280,29 @@ impl LocalTransport {
         })
     }
 
+    /// The frame that a key goes into, or a press at `point` of the page: each document
+    /// knows which of its iframes has the focus, or lies there.
+    pub(super) async fn pressed_frame(&self, point: Option<(f64, f64)>) -> String {
+        let mut point = point.map_or(Value::Null, |(x, y)| json!({ "x": x, "y": y }));
+        let mut frame = self.main_frame_id.clone();
+        loop {
+            let request = json!({ "type": "pressedFrame", "point": point });
+            let Ok(mut inner) = self.invoke_bridge_in(&frame, &request, PROBE).await else {
+                return frame;
+            };
+            let Some(position) = inner["position"].as_i64().filter(|at| *at >= 0) else {
+                return frame;
+            };
+            let loads = HashMap::from([(position, None)]);
+            let mut children = self.frame_positions(&frame, &loads, Duration::ZERO).await;
+            let Some(child) = children.remove(&position).flatten() else {
+                return frame;
+            };
+            frame = child;
+            point = inner["point"].take();
+        }
+    }
+
     /// Put `request` to the frame commands act in and, where an iframe stands in its
     /// lines, to that one in turn.
     async fn read_frames(&self, request: &Value) -> Result<Reading> {
@@ -288,7 +321,9 @@ impl LocalTransport {
         } else {
             PROBE
         };
-        let of_root = self.frame_positions(&root, &first.lines, limit).await;
+        let of_root = self
+            .frame_positions(&root, &iframes_in(&first.lines), limit)
+            .await;
         let mut positions = HashMap::from([(root.clone(), of_root)]);
         let mut queue: VecDeque<Pending> = first
             .lines
@@ -343,7 +378,9 @@ impl LocalTransport {
                 .push(json!({ "frame": child, "first": next_index, "next": inner.next_index }));
             next_index = inner.next_index;
             reading.frames.push((origin, inner.page));
-            let of_child = self.frame_positions(&child, &inner.lines, limit).await;
+            let of_child = self
+                .frame_positions(&child, &iframes_in(&inner.lines), limit)
+                .await;
             positions.insert(child.clone(), of_child);
             for line in inner.lines.into_iter().rev() {
                 let frame = child.clone();
@@ -393,7 +430,7 @@ impl LocalTransport {
     }
 
     /// Ask each frame that `holder` embeds which of its window's frames it is, for the
-    /// iframes in `lines`.
+    /// positions in `loads`.
     ///
     /// An iframe starts on an empty document and commits its own a moment later, so a
     /// page read as soon as it has loaded can run ahead of it: one that loads now is
@@ -401,15 +438,9 @@ impl LocalTransport {
     async fn frame_positions(
         &self,
         holder: &str,
-        lines: &[FrameLine],
+        loads: &HashMap<i64, Option<Loads>>,
         limit: Duration,
     ) -> Positions {
-        let loads: HashMap<i64, Option<Loads>> = lines
-            .iter()
-            .filter_map(|line| line.iframe.as_ref())
-            .filter(|view| view.position >= 0)
-            .map(|view| (view.position, view.loads))
-            .collect();
         if loads.is_empty() {
             return Positions::new();
         }

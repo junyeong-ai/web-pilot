@@ -600,9 +600,10 @@ pub struct Observation {
 
 impl Observation {
     pub fn apply(&self, command: &mut std::process::Command, args: &[&str]) {
-        let names_element = args
-            .get(2)
-            .is_some_and(|first| first.parse::<u32>().is_ok());
+        let names_element = args.contains(&"--to")
+            || args
+                .get(2)
+                .is_some_and(|first| first.parse::<u32>().is_ok());
         if args.first() == Some(&"action")
             && names_element
             && !args.contains(&"--snapshot-id")

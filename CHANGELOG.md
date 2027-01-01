@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `find` waits for its match, for up to 5 seconds, and `--row` picks the one in a table
   row or a card: `find --text Refund --row "#1043" --click`. What it refuses says what
   was close.
+- `action click` takes `--double` and `--right`. Chrome's own context menu stays closed.
+- `action upload` takes several files, and with `--to` a button that asks for a file when
+  it is clicked. Pages that make their file input on the click could not be given one. A
+  click that asks for a file says so and opens no system dialog.
 - `capture` shows an open dialog alone when nothing behind it takes a press, and names
   an icon that has only a tooltip.
 
@@ -22,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scripts were often read before they had their content.
 - `console read` shows what Chrome recorded since the page loaded, files that did not
   load included, with the line each message comes from and the content of an object.
+- `action upload INDEX PATH` is `action upload PATH... --to INDEX`, and the MCP
+  `browser_upload` takes `paths` and `to`.
 
 ### Removed
 
@@ -30,9 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pressing a button or Enter in a form that loads no page returned after 2 seconds, as
+  in most web applications. It returns at once.
+- A page that a script submits or leaves at once after a click is reported as
+  `URL changed`.
 - Frames inside a frame are read right after the page loads.
 - In the user's Chrome, the fields of an iframe without an address of its own, such as a
   text editor, can be filled, and in both modes `frame` enters it.
+- After Enter or a click at a point that loads a page inside an iframe, `--capture` shows
+  the page that came instead of the one before.
 
 ## [0.18.0] - 2027-01-01
 

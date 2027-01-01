@@ -40,8 +40,10 @@ pub struct ActionArgs {
 
 pub async fn run<T: Transport>(transport: &mut T, mut args: ActionArgs) -> Result<CommandOutput> {
     args.action.validate(args.snapshot_id.as_deref())?;
-    if let Action::Upload { path, .. } = &mut args.action {
-        *path = readable_file(path)?;
+    if let Action::Upload { paths, .. } = &mut args.action {
+        for path in paths {
+            *path = readable_file(path)?;
+        }
     }
     let effect = Effect::of(
         transport,
@@ -96,6 +98,7 @@ pub(super) struct Effect {
     url_changed: Option<String>,
     new_tab: Option<TabInfo>,
     capture_error: Option<String>,
+    asks_for_file: bool,
     downloads: Vec<Download>,
     dialogs: Vec<Dialog>,
 }
@@ -112,6 +115,7 @@ impl Effect {
                 url_changed,
                 new_tab,
                 capture_error,
+                asks_for_file,
                 downloads,
                 dialogs,
             } => lift_error(
@@ -123,6 +127,7 @@ impl Effect {
                     url_changed,
                     new_tab,
                     capture_error,
+                    asks_for_file,
                     downloads,
                     dialogs,
                 },
@@ -156,6 +161,9 @@ impl Effect {
         if let Some(error) = &self.capture_error {
             put("capture_error", json!(error));
         }
+        if self.asks_for_file {
+            put("asks_for_file", json!(true));
+        }
         if !self.downloads.is_empty() {
             put("downloads", json!(self.downloads));
         }
@@ -178,6 +186,11 @@ impl Effect {
             lines.push(format!(
                 "Capture failed (the action itself succeeded): {error} — capture the page again instead of repeating the action"
             ));
+        }
+        if self.asks_for_file {
+            lines.push(
+                "The page asked for a file and got none: upload it to the control that asks".into(),
+            );
         }
         lines.extend(self.downloads.iter().map(Download::to_line));
         lines.extend(self.dialogs.iter().map(Dialog::to_line));

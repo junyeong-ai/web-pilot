@@ -1226,6 +1226,8 @@ fn build_tool_specs() -> Value {
                 "type": "object",
                 "properties": {
                     "target": target("What to click"),
+                    "double": { "type": "boolean", "description": "Press twice, which opens a file or a row where one press selects it.", "default": false },
+                    "right": { "type": "boolean", "description": "Press the right button, which opens the page's own context menu.", "default": false },
                     "modifiers": modifiers,
                 },
                 "required": ["target"],
@@ -1335,15 +1337,15 @@ fn build_tool_specs() -> Value {
         },
         {
             "name": "browser_upload",
-            "title": "Upload file",
-            "description": "Attach a file to a file input, which a snapshot lists even where the page hides it. The page's own upload button opens a system dialog nothing can drive.",
+            "title": "Upload files",
+            "description": "Give the page files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "index": { "type": "integer", "minimum": 1, "description": "The input's number in the snapshot. Not needed when the page has one file input." },
-                    "path": { "type": "string", "description": "Path of the file to upload, on the machine running WebPilot." },
+                    "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "The files, by their paths on the machine running WebPilot." },
+                    "to": { "type": "integer", "minimum": 1, "description": "The number of the file input, or of the control that asks for a file when it is clicked. Not needed when the page has one file input." },
                 },
-                "required": ["path"],
+                "required": ["paths"],
                 "additionalProperties": false,
             },
         },
@@ -1533,7 +1535,7 @@ fn build_tool_specs() -> Value {
                     | "browser_reload"
             )
         {
-            let takes_element = ["index", "target", "source", "over"]
+            let takes_element = ["index", "target", "source", "over", "to"]
                 .iter()
                 .any(|key| properties.contains_key(*key));
             properties.insert("capture".into(), json!({"type":"boolean", "default":true, "description":"Return a snapshot of what is in view after the action."}));
@@ -2115,7 +2117,9 @@ mod tests {
         )
         .unwrap();
         match a {
-            Action::Click { target, modifiers } => {
+            Action::Click {
+                target, modifiers, ..
+            } => {
                 assert_eq!(target, Target::Element(1));
                 assert!(modifiers.shift && !modifiers.ctrl);
             }
@@ -2138,13 +2142,18 @@ mod tests {
         // A no-argument history tool builds its unit variant.
         let a = build_action("browser_back", &json!({})).unwrap();
         assert_eq!(a, Action::Back);
-        // `upload` carries the server-local path through as a PathBuf.
         let a = build_action(
             "browser_upload",
-            &json!({ "index": 2, "path": "/tmp/f.png" }),
+            &json!({ "paths": ["/tmp/f.png"], "to": 2 }),
         )
         .unwrap();
-        assert!(matches!(a, Action::Upload { index: Some(2), .. }));
+        assert_eq!(
+            a,
+            Action::Upload {
+                paths: vec!["/tmp/f.png".into()],
+                to: Some(2),
+            }
+        );
     }
 
     #[test]

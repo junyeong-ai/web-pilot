@@ -459,6 +459,10 @@ pub enum ResponseData {
         /// reported alongside the success instead.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capture_error: Option<String>,
+        /// The page asked for a file, and its dialog was closed: nobody is there to
+        /// choose in it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        asks_for_file: bool,
         /// Files Chrome wrote to disk while this command ran. A navigation that
         /// resolves to an attachment leaves the page where it was, so without
         /// this the agent sees an unchanged snapshot and reads the command as a
