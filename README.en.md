@@ -5,19 +5,20 @@
 
 > **English** | **[한국어](README.md)**
 
-**A CLI and MCP server that lets AI agents drive Chrome.**
-It reads a page as a numbered list of elements, then clicks and types by number.
+**A CLI and MCP server that lets AI agents use Chrome.**
+It reads a page as a numbered list of elements, then presses and types by number.
 
-- **No setup** — the first command launches Chrome, and later commands reconnect to it.
-- **Short output** — you get the elements you can act on, not the whole HTML.
-- **Your logged-in Chrome** — add `--browser` to drive the Chrome you already use, SSO sessions included.
+- **Starts at once** — the first command launches Chrome, and later commands reconnect to it.
+- **Short output** — you get what can be pressed or filled, not the whole HTML.
+- **Your logged-in Chrome** — add `--browser` to use the Chrome you already use, with its logins.
+- **Several at a time** — each agent names its own tab, so none touches another's page.
 - **Guarded actions** — numbers from an outdated page are refused, and a policy allows or denies each kind of action.
 
-[Quick start](#quick-start) · [Choose a mode](#choose-a-mode) · [Commands](#commands) · [MCP](#mcp-server) · [Safety policy](#safety-policy) · [Install and manage](#install-and-manage) · [Settings](#settings) · [Troubleshooting](#troubleshooting)
+[Get started](#get-started) · [Which Chrome](#which-chrome) · [What it can do](#what-it-can-do) · [MCP server](#mcp-server) · [Safety policy](#safety-policy) · [Install and manage](#install-and-manage) · [Settings](#settings) · [Troubleshooting](#troubleshooting)
 
 ---
 
-## Quick start
+## Get started
 
 You need Chrome on macOS or Linux.
 
@@ -25,126 +26,79 @@ You need Chrome on macOS or Linux.
 curl -fsSL https://raw.githubusercontent.com/junyeong-ai/web-pilot/main/scripts/install.sh | bash
 ```
 
-This example signs in to a made-up task tracker.
+This also installs the skill that Claude Code and Codex read. Now tell your agent what you want.
+
+> Sign in to localhost:8700 and check that the order list shows up.
+
+The agent runs commands like these, and so can you.
 
 ```bash
-webpilot capture --url "http://localhost:8700/"            # 1. open and read the page
-webpilot find --label "Email" --fill "ada@acme.com"        # 2. find by label and type
-webpilot find --label "Password" --fill "s3cret"
-webpilot find --role button --text "Sign in" --click       # 3. find the button and click
-webpilot capture                                           # 4. check the result
+webpilot capture --url "http://localhost:8700/"
+webpilot find --label "Email" --fill "ada@acme.com" &&
+webpilot find --label "Password" --fill "s3cret" &&
+webpilot find --role button --text "Sign in" --click --capture
 ```
 
-Step 1 prints:
+The first one prints the page, one line for each element that can be pressed or filled.
 
 ```
 [1] a role=link "Acme Tasks" href="/" @navigation
 [2] input#email role=textbox "you@acme.com" label="Email" type=email autocomplete=email @form
-[3] input#pw "Password" label="Password" type=password autocomplete=current-password @form
+[3] input#pw "Password" type=password autocomplete=current-password @form
 [4] button "Sign in" @form
-[5] a role=link "Forgot password?" href="/reset.html" @main
 --- Snapshot: ID ---
 --- Page: http://localhost:8700/ "Acme Tasks" in tab TAB ---
---- Scroll: entire page visible ---
---- 5 elements (from 15 nodes, 2ms) ---
 ```
 
-| Notation | Meaning |
-|---|---|
-| `[4]` | Element number. Use it with the `Snapshot` ID from the same output. |
-| `"Sign in"` | Visible name or placeholder |
-| `@form` | The region the element is in (navigation, main, form, …) |
-| Leading `*` | New since the previous capture |
-| `[transparent]` | The page shows it only on hover. It can be acted on as it is. |
-| `row="#1002 …"` | The row it is in, where several elements read the same |
-| `not shown` · `clipped` · `shortened` · `not listed` | Something is missing from the list |
-
-### Read, act, check
-
-```mermaid
-flowchart LR
-    A["1. Read<br/>capture · find<br/>get numbers and an ID"] --> B["2. Act<br/>action · find --click<br/>pass a number and the ID"]
-    B --> C["3. Check<br/>--capture · wait<br/>get new numbers and an ID"]
-    C --> B
-```
-
-To act by number and see the result in one step:
-
-```bash
-webpilot action click 4 --snapshot-id ID --capture
-```
-
-- **Always use the newest ID.** Every `capture` and `find` creates a new one. `StaleSnapshot` means the page changed, so read it again.
-- **An ID does not tell you which record a button affects.** Check what surrounds it before a payment or a deletion.
-- **Do not repeat an action after `Capture failed (the action itself succeeded)`.** It already ran; use `capture` to see the result.
-- **Confirm and prompt dialogs are dismissed and reported by default.** Add `--accept-dialogs` to an action to accept them. In browser mode, Chrome asks you "Leave site?" itself.
+To act on a number, pass the `Snapshot` ID it came with. If the page has changed since, nothing is pressed and the error says to read it again.
 
 ---
 
-## Choose a mode
+## Which Chrome
 
-```mermaid
-flowchart LR
-    Q1{"Do you need<br/>your own login?"}
-    Q1 -- "Yes" --> B["--browser<br/>the Chrome you use"]
-    Q1 -- "No" --> Q2{"Separate cookies<br/>and storage?"}
-    Q2 -- "No" --> H["Default<br/>headless Chrome"]
-    Q2 -- "Yes" --> C["--context NAME<br/>isolated headless"]
-```
+| | Headless (default) | `--context NAME` | `--browser` |
+|---|---|---|---|
+| Target | WebPilot's own Chrome | Headless with separate cookies and storage. Up to 16; one unused for an hour is removed | The logged-in Chrome you use |
+| Preparation | None | None | The extension, below |
+| Downloads | Saved to a file and reported | The same | Follow your Chrome settings and are not reported |
 
-| | Headless (default) | Browser (`--browser`) |
-|---|---|---|
-| Target | WebPilot's own Chrome and profile | The logged-in Chrome you use |
-| Preparation | None | `webpilot setup`, then load the extension |
-| Several agents | Up to 16 isolated with `--context`; one unused for an hour is removed | Each works in a tab of its own, with `--tab ID` |
-| Working tab | Its own tab | Loading a URL opens a new tab. A read borrows the tab you are viewing; other commands are refused until a tab is chosen |
-| Downloads | Saved to a file and reported | Follow your Chrome settings and are not reported |
-
-**Set up browser mode**
+**Set up `--browser`**
 
 1. Run `webpilot setup`.
 2. In `chrome://extensions`, turn on Developer mode, choose **Load unpacked**, and select the folder it printed.
 3. Check the connection with `webpilot status --browser`.
 
-When several browsers or profiles have the extension, the one that connected first is used until it quits.
+The page you are on stays as it is: a URL opens in a new tab, and only a command that reads uses the tab you are viewing. When several browsers or profiles have the extension, the one that connected first is used until it quits.
 
-**Work in a tab of your own**
+**When several agents share it**
 
-Commands act on one pinned tab, which everybody using the same Chrome shares. To work beside others, open a tab and name it in each command.
+Each agent opens a tab and names it in every command. The tab works behind other tabs and windows and does not come to the front.
 
 ```bash
-webpilot tab new "https://example.com" --browser           # prints the tab ID
+webpilot tab new "https://example.com" --browser     # prints the tab ID
 webpilot capture --tab ID --browser
-webpilot action click 4 --snapshot-id ID --tab ID --browser
 ```
-
-It leaves the pinned tab alone and does not bring your tab to the front.
 
 ---
 
-## Commands
+## What it can do
 
 | To do this | Use |
 |---|---|
 | Read a page | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
-| Screenshot options | `capture --include screenshot` with `--full-page`, `--selector CSS` (that element only) or `--annotate` (draws the numbers) |
-| Choose where a file goes | `capture --include screenshot --output PATH` (also `pdf`, `accessibility`) |
-| Find elements | `find --role` · `--text` · `--label` · `--placeholder` · `--tag` |
-| Find and act | `find … --click` · `--fill VALUE` (only when exactly one matches); `--capture` also reads the result |
+| Save part or all of the screen | `capture --include screenshot` with `--selector CSS` · `--full-page` · `--annotate`, to `--output PATH` |
+| Find and act | `find --label` · `--text` · `--role` · `--placeholder` · `--tag` with `--click` or `--fill VALUE` |
 | Act by number | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |
-| Press keys, scroll | `action key-press Enter` · `action scroll` |
-| Navigate | `action navigate URL` · `back` · `forward` · `reload` |
+| Press keys, scroll, navigate | `action key-press` · `scroll` · `navigate` · `back` · `forward` · `reload` |
 | Wait | `wait selector` · `text` · `navigation` · `idle` |
-| Tabs, frames | `tab` (`switch` · `new` · `close` · `find`), `frame` (`switch` · `url` · `find` · `main`) |
-| DOM, JavaScript | `dom get-text`, `dom set-text`, … · `eval "JS"` |
-| Watch console, network | `console start` → `console read` · `network start` → `network read` |
-| Work with a login | `cookie` · `session export` · `session import` · `fetch URL` |
-| Emulate, record, profile | `device preset iphone-15` · `record` · `profile` (headless only) |
-| Compare | `diff --dom BEFORE AFTER` · `diff --screenshot BEFORE AFTER` |
-| Manage the session | `status` · `context list` · `context close` · `quit` |
+| Tabs and frames | `tab` · `frame` |
+| Code and requests in the page | `eval` · `dom` · `fetch` · `console` · `network` |
+| Work with a login | `cookie` · `session export` · `session import` |
+| Emulate, record, profile | `device` · `record` · `profile` (headless only) |
+| Compare | `diff --dom` · `diff --screenshot` |
+| Manage the session | `status` · `context` · `quit` |
 
-- `webpilot <command> --help` lists every option.
-- Results go to stdout and errors to stderr. A note about a value, such as the HTTP status of a `fetch`, also goes to stderr, so the value can be piped on its own. With `--json`, results and errors both go to stdout as JSON.
+`webpilot <command> --help` lists every option. Results go to stdout, errors and side notes to stderr; with `--json`, all of it goes to stdout as JSON.
 
 <details>
 <summary><b>Reading download results</b> (headless)</summary>
@@ -289,26 +243,15 @@ Copy the [example](docs/config.example.toml) and set `WEBPILOT_CONFIG` to its ab
 
 ## Troubleshooting
 
-Check the connection with `webpilot status` first, and add `-v` for detailed logs.
+An error says what to do next. These are the cases it cannot settle.
 
 | Symptom | Fix |
 |---|---|
 | Chrome is not found | Set `WEBPILOT_CHROME` to the absolute path of the executable |
 | Chrome does not start in a container or CI | `WEBPILOT_CHROME_NO_SANDBOX=1` (weakens the sandbox, so only when needed) |
-| `StaleSnapshot` | Read again with `capture` or `find` and use the new ID |
 | A page takes more than 15 seconds to load | `--timeout SECONDS` on `action navigate`, `tab new` or `capture --url` |
-| `NoPinnedTab` (browser mode) | Borrow the tab you are viewing with `capture`, or load a URL |
-| `VersionMismatch` | Run `webpilot setup extension`, then reload the extension |
-| `OutcomeUnknown` | It may already have run; check with `capture` before retrying |
 | Browser mode acts in another browser or profile | That one connected first. Quit it, or turn its extension off |
-| Browser mode fails without a reason | Read `host.log`, below |
-
-```bash
-tail -f ~/Library/Caches/webpilot/logs/host.log        # macOS
-tail -f "$XDG_RUNTIME_DIR/webpilot/logs/host.log"      # Linux (otherwise ~/.cache/webpilot/logs/)
-```
-
-The log of a session that has already ended may be in `host.log.1` beside it.
+| Browser mode fails without a reason | Read `host.log`, in `~/Library/Caches/webpilot/logs/` on macOS and `$XDG_RUNTIME_DIR/webpilot/logs/` or `~/.cache/webpilot/logs/` on Linux |
 
 <details>
 <summary><b>Exit codes</b></summary>
