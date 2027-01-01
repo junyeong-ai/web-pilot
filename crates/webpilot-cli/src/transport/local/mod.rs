@@ -21,18 +21,17 @@
 //!   - `state`   — cookies, console + network monitoring, session
 //!   - `browser` — tab list/switch/new/close, frame list/switch, status
 //!   - `frames`  — the frame forest across renderer processes
-//!   - `device_frames` — the emulated device in cross-site iframes
+//!   - `device`  — the emulated device, held by a page inside Chrome
 
 mod action;
 mod browser;
 mod capture;
-mod device_frames;
+pub(crate) mod device;
 mod frames;
 mod query;
 mod state;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,7 +47,6 @@ use webpilot::{WebPilotError, WireError};
 
 use crate::cdp::{CdpClient, CdpSession, DialogDesk};
 use crate::session;
-use device_frames::DeviceFrames;
 use frames::{FrameContext, Host, RemoteFrame};
 
 use super::Transport;
@@ -119,13 +117,6 @@ pub struct LocalTransport {
     pub(crate) remote_frames: Mutex<HashMap<String, Arc<RemoteFrame>>>,
     /// Active frame for evaluation. `None` means the page's main world.
     pub(crate) active_frame_id: Arc<Mutex<Option<String>>>,
-    /// The device emulation this transport has put on the page it is bound to, so
-    /// [`Self::ensure_device_emulation`] can tell an unchanged device (no CDP work)
-    /// from one another process has changed under it. A cache, not authority: the
-    /// persisted record decides, and a stale entry costs one idempotent re-apply.
-    device_applied: Option<DeviceState>,
-    /// The emulation of `device_applied` in the page's cross-site iframes.
-    device_frames: Option<DeviceFrames>,
     /// Whether the console / network monitors are armed. Their hooks live on
     /// `window` and are wiped by every full-document navigation, so an armed
     /// monitor rides on [`Self::monitor_hooks`] rather than on any one document.
@@ -251,7 +242,7 @@ impl LocalTransport {
         // per-tab monitoring survives because the worker itself persists.
         let (console_armed, network_armed) = read_persisted_monitors(browser_context_id.as_deref());
 
-        let mut transport = Self {
+        let transport = Self {
             browser,
             page: attached.session,
             browser_context_id,
@@ -264,18 +255,17 @@ impl LocalTransport {
             bridge_contexts,
             remote_frames: Mutex::new(HashMap::new()),
             active_frame_id: Arc::new(Mutex::new(restored_active)),
-            device_applied: None,
-            device_frames: None,
             console_monitoring: Arc::new(AtomicBool::new(console_armed)),
             network_monitoring: Arc::new(AtomicBool::new(network_armed)),
             _context_lock: context_lock,
             download_behavior: None,
             monitor_hooks: Mutex::new(HashMap::new()),
         };
-        // The emulation an agent set is put on the page here rather than waiting
-        // for the first command's reconcile: the headless-only commands that reach
-        // `page()` directly never pass through `send`.
-        transport.ensure_device_emulation().await;
+        // The headless-only commands that reach `page()` directly never pass
+        // through `send`, which does this for every other.
+        if !transport.page_held {
+            transport.ensure_device().await;
+        }
         Ok(transport)
     }
 
@@ -696,63 +686,6 @@ impl LocalTransport {
         }
     }
 
-    /// Put the persisted device emulation on the bound page, per command.
-    ///
-    /// The emulation is one record with two lifetimes: `Emulation.setDeviceMetricsOverride`
-    /// outlives the CDP client that set it while `Emulation.setUserAgentOverride`
-    /// reverts the moment that client disconnects. So a session that established
-    /// it once and never looked again drifts — a `device set` from another process
-    /// lands its viewport on the page and not its user agent, leaving a mobile
-    /// viewport behind a desktop identity that WebPilot itself created and reports
-    /// nowhere, and a `device reset` elsewhere cannot reach the UA override this
-    /// session owns. Reconciling here, at the sink every command passes, is what
-    /// makes the whole device answer to the persisted record.
-    ///
-    /// The applied record is a cache, never authority: it only decides whether
-    /// there is CDP work to do, so an unchanged device costs one small file read
-    /// and nothing else, and a stale cache costs one idempotent re-apply.
-    ///
-    /// A `device` deny stops the restore, not the emulation already live: refusing
-    /// to establish an identity is the gate's job, while clearing one mid-session
-    /// would be an effect of its own. The persisted state stays on disk for when
-    /// `device` is re-allowed.
-    async fn ensure_device_emulation(&mut self) {
-        if crate::policy::denies(webpilot::types::PolicyKey::Device) {
-            return;
-        }
-        let desired = read_persisted_device(self.persisted_context_key());
-        if desired == self.device_applied {
-            return;
-        }
-        let applied = self.emulate(desired.as_ref()).await;
-        // Failing must not be SILENT — the agent set this emulation (UA/viewport
-        // are identity-shaping) and a session quietly running without it would lie
-        // about what the page sees — and must not fail the command either, which
-        // would block the `device reset` that recovers. Warn, and leave the record
-        // untouched so the next command tries again.
-        match applied {
-            Ok(()) => self.device_applied = desired,
-            Err(e) => tracing::warn!(
-                "device emulation could not be applied: {e} — the page sees the REAL \
-                 user agent/viewport; run `webpilot device set …` again or `webpilot \
-                 device reset` to clear the persisted emulation"
-            ),
-        }
-    }
-
-    /// Put `device`, or none, on the bound page and its cross-site iframes.
-    async fn emulate(&mut self, device: Option<&DeviceState>) -> Result<()> {
-        if let Some(frames) = self.device_frames.take() {
-            frames.detach(&self.page).await?;
-        }
-        let Some(device) = device else {
-            return DeviceState::clear(&self.page).await;
-        };
-        device.apply(&self.page).await?;
-        self.device_frames = Some(DeviceFrames::attach(&self.browser, &self.page, device).await?);
-        Ok(())
-    }
-
     /// Point Chrome's downloads at this context's artifact directory, or refuse
     /// them outright when policy denies the `download` key.
     ///
@@ -1115,14 +1048,10 @@ impl LocalTransport {
         self.monitor_hooks.lock().await.clear();
         self.remote_frames.lock().await.clear();
         self.load_frame_scope().await;
-        // A new session carries none of the old one's emulation overrides, so the
-        // record of what is applied goes with the page it described. The reconcile
-        // then puts the persisted device on this page — before `tab new`'s own load
-        // runs, so that load carries the emulated identity rather than the real one.
-        self.device_applied = None;
-        self.device_frames = None;
+        // Before `tab new`'s own load runs, so that load carries the device's
+        // identity rather than the real one.
         if !self.page_held {
-            self.ensure_device_emulation().await;
+            self.ensure_device().await;
         }
         Ok(())
     }
@@ -1565,7 +1494,7 @@ impl Transport for LocalTransport {
         // command and inevitably missing a path.
         self.ensure_download_behavior().await;
         if !self.page_held {
-            self.ensure_device_emulation().await;
+            self.ensure_device().await;
         }
         // The pinned tab closed and this transport attached to a fallback
         // survivor. A command that ACTS on the active page must not SILENTLY run
@@ -1826,173 +1755,6 @@ pub(super) fn write_persisted_active_tab(
 
 pub(super) fn clear_persisted_active_tab(browser_context_id: Option<&str>) {
     let _ = std::fs::remove_file(active_tab_file(browser_context_id));
-}
-
-// ── Device-emulation persistence ──────────────────────────────────────────
-//
-// `Emulation.setDeviceMetricsOverride` survives a CDP client disconnect in
-// headless Chrome, but `Emulation.setUserAgentOverride` reverts the moment the
-// client that set it disconnects. Since every WebPilot CLI invocation is a fresh
-// client that re-attaches to the one persistent Chrome, a UA override set in one
-// process would silently vanish for the next — the asymmetry a field report
-// surfaced. So the full emulation record is persisted per context, and the record
-// — never one half of it — is what the bound page answers to:
-// `ensure_device_emulation` reconciles against it per command, so the emulation an
-// agent set holds across processes, across the tabs a session binds, and across a
-// change another process makes under a live one, metrics AND UA together.
-
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
-pub(crate) struct DeviceState {
-    pub width: u32,
-    pub height: u32,
-    pub mobile: bool,
-    pub scale: f64,
-    pub user_agent: Option<String>,
-}
-
-impl DeviceState {
-    /// Apply this emulation to a page session: metrics, touch, AND user agent are
-    /// all set unconditionally, so a `device set` fully defines the device and
-    /// never leaves a prior override's stale remnant behind.
-    pub(crate) async fn apply(&self, page: &CdpSession) -> Result<()> {
-        let applied: Result<()> = async {
-            page.send(
-                "Emulation.setDeviceMetricsOverride",
-                Some(json!({
-                    "width": self.width,
-                    "height": self.height,
-                    "deviceScaleFactor": self.scale,
-                    "mobile": self.mobile,
-                })),
-            )
-            .await?;
-            for (method, params) in self.identity() {
-                page.send(method, Some(params)).await?;
-            }
-            Ok(())
-        }
-        .await;
-        // The three overrides are not a CDP transaction: if the 2nd or 3rd send
-        // fails, the earlier one is already LIVE in Chrome, yet the caller errors
-        // and persists nothing — so a later `open` would believe no device is set
-        // while Chrome keeps emulating a half-applied one. Make `apply`
-        // all-or-nothing: on any failure, roll every override back to default
-        // before surfacing the error. The rollback is best-effort (a clear fails
-        // only when the session is already dead — itself the default state).
-        if let Err(e) = applied {
-            let _ = page
-                .send("Emulation.clearDeviceMetricsOverride", None)
-                .await;
-            let _ = page
-                .send(
-                    "Emulation.setTouchEmulationEnabled",
-                    Some(json!({"enabled": false})),
-                )
-                .await;
-            let _ = page
-                .send(
-                    "Emulation.setUserAgentOverride",
-                    Some(json!({"userAgent": ""})),
-                )
-                .await;
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    /// The overrides a script reads the device from. Each session sets them for its
-    /// own documents, where the page's metrics hold in every frame.
-    fn identity(&self) -> [(&'static str, Value); 2] {
-        [
-            // Touch is a separate override from the metrics `mobile` flag: without
-            // it a mobile preset still reports `navigator.maxTouchPoints === 0`, so
-            // a page's touch detection serves the desktop layout. Match touch to
-            // the device — enabled (multi-touch) for mobile, off for desktop.
-            (
-                "Emulation.setTouchEmulationEnabled",
-                json!({ "enabled": self.mobile, "maxTouchPoints": 5 }),
-            ),
-            // Always set the UA override, like the metrics and touch above: a
-            // `device set` defines the WHOLE device, so an absent `--user-agent`
-            // means the default UA and must CLEAR any prior override (`""` clears
-            // it, the same value `device reset` sends) — not silently leave a stale
-            // one. Going from a UA-bearing preset back to one without it would
-            // otherwise keep the old UA active, contradicting the new device.
-            (
-                "Emulation.setUserAgentOverride",
-                json!({ "userAgent": self.user_agent.as_deref().unwrap_or("") }),
-            ),
-        ]
-    }
-
-    /// Return a page session to no emulation at all — the counterpart of `apply`,
-    /// and the single definition of it: `device reset` and the per-command
-    /// reconcile must leave exactly the same state, or one of them would clear
-    /// half a device.
-    pub(crate) async fn clear(page: &CdpSession) -> Result<()> {
-        // Chrome's `clearDeviceMetricsOverride` removes the override flag but does
-        // not trigger a layout pass on its own, so the page can stay at the
-        // previously emulated dimensions. Snap the viewport back to the launch size
-        // first; the subsequent clear leaves the page in a "no override" state with
-        // the natural layout in place.
-        let (vw, vh) = crate::session::headless_viewport();
-        page.send(
-            "Emulation.setDeviceMetricsOverride",
-            Some(json!({
-                "width": vw,
-                "height": vh,
-                "deviceScaleFactor": 1.0,
-                "mobile": false,
-            })),
-        )
-        .await?;
-        page.send("Emulation.clearDeviceMetricsOverride", None)
-            .await?;
-        page.send(
-            "Emulation.setUserAgentOverride",
-            Some(json!({"userAgent": ""})),
-        )
-        .await?;
-        // Touch is a separate override; clearing the metrics alone would leave a
-        // previously-applied mobile preset's touch emulation on, so a desktop page
-        // would still report `maxTouchPoints > 0`.
-        page.send(
-            "Emulation.setTouchEmulationEnabled",
-            Some(json!({"enabled": false})),
-        )
-        .await?;
-        Ok(())
-    }
-}
-
-fn device_state_file(browser_context_id: Option<&str>) -> PathBuf {
-    let key = browser_context_id.unwrap_or("default");
-    dirs::runtime_dir().join(format!("device_{key}.json"))
-}
-
-fn read_persisted_device(browser_context_id: Option<&str>) -> Option<DeviceState> {
-    let raw = std::fs::read_to_string(device_state_file(browser_context_id)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-pub(crate) fn write_persisted_device(
-    browser_context_id: Option<&str>,
-    state: &DeviceState,
-) -> std::io::Result<()> {
-    let s = serde_json::to_string(state).expect("device state serializes");
-    dirs::atomic_write(&device_state_file(browser_context_id), s.as_bytes())
-}
-
-pub(crate) fn clear_persisted_device(browser_context_id: Option<&str>) -> std::io::Result<()> {
-    // A removed file and an already-absent one both mean "no device persisted" —
-    // success. Any OTHER error (a permission/IO fault) must surface, or
-    // `device reset` would report success while a later `open` re-reads and
-    // re-applies the very device the user believed they had cleared.
-    match std::fs::remove_file(device_state_file(browser_context_id)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
 }
 
 // ── Armed-monitor persistence ─────────────────────────────────────────────
@@ -2625,11 +2387,7 @@ pub(crate) fn clear_context_state(browser_context_id: &str) {
     TabRecord::clear_context(Some(browser_context_id));
     clear_persisted_active_tab(Some(browser_context_id));
     clear_persisted_monitors(Some(browser_context_id));
-    // Best-effort here: the whole context is being disposed, so a left-behind
-    // device file is reclaimed with the rest of its runtime dir. `device reset`
-    // (the other caller) DOES surface this error, because there the file's
-    // survival would silently re-apply the device on the next session.
-    let _ = clear_persisted_device(Some(browser_context_id));
+    let _ = device::clear_device(Some(browser_context_id));
 }
 
 #[cfg(test)]

@@ -54,6 +54,15 @@ fn index_of(cap: &Output, id: &str) -> String {
         .to_string()
 }
 
+/// The value a successful `eval` printed.
+fn eval_result(out: &Output) -> String {
+    let v: serde_json::Value = serde_json::from_str(&stdout(out)).expect("eval json");
+    v["result"]
+        .as_str()
+        .unwrap_or_else(|| panic!("eval failed: {v}"))
+        .to_owned()
+}
+
 /// A downloaded file's contents once the transfer has landed. The report names
 /// the path the moment the download STARTS, so a read taken immediately after
 /// the command can beat the bytes — poll rather than sleep, and fail loudly on a
@@ -2880,11 +2889,9 @@ fn headless_behavioral_flow() {
         "frame main must clear the dead pin"
     );
 
-    // 7d. Device emulation persists across CLI processes. A UA override does
-    //     NOT survive a CDP client disconnect on its own, so `device set` must
-    //     persist it and `open` must re-apply it — every WebPilot command is a
-    //     fresh process re-attaching to the one Chrome. Set, then read UA +
-    //     viewport in a SEPARATE invocation; reset must revert both.
+    // 7d. A device holds between commands, each of which is a process of its own:
+    //     the page never sees its real viewport or user agent in the gap, so it
+    //     neither lays out again nor loses what the narrow layout had scrolled.
     let dev = fx.run(&[
         "device",
         "set",
@@ -2898,9 +2905,6 @@ fn headless_behavioral_flow() {
         "WP-E2E-UA/1",
     ]);
     assert_eq!(code(&dev), 0, "device set failed: {}", stdout(&dev));
-    // The result carries the COMPLETE applied state on the JSON surface —
-    // `scale` (used to be dropped from JSON) AND the user-agent presence (the
-    // human line used to drop it). Neither alone reflected what was emulated.
     let devj: serde_json::Value = serde_json::from_str(&stdout(&dev)).expect("device set json");
     assert_eq!(
         devj["scale"].as_f64(),
@@ -2917,29 +2921,30 @@ fn headless_behavioral_flow() {
     let ua = fx.run(&["eval", "navigator.userAgent"]);
     assert!(
         stdout(&ua).contains("WP-E2E-UA/1"),
-        "device UA override must survive into the next process: {}",
+        "the next command must see the device's user agent: {}",
         stdout(&ua)
     );
-    let vw = fx.run(&["eval", "window.innerWidth"]);
-    let vwj: serde_json::Value = serde_json::from_str(&stdout(&vw)).expect("eval json");
+    let watch = fx.run(&[
+        "eval",
+        "window.seen = [innerWidth]; addEventListener('resize', () => seen.push(innerWidth)); 0",
+    ]);
+    assert_eq!(code(&watch), 0, "{}", stdout(&watch));
+    let seen = eval_result(&fx.run(&["eval", "seen"]));
+    assert_eq!(seen, "[390]", "the page must not resize between commands");
+    // A full-page screenshot is composed from the device and leaves it in place.
+    let full = fx.run(&["capture", "--include", "screenshot", "--full-page"]);
+    assert_eq!(code(&full), 0, "{}", stdout(&full));
     assert_eq!(
-        vwj["result"].as_str(),
-        Some("390"),
-        "device metrics must persist into the next process: {}",
-        stdout(&vw)
+        eval_result(&fx.run(&["eval", "[innerWidth, devicePixelRatio]"])),
+        "[390,3]",
+        "a full-page screenshot must not end the device"
     );
     let dreset = fx.run(&["device", "reset"]);
     assert_eq!(code(&dreset), 0, "device reset failed: {}", stdout(&dreset));
-    let ua2 = fx.run(&["eval", "navigator.userAgent"]);
-    assert_eq!(code(&ua2), 0, "UA eval failed: {}", stdout(&ua2));
-    let ua2j: serde_json::Value = serde_json::from_str(&stdout(&ua2)).expect("eval json");
+    let real = eval_result(&fx.run(&["eval", "[innerWidth, navigator.userAgent]"]));
     assert!(
-        !ua2j["result"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("WP-E2E-UA/1"),
-        "device reset must clear the persisted UA override: {}",
-        stdout(&ua2)
+        real.starts_with("[1280,") && !real.contains("WP-E2E-UA/1"),
+        "device reset must return the page to its own viewport and user agent: {real}"
     );
 
     // 7e. Wait + drag on a clean page.

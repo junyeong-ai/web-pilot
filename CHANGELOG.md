@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A page keeps the device `device set` or `device preset` gave it until `device
+  reset`. It went back to its real viewport, scale, touch support and user agent
+  whenever a command ended, so between every two commands it laid out again, lost
+  the scroll position of what only the narrow layout scrolls, and sent its own
+  requests under the real user agent. A command could also run before the layout
+  had changed back.
+
 ## [0.16.0] - 2026-12-25
 
 ### Added

@@ -17,9 +17,8 @@ it", crbug.com/991325). The per-target socket also had two costs of its own:
   useless, so every such navigation reconnected and re-primed the page. A flat
   session attaches to the target, which survives the swap; only the document's
   execution contexts are re-announced (`reemit_execution_contexts`).
-- Overrides that Chrome drops when their client disconnects, such as
-  `Emulation.setUserAgentOverride`, had one more connection to lose. They are
-  re-applied per command (`ensure_device_emulation`) either way.
+- A command that set an override Chrome drops with its client had one more
+  connection to lose.
 
 What the dedicated socket gave for free and a shared connection has to
 reproduce: event isolation per page (`SessionEvents` filters the shared ring to
@@ -48,17 +47,35 @@ session detaches and the frame rejoins the parent's tree.
 So every frame has a host session (`transport/local/frames.rs`). Remote
 sessions are attached from the target list when a command needs them, rather
 than by `Target.setAutoAttach`, so the set a command sees is the browser's
-at that moment and needs no event ordering. The emulated device is the
-exception: an iframe's first script reads the desktop values unless the
-overrides precede it, which only auto-attach with `waitForDebuggerOnStart`
-allows (measured on Chrome for Testing 159.0.8154.112), so `device_frames.rs`
-attaches sessions of its own while a device is set. Browser mode reaches the
-same frames through child sessions the tab's debugger auto-attaches, only when
+at that moment and needs no event ordering. Browser mode reaches the same frames
+through child sessions the tab's debugger auto-attaches, only when
 `webNavigation` reports the frame in another process than the main frame.
 
 This was rejected in 0.7 on Chrome for Testing 150, whose headless mode listed
 no `iframe` target for a cross-site iframe under any auto-attach setting;
 Chrome 155 and later list them.
+
+## The emulated device is held by a page inside Chrome (adopted)
+
+Chrome ends every `Emulation` override, the viewport included, with the session
+that set it (measured on Chrome 159.0.8154.113). Re-applied by each command, a
+device therefore ended with each command: the page laid out again at its real
+size between any two, lost the scroll position of whatever only the narrow
+layout could scroll, and sent its own requests under the real user agent.
+
+So the overrides belong to sessions of a page WebPilot opens in Chrome
+(`transport/local/device_keeper.js`), which reaches CDP through
+`Target.exposeDevToolsProtocol` and lives as long as the pages it serves. It
+also auto-attaches their cross-site iframes with `waitForDebuggerOnStart`, since
+an iframe's first script reads the desktop values unless the overrides precede
+it. A screenshot of an emulated page goes through the same session: taken from
+another one, a full-page screenshot ends the emulation.
+
+- Resizing the window instead (`Browser.setContentsSize`) outlives the session
+  but stops at 500 px wide, and covers neither the scale, touch nor the user
+  agent.
+- A process of WebPilot's own holding the connection would need its own start,
+  version and crash handling. The page has Chrome's.
 
 ## Console and network monitors stay in the page (decided)
 

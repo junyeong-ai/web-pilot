@@ -18,16 +18,6 @@ const SYSTEM_CHROME_PATHS: &[&str] = &[
     "/opt/google/chrome/chrome",
 ];
 
-/// Headless Chrome's launch viewport. `device reset` snaps the page back to
-/// these dimensions because CDP `Emulation.clearDeviceMetricsOverride`
-/// removes the override flag without triggering a layout pass on its own.
-/// Resolved from settings (default 1280×720, `[chrome]` config, or
-/// `WEBPILOT_VIEWPORT_*`).
-pub fn headless_viewport() -> (u32, u32) {
-    let c = &webpilot::settings::get().chrome;
-    (c.viewport_width, c.viewport_height)
-}
-
 /// Locate a Chrome binary. Prefers Chrome for Testing.
 pub fn find_chrome() -> Result<PathBuf> {
     if let Some(path) = &webpilot::settings::get().chrome.binary {
@@ -230,7 +220,7 @@ fn kill_profile_orphans() {
 /// Acquire the cross-process launch lock (advisory `flock`). Held until the
 /// returned file is dropped. Serialises launch and session-invalidation so a
 /// relaunch can't interleave with another process tearing the session down.
-fn launch_lock_guard() -> Result<std::fs::File> {
+pub(crate) fn launch_lock_guard() -> Result<std::fs::File> {
     let guard = crate::lockfile::flock_exclusive(&dirs::launch_lock_file(), false)
         .context("acquire launch lock")?;
     Ok(guard.expect("a blocking flock returns Some"))
@@ -299,7 +289,8 @@ pub async fn launch_chrome() -> Result<(u32, String)> {
 
     tracing::info!("Launching headless Chrome...");
 
-    let (vw, vh) = headless_viewport();
+    let settings = &webpilot::settings::get().chrome;
+    let (vw, vh) = (settings.viewport_width, settings.viewport_height);
     let mut cmd = std::process::Command::new(&chrome);
     cmd.args([
         "--headless=new",

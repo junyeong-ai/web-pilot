@@ -128,7 +128,7 @@ pub async fn run(local: &mut LocalTransport, args: RecordArgs) -> Result<Command
         // capture that fails (a `--dom` hard error) can't leave an orphaned
         // screenshot with no matching `.dom.json`. The frame is committed
         // all-or-nothing.
-        let b64 = local.page().screenshot(&ShotArea::Viewport).await?;
+        let b64 = local.screenshot(&ShotArea::Viewport).await?;
         let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64)?;
 
         let dom_json = if args.dom {

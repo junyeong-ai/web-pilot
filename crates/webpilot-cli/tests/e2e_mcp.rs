@@ -430,11 +430,8 @@ fn mcp_long_lived_transport_flow() {
         "back to the main frame for the case below"
     );
 
-    // 7. Device emulation is one record with two lifetimes: the metrics override
-    //    outlives the CDP client that set it while the user-agent override reverts
-    //    with it. A session that established the device once would drift into a
-    //    mobile viewport behind a desktop identity — so the emulation answers to
-    //    the persisted record on every command, and follows a bind. Runs last: it
+    // 7. A device another process sets reaches this long-lived session, follows it
+    //    onto another tab, and leaves with that process's reset. Runs last: it
     //    reshapes the viewport every case above reads.
     let set = session.cli(&[
         "device",
