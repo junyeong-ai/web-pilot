@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `console start`, its MCP action and `covers_load` in `console read --json`. There is
   nothing to start, and reading the console needs no `eval` permission.
 
+### Fixed
+
+- Frames inside a frame are read right after the page loads.
+
 ## [0.18.0] - 2027-01-01
 
 ### Added
