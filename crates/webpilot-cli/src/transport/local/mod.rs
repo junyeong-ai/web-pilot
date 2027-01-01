@@ -1671,6 +1671,7 @@ impl Transport for LocalTransport {
                 )?;
                 Ok(ResponseData::Wait {
                     success: true,
+                    already: false,
                     error: None,
                 })
             }

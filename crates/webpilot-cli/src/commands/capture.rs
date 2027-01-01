@@ -76,6 +76,27 @@ fn place(saved: String, output: Option<&Path>) -> Result<String> {
     Ok(output.to_string_lossy().into_owned())
 }
 
+/// What is in view after something else has run, which `extra` tells of.
+pub(super) async fn in_view<T: Transport>(
+    transport: &mut T,
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> Result<CommandOutput> {
+    let capture = Command::Capture {
+        include: vec![CaptureField::Dom],
+        opts: CaptureOpts::default(),
+        url: None,
+        accept_dialogs: false,
+        timeout_ms: None,
+    };
+    match transport.send(capture).await? {
+        ResponseData::Capture {
+            dom: Some(page), ..
+        } => Ok(CommandOutput::dom(page, extra)),
+        ResponseData::Error { error } => Err(error.into()),
+        _ => anyhow::bail!("Unexpected response shape"),
+    }
+}
+
 pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<CommandOutput> {
     args.opts
         .validate(&args.include)

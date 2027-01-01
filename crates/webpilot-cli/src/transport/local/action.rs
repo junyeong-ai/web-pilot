@@ -148,8 +148,8 @@ impl LocalTransport {
         // no less a download than a click on a link, and classifying kinds as
         // unable to download is how one gets missed.
         let mut download_events = self.browser.subscribe_events();
-        if let Some(index) = action.index() {
-            self.enter_frame_of(index, snapshot_id).await?;
+        if !action.leaves_page() {
+            self.begin_action(action.index(), snapshot_id).await?;
         }
         match &action {
             Action::Navigate { url } => {

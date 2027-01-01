@@ -17,6 +17,8 @@ use webpilot::snapshot::{
     ScrollInfo,
 };
 
+use webpilot::wait::WaitCondition;
+
 use super::frames::HostedFrame;
 use super::{LocalTransport, PROBE};
 
@@ -52,6 +54,10 @@ struct FramePage {
     outside_view: Option<OutsideView>,
     #[serde(default)]
     shadow_truncated: bool,
+    /// Whether the text differs from what it was at the last command.
+    #[serde(default)]
+    changed: bool,
+    last_command_at: Option<f64>,
 }
 
 /// A page read across its frames: its lines, and what each frame says beside them,
@@ -195,11 +201,38 @@ impl LocalTransport {
         })
     }
 
-    /// Act in the frame that holds control `index` of the snapshot, until
-    /// [`Self::load_frame_scope`] returns to the one the agent chose.
-    pub(super) async fn enter_frame_of(&self, index: u32, snapshot_id: Option<&str>) -> Result<()> {
-        let request = json!({ "type": "frameOf", "index": index, "snapshot_id": snapshot_id });
-        let answer = Self::parse_bridge_response(self.invoke_bridge(&request).await?)?;
+    /// Whether `condition`, on the text of the page, holds now.
+    pub(super) async fn text_holds(&self, condition: &WaitCondition) -> Result<bool> {
+        let Reading { lines, frames, .. } = self
+            .read_frames(&json!({ "type": "readText", "peek": true }))
+            .await?;
+        Ok(match condition {
+            WaitCondition::Text { value, gone } => {
+                let text = PageText {
+                    lines,
+                    truncated: false,
+                };
+                text.contains(value) != *gone
+            }
+            _ => frames.iter().any(|(_, frame)| frame.changed),
+        })
+    }
+
+    /// Tell the page that an action begins, and act in the frame that holds control
+    /// `index` of the snapshot until [`Self::load_frame_scope`] returns to the one the
+    /// agent chose.
+    pub(super) async fn begin_action(
+        &self,
+        index: Option<u32>,
+        snapshot_id: Option<&str>,
+    ) -> Result<()> {
+        let request = json!({ "type": "beginAction", "index": index, "snapshot_id": snapshot_id });
+        let answer = self.invoke_bridge(&request).await;
+        if index.is_none() {
+            // A key goes to whatever has the focus, also where no bridge runs.
+            return Ok(());
+        }
+        let answer = Self::parse_bridge_response(answer?)?;
         if let Some(frame) = answer["frame"].as_str() {
             *self.active_frame_id.lock().await = Some(frame.to_owned());
         }
@@ -248,6 +281,7 @@ impl LocalTransport {
             };
             let mut inner_request = request.clone();
             inner_request["area"] = view.area.clone();
+            inner_request["since"] = json!(reading.frames[0].1.last_command_at);
             inner_request["snapshot"] = json!({ "id": snapshot_id, "first_index": next_index });
             let inner = self
                 .read_inside(&frame, &view, &inner_request, &mut positions)

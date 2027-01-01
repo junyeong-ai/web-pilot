@@ -22,6 +22,10 @@
       firstIndex: 1,
       observed: new Map(),
       frames: [],
+      // The text of the page at the agent's last command, for `wait change`, and when
+      // that was.
+      lastText: null,
+      lastTextAt: null,
       waits: new Map(),
       scrolled: [],
     };
@@ -1011,10 +1015,28 @@
 
   // All the text of the page, whether in view or not.
   const readAllText = () => readLines({ columnGap: "\t" }).lines;
+  const textOf = (lines) => lines.map((line) => (line.iframe ? "iframe" : line.parts.join(""))).join("\n");
 
-  function readText() {
-    const { lines, cut } = withinTextLimit(readAllText());
-    return { ...describePage(), lines, truncated: cut };
+  function rememberText(text = textOf(readAllText())) {
+    state.lastText = text;
+    state.lastTextAt = Date.now();
+  }
+
+  // A document that came since `since`, the agent's last command on the page around it.
+  const cameSince = (since) => since != null && performance.timeOrigin > since;
+
+  // `changed` says whether the text differs from what it was at the last command. Only a
+  // `wait` asks with `peek`, and looks again and again without being that command. An
+  // iframe gets `since`, when the last command on the page around it was.
+  function readText({ peek, since }) {
+    const all = readAllText();
+    const text = textOf(all);
+    const { lastText, lastTextAt } = state;
+    // A frame the agent has not read yet has its text on record from the first look.
+    const changed = lastText !== null ? text !== lastText : since === undefined || cameSince(since);
+    if (!peek || (lastText === null && !changed)) rememberText(text);
+    const { lines, cut } = withinTextLimit(all);
+    return { ...describePage(), lines, truncated: cut, changed, last_command_at: lastTextAt };
   }
 
   // `crypto.randomUUID` is there in a secure context only.
@@ -1024,7 +1046,9 @@
   // viewport or, with `full_page`, everywhere. A frame that is read as part of the
   // page around it gets the `area` of it that shows there, and goes on with that
   // page's `snapshot`: its ID, and the number after its last one.
-  function readPage({ full_page, bounds, occlusion, area, snapshot }) {
+  function readPage({ full_page, bounds, occlusion, area, snapshot, since }) {
+    const { lastTextAt } = state;
+    rememberText();
     const view = area ?? { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
     const { all, shadowTruncated } = collectInteractiveElements();
     // A file input is set without a press, and pages hide it behind a button of their
@@ -1034,9 +1058,10 @@
     const numbers = new Map(found.map((el, i) => [el, first + i]));
     const reading = readLines({ area: full_page ? null : view, numbers, columnGap: " | " });
     // By identity: no two elements share it, and a re-render that keeps the node keeps
-    // it. The first look at a document has nothing to compare with.
+    // it. The first look at a document has nothing to compare with, unless the page
+    // around it has had one without it.
     const before = state.snapshot && new Set(state.snapshot);
-    const added = (el) => before !== null && !before.has(el);
+    const added = (el) => (before ? !before.has(el) : cameSince(since));
     const active = deepActiveElement();
     const shown = reading.listed.map(({ el }) => el);
     const listed = new Set(shown);
@@ -1053,6 +1078,7 @@
     return {
       ...describePage(),
       snapshot_id: state.snapshotId,
+      last_command_at: lastTextAt,
       next_index: first + found.length,
       lines,
       elements,
@@ -1687,9 +1713,6 @@
   // can set `checked`, without one. A look that takes long is taken less often.
   function handleWait(msg, resolve) {
     const { condition, timeout_ms: timeout } = msg;
-    const described = condition.value == null
-      ? `wait ${condition.until}`
-      : `wait ${condition.until} ${JSON.stringify(condition.value)}`;
     const began = performance.now();
     let holds;
     let observer = null;
@@ -1710,21 +1733,16 @@
         } catch {
           return finish(err("InvalidArgument", `Invalid CSS selector: ${JSON.stringify(condition.value)}`));
         }
-        const budget = () => ({ hosts: SHADOW_HOST_BUDGET });
-        holds = () => !!document.querySelector(condition.value) ||
-          queryAllDeepMulti([condition.value], document, budget())[0].length > 0;
-        break;
-      }
-      case "text": {
-        const needle = oneLine(condition.value).toLowerCase();
-        // `innerText` is the cheaper reading and misses shadow trees.
-        holds = () => oneLine(document.body?.innerText ?? "").toLowerCase().includes(needle) ||
-          readAllText().some((line) => oneLine(line.parts.join("")).toLowerCase().includes(needle));
+        const matches = () => queryAllDeepMulti([condition.value], document, { hosts: SHADOW_HOST_BUDGET })[0];
+        // What is gone may stay in the document unpainted.
+        holds = condition.gone
+          ? () => !matches().some(isRendered)
+          : () => !!document.querySelector(condition.value) || matches().length > 0;
         break;
       }
       // A page that still changes a class or a counter is not idle, so attributes and
-      // text count as well as nodes. `navigation` never reaches the bridge: it ends
-      // with the document that holds this one.
+      // text count as well as nodes. The other conditions never reach the bridge: they
+      // are about more than this document.
       default: {
         let changed = performance.now();
         observer = new MutationObserver(() => { changed = performance.now(); });
@@ -1733,16 +1751,18 @@
       }
     }
 
-    const look = () => {
-      const from = performance.now();
-      if (holds()) return finish({ success: true });
+    const look = (from = performance.now()) => {
+      if (holds()) {
+        rememberText();
+        return finish({ success: true, already: from === began });
+      }
       const now = performance.now();
       if (now - began >= timeout) {
-        return finish(err("Timeout", `${described} timed out`, { kind: described, elapsed_ms: timeout }));
+        return finish(err("Timeout", "wait timed out", { kind: "wait", elapsed_ms: timeout }));
       }
-      timer = setTimeout(look, Math.min(Math.max(100, 4 * (now - from)), timeout - (now - began)));
+      timer = setTimeout(() => look(), Math.min(Math.max(100, 4 * (now - from)), timeout - (now - began)));
     };
-    look();
+    look(began);
   }
 
   // ── DOM property helpers ─────────────────────────────────────────────────
@@ -2036,13 +2056,16 @@
       case "readPage":
         return readPage(msg);
       case "readText":
-        return readText();
+        return readText(msg);
       case "framePosition":
         return { position: framePosition(window.parent, window), loading: document.readyState === "loading" };
       case "placeFrames":
         state.frames = msg.frames;
         return { success: true };
-      case "frameOf":
+      // What an action tells the page before it acts: which frame holds its control,
+      // if one inside this document does.
+      case "beginAction":
+        rememberText();
         return { frame: state.frames.find(({ first, next }) => msg.index >= first && msg.index < next)?.frame ?? null };
       case "prepareClick":
         return prepareClick(msg);

@@ -14,20 +14,6 @@ use super::{LocalTransport, PROBE, TabRecord};
 /// and a body that does is failed loud rather than read unbounded.
 const FETCH_MAX_BODY_BYTES: u64 = 10 * 1024 * 1024;
 
-/// The condition rendered for a wait Timeout's `kind` — self-contained
-/// (`wait selector "#x"`, never a bare "wait"), mirroring the bridge's own
-/// timeout wording so the deadline-race edge in `do_wait` reads identically to
-/// a normal in-page expiry. `{:?}` quotes and escapes the agent-supplied value,
-/// keeping the message one line.
-fn wait_kind(condition: &WaitCondition) -> String {
-    match condition {
-        WaitCondition::Selector { value } => format!("wait selector {value:?}"),
-        WaitCondition::Text { value } => format!("wait text {value:?}"),
-        WaitCondition::Navigation => "wait navigation".into(),
-        WaitCondition::Idle => "wait idle".into(),
-    }
-}
-
 /// The event rule of `wait navigation`: a document the previous command did
 /// not leave the tab on fires `load`. `navigated` says the main frame already
 /// holds one when the wait begins; otherwise the main frame must commit one
@@ -58,6 +44,23 @@ enum DocumentSincePrevious {
     Loading,
     /// Another document, loaded: the navigation already finished.
     Loaded,
+}
+
+/// A wait that ended with its condition.
+fn waited(already: bool) -> ResponseData {
+    ResponseData::Wait {
+        success: true,
+        already,
+        error: None,
+    }
+}
+
+fn wait_failed(error: WebPilotError) -> ResponseData {
+    ResponseData::Wait {
+        success: false,
+        already: false,
+        error: Some(error),
+    }
 }
 
 impl LocalTransport {
@@ -192,10 +195,7 @@ impl LocalTransport {
             let mut events = self.page.subscribe_events();
             let since = self.document_since_previous_command(deadline).await;
             if since == DocumentSincePrevious::Loaded {
-                return Ok(ResponseData::Wait {
-                    success: true,
-                    error: None,
-                });
+                return Ok(waited(true));
             }
             return match self
                 .page
@@ -207,10 +207,7 @@ impl LocalTransport {
                 )
                 .await
             {
-                Ok(_) => Ok(ResponseData::Wait {
-                    success: true,
-                    error: None,
-                }),
+                Ok(_) => Ok(waited(false)),
                 Err(e) => {
                     // A typed error from the wait — a dropped CDP socket
                     // (ConnectionLost) or an inconclusive event-buffer overflow
@@ -225,10 +222,7 @@ impl LocalTransport {
                                 kind: "navigation".into(),
                                 elapsed_ms: timeout_ms,
                             });
-                    Ok(ResponseData::Wait {
-                        success: false,
-                        error: Some(self.reclassify_if_tab_gone(err).await),
-                    })
+                    Ok(wait_failed(self.reclassify_if_tab_gone(err).await))
                 }
             };
         }
@@ -248,38 +242,39 @@ impl LocalTransport {
         // context never reappears, so the re-arm's `bridge_context_id` is a
         // typed FrameNotFound.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let mut rearmed = false;
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let raw = match self
-                .invoke_bridge_with_timeout(
-                    &json!({
-                        "type": "wait",
-                        "request_id": request_id,
-                        "condition": &condition,
-                        "timeout_ms": remaining.as_millis() as u64,
-                    }),
-                    remaining.saturating_add(webpilot::settings::timeouts().cdp_send),
-                )
-                .await
-            {
+            let request = json!({
+                "type": "wait",
+                "request_id": request_id,
+                "condition": &condition,
+                "timeout_ms": remaining.as_millis() as u64,
+            });
+            let limit = remaining.saturating_add(webpilot::settings::timeouts().cdp_send);
+            let answer = match condition {
+                WaitCondition::Text { .. } | WaitCondition::Change => {
+                    self.watch_text(&condition, deadline).await
+                }
+                _ => self.invoke_bridge_with_timeout(&request, limit).await,
+            };
+            let raw = match answer {
                 Ok(raw) => raw,
                 Err(e)
                     if e.downcast_ref::<crate::cdp::ContextDestroyedMidFlight>()
                         .is_some() =>
                 {
                     if std::time::Instant::now() < deadline {
+                        rearmed = true;
                         continue;
                     }
                     // Destroyed exactly as the budget ran out: the condition
                     // went unsatisfied within the ask — a Timeout, as the
                     // in-page timer would have reported, never an infra error.
-                    return Ok(ResponseData::Wait {
-                        success: false,
-                        error: Some(WebPilotError::Timeout {
-                            kind: wait_kind(&condition),
-                            elapsed_ms: timeout_ms,
-                        }),
-                    });
+                    return Ok(wait_failed(WebPilotError::Timeout {
+                        kind: condition.describe(),
+                        elapsed_ms: timeout_ms,
+                    }));
                 }
                 Err(e) => {
                     // The poll's failure may be tab-gone truth in disguise:
@@ -293,18 +288,12 @@ impl LocalTransport {
                         Ok(typed) => self.reclassify_if_tab_gone(typed).await,
                         Err(e) => return Err(e),
                     };
-                    return Ok(ResponseData::Wait {
-                        success: false,
-                        error: Some(err),
-                    });
+                    return Ok(wait_failed(err));
                 }
             };
 
             return match Self::parse_bridge_response(raw) {
-                Ok(_) => Ok(ResponseData::Wait {
-                    success: true,
-                    error: None,
-                }),
+                Ok(answer) => Ok(waited(!rearmed && answer["already"] == true)),
                 Err(e) => {
                     let mut err = e
                         .downcast_ref::<WebPilotError>()
@@ -312,18 +301,45 @@ impl LocalTransport {
                         .unwrap_or_else(|| WebPilotError::Other {
                             detail: e.to_string(),
                         });
-                    // The bridge's per-round timer knows only its own
-                    // (post-re-arm) residual budget; the agent asked for
-                    // `timeout_ms` total. Report the full ask.
-                    if let WebPilotError::Timeout { elapsed_ms, .. } = &mut err {
-                        *elapsed_ms = timeout_ms;
+                    // One round knows only what was left of the budget; the agent
+                    // asked for all of it.
+                    if matches!(err, WebPilotError::Timeout { .. }) {
+                        err = WebPilotError::Timeout {
+                            kind: condition.describe(),
+                            elapsed_ms: timeout_ms,
+                        };
                     }
-                    Ok(ResponseData::Wait {
-                        success: false,
-                        error: Some(err),
-                    })
+                    Ok(wait_failed(err))
                 }
             };
+        }
+    }
+
+    /// Look at the text of the page until `condition` holds, and answer as the bridge
+    /// does for what it watches.
+    async fn watch_text(
+        &self,
+        condition: &WaitCondition,
+        deadline: std::time::Instant,
+    ) -> Result<Value> {
+        let mut already = true;
+        loop {
+            let began = std::time::Instant::now();
+            if self.text_holds(condition).await? {
+                self.read_text().await?;
+                return Ok(json!({ "success": true, "already": already }));
+            }
+            already = false;
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                let error = WebPilotError::Timeout {
+                    kind: "wait".into(),
+                    elapsed_ms: 0,
+                };
+                return Ok(json!({ "success": false, "error": error.to_wire() }));
+            }
+            let pause = (4 * (now - began)).max(std::time::Duration::from_millis(100));
+            tokio::time::sleep(pause.min(deadline - now)).await;
         }
     }
 

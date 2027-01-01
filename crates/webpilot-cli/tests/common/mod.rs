@@ -867,6 +867,55 @@ pub fn assert_observation_contract(run: impl Fn(&[&str]) -> Output, base: &str) 
     read(&["capture"]);
 }
 
+/// A result that is announced by something that comes and goes, and whose wording
+/// nobody knows beforehand, can be waited for.
+pub fn assert_wait_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
+    let read = |args: &[&str]| {
+        let output = run(args);
+        assert_eq!(code(&output), 0, "{args:?}: {}", stdout(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("JSON output")
+    };
+    read(&["capture", "--url", &format!("{base}/second")]);
+    read(&[
+        "eval",
+        r#"document.body.innerHTML = '<button>Refund</button><p id="out"></p><iframe srcdoc="<button>Pay</button>"></iframe>';
+        document.querySelector('iframe').onload = (e) => {
+          const inside = e.target.contentDocument;
+          inside.querySelector('button').onclick = () => setTimeout(() => inside.body.append('Paid'), 1200);
+        };
+        document.querySelector('button').onclick = () => {
+          setTimeout(() => { out.textContent = 'Working'; }, 1200);
+          setTimeout(() => { out.hidden = true; document.body.append('Ref R-77'); }, 3600);
+        }; 'ready'"#,
+    ]);
+    read(&["find", "--text", "Refund", "--click"]);
+    // It has not come yet, so it is not there: the wait must not pass that off as the end.
+    let early = read(&["wait", "text", "Working", "--gone"]);
+    assert_eq!(early["already"], true, "{early}");
+
+    read(&["find", "--role", "button"]);
+    let changed = run(&["wait", "change", "--capture"]);
+    let page = snapshot(&changed).page_lines().join("\n");
+    assert!(page.contains("Working"), "{page}");
+    // `#out` stays in the document, unpainted.
+    let gone = read(&["wait", "selector", "#out", "--gone"]);
+    assert_eq!(gone["already"], false, "{gone}");
+    let page = snapshot(&run(&["capture"])).page_lines().join("\n");
+    assert!(
+        page.contains("Ref R-77") && !page.contains("Working"),
+        "{page}"
+    );
+
+    // What an iframe shows is part of the page.
+    read(&["find", "--text", "Pay", "--click"]);
+    let paid = read(&["wait", "change"]);
+    assert_eq!(paid["already"], false, "{paid}");
+    read(&["wait", "text", "Paid"]);
+
+    let never = run(&["wait", "--timeout", "1", "change"]);
+    assert_eq!(code(&never), 5, "{}", stdout(&never));
+}
+
 /// `wait navigation` settles on a navigation since the previous command: one the
 /// wait sees commit, one still loading when it begins, or one that finished
 /// between the two commands, and on a history traversal whether or not the

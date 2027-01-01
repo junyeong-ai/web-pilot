@@ -9,7 +9,7 @@ import { inject, tabFrames } from "./inject.js";
 import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl, waitActiveFrameSettled, waitHistoryTraversed, waitNavigationSettled, watchMainFrameCommit } from "./navigation.js";
 import { whileDrawing } from "./rendering.js";
 import { framePlacement, nodeAt, resolveFrameWorld } from "./query.js";
-import { enterFrameOf, readPage } from "./page.js";
+import { beginAction, readPage } from "./page.js";
 import { rearmMonitors, takeDialogs } from "./state.js";
 
 // ── Action ─────────────────────────────────────────────────────────────────
@@ -49,11 +49,9 @@ async function runAction(command, tab) {
     await installDialogHandler(tab.id, await tabFrames(tab.id), command.accept_dialogs || acceptDialogs());
   }
 
-  // A control inside an iframe is acted on in its own frame.
-  const index = action.index ?? action.source;
-  if (index != null) {
+  if (!["navigate", "back", "forward", "reload"].includes(action.kind)) {
     try {
-      await enterFrameOf(tab.id, index, command.snapshot_id);
+      await beginAction(tab.id, action.index ?? action.source, command.snapshot_id);
     } catch (e) {
       return { type: "Action", success: false, error: exceptionErr(e), tab_id: String(tab.id) };
     }

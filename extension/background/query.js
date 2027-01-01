@@ -7,6 +7,7 @@ import { probeReadyState } from "./navigation.js";
 import { cdpSend, cdpSendEffect, cdpEnableRuntime, cdpReemitContexts, isStaleContext, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, sendToContent, sendToContentOnce } from "./content.js";
 import { inject } from "./inject.js";
+import { readText, textHolds } from "./page.js";
 import { whileDrawing } from "./rendering.js";
 
 // ── Eval ───────────────────────────────────────────────────────────────────
@@ -288,7 +289,8 @@ async function handleEval(command) {
 
 // ── Wait ───────────────────────────────────────────────────────────────────
 
-const navigationWaits = new Map();
+// How to cancel each wait that runs here rather than in the page.
+const waits = new Map();
 const WAIT_CANCELLED = Symbol("wait-cancelled");
 const TAB_CLOSED = Symbol("tab-closed");
 
@@ -324,14 +326,14 @@ async function waitIn(tab, command) {
     let removedListener;
     let timer;
     try {
-      await Promise.race([
+      const already = await Promise.race([
         new Promise((resolve) => {
           let awaited = null;
           committedListener = (d) => {
             if (d.tabId === tab.id && d.frameId === 0) awaited = d.documentId;
           };
           completedListener = (d) => {
-            if (d.tabId === tab.id && d.frameId === 0 && d.documentId === awaited) resolve();
+            if (d.tabId === tab.id && d.frameId === 0 && d.documentId === awaited) resolve(false);
           };
           chrome.webNavigation.onCommitted.addListener(committedListener);
           chrome.webNavigation.onCompleted.addListener(completedListener);
@@ -344,7 +346,7 @@ async function waitIn(tab, command) {
                 const current = frame?.documentId;
                 if (!current || current === seen || awaited !== null) return;
                 awaited = current;
-                if ((await probeReadyState({ tabId: tab.id, documentIds: [current] })) === "complete") resolve();
+                if ((await probeReadyState({ tabId: tab.id, documentIds: [current] })) === "complete") resolve(true);
               })
               .catch(() => {});
           }
@@ -362,10 +364,10 @@ async function waitIn(tab, command) {
         }),
         new Promise((_, rej) => { timer = setTimeout(() => rej(Symbol("navigation-timeout")), timeoutMs); }),
         new Promise((_, rej) => {
-          if (command.request_id != null) navigationWaits.set(command.request_id, () => rej(WAIT_CANCELLED));
+          if (command.request_id != null) waits.set(command.request_id, () => rej(WAIT_CANCELLED));
         }),
       ]);
-      return { type: "Wait", success: true };
+      return { type: "Wait", success: true, already };
     } catch (e) {
       if (e === WAIT_CANCELLED) return { type:"Wait", success:false, error:otherErr("Wait cancelled") };
       if (e === TAB_CLOSED) {
@@ -378,15 +380,15 @@ async function waitIn(tab, command) {
       return { type: "Wait", success: false, error: timeoutErr("navigation", timeoutMs) };
     } finally {
       clearTimeout(timer);
-      navigationWaits.delete(command.request_id);
+      waits.delete(command.request_id);
       if (committedListener) chrome.webNavigation.onCommitted.removeListener(committedListener);
       if (completedListener) chrome.webNavigation.onCompleted.removeListener(completedListener);
       if (removedListener) chrome.tabs.onRemoved.removeListener(removedListener);
     }
   }
 
-  // Selector / text / idle — delegate to bridge.js with the same condition
-  // shape. A document navigation mid-poll tears the content script down and
+  // `selector` and `idle` are watched in the page; text is read here, across the
+  // iframes, as a capture reads it. A document navigation mid-poll tears the content script down and
   // rejects the in-flight send — which does not invalidate the wait's intent:
   // the condition may well be satisfied by the NEW document (a redirect landing
   // on the page the agent is waiting for). Re-arm against it with the
@@ -395,24 +397,29 @@ async function waitIn(tab, command) {
   // — TabNotFound / FrameNotFound / BridgeUnavailable — are root causes and
   // surface immediately; only the untyped port-death class re-arms.
   const deadline = Date.now() + timeoutMs;
+  const value = cond.value == null ? "" : ` ${JSON.stringify(cond.value)}`;
+  const timedOut = timeoutErr(`wait ${cond.until}${value}${cond.gone ? " --gone" : ""}`, timeoutMs);
+  let rearmed = false;
   for (;;) {
     try {
       const frameGone = await frameVanishedError(tab.id, activeFrameId);
       if (frameGone) return { type: "Wait", success: false, error: frameGone };
-      await ensureBridge(tab.id, activeFrameId);
-      const remaining = Math.max(0, deadline - Date.now());
-      const r = await sendToContentOnce(
-        tab.id,
-        { type: "wait", request_id: command.request_id, condition: cond, timeout_ms: remaining },
-        activeFrameId,
-        remaining + 2000,
-      );
-      if (r.success) return { type: "Wait", success: true };
-      const error = r.error || timeoutErr("wait", timeoutMs);
-      // The bridge's per-round timer knows only its own (post-re-arm) residual
-      // budget; the agent asked for `timeoutMs` total. Report the full ask.
-      if (error.code === "Timeout") error.elapsed_ms = timeoutMs;
-      return { type: "Wait", success: false, error };
+      let r;
+      if (cond.until === "text" || cond.until === "change") {
+        r = await watchText(tab.id, cond, deadline, command.request_id);
+      } else {
+        await ensureBridge(tab.id, activeFrameId);
+        const remaining = Math.max(0, deadline - Date.now());
+        r = await sendToContentOnce(
+          tab.id,
+          { type: "wait", request_id: command.request_id, condition: cond, timeout_ms: remaining },
+          activeFrameId,
+          remaining + 2000,
+        );
+      }
+      if (r.success) return { type: "Wait", success: true, already: r.already && !rearmed };
+      // One round knows only what was left of the budget; the agent asked for all of it.
+      return { type: "Wait", success: false, error: r.error.code === "Timeout" ? timedOut : r.error };
     } catch (e) {
       // A thrown exception here is the bridge CALL failing, not the wait
       // condition timing out — the real timeout comes back as `r.error` above.
@@ -421,13 +428,31 @@ async function waitIn(tab, command) {
       // is the Timeout the in-page timer would have reported. Untyped BEFORE
       // the deadline is the document going away under the poll — re-arm.
       if (e?.code) return { type: "Wait", success: false, error: exceptionErr(e) };
-      if (Date.now() >= deadline) {
-        const desc = cond.value != null
-          ? `wait ${cond.until} ${JSON.stringify(String(cond.value))}`
-          : `wait ${cond.until}`;
-        return { type: "Wait", success: false, error: timeoutErr(desc, timeoutMs) };
-      }
+      if (Date.now() >= deadline) return { type: "Wait", success: false, error: timedOut };
+      rearmed = true;
     }
+  }
+}
+
+// Look at the text of the page until `cond` holds, and answer as the bridge does for
+// what it watches.
+async function watchText(tabId, cond, deadline, request_id) {
+  let cancelled = false;
+  waits.set(request_id, () => { cancelled = true; });
+  try {
+    for (let already = true; ; already = false) {
+      const began = Date.now();
+      if (await textHolds(tabId, cond)) {
+        await readText(tabId);
+        return { success: true, already };
+      }
+      if (cancelled) return { success: false, error: otherErr("Wait cancelled") };
+      const now = Date.now();
+      if (now >= deadline) return { success: false, error: timeoutErr("wait", now - began) };
+      await sleep(Math.min(Math.max(100, 4 * (now - began)), deadline - now));
+    }
+  } finally {
+    waits.delete(request_id);
   }
 }
 
@@ -583,8 +608,8 @@ async function handleFetch(command) {
 }
 
 async function handleWaitCancel(command) {
-  if (navigationWaits.has(command.request_id)) {
-    navigationWaits.get(command.request_id)();
+  if (waits.has(command.request_id)) {
+    waits.get(command.request_id)();
     return { type:"Wait", success:true };
   }
   // Without a live pinned tab there is no wait to cancel: it ran in that tab.

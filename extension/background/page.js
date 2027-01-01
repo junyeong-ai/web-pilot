@@ -8,7 +8,7 @@
 // its frame for as long as that document lives.
 
 import { PROBE_MS, activeFrameId, enterFrame, sleep } from "./session.js";
-import { BRIDGE_FILES, ensureBridge, sendToContent } from "./content.js";
+import { BRIDGE_FILES, ensureBridge, sendToContent, sendToContentOnce } from "./content.js";
 import { thrown } from "./errors.js";
 import { askFrames, tabFrames } from "./inject.js";
 
@@ -60,10 +60,26 @@ async function readText(tabId) {
   return { lines, truncated: frames.some(({ page }) => page.truncated) };
 }
 
-// Act in the frame that holds control `index` of the snapshot, until `leaveFrame`.
-async function enterFrameOf(tabId, index, snapshot_id) {
+// Whether `condition`, on the text of the page, holds now.
+async function textHolds(tabId, { until, value, gone }) {
+  const { lines, frames } = await readFrames(tabId, { type: "readText", peek: true });
+  if (until === "change") return frames.some(({ page }) => page.changed);
+  const normal = (text) => text.replace(/\s+/g, " ").trim().toLowerCase();
+  const text = normal(lines.map((line) => (line.parts ?? []).join("")).join(" "));
+  return text.includes(normal(value)) !== !!gone;
+}
+
+// Tell the page that an action begins, and act in the frame that holds control `index`
+// of the snapshot until `leaveFrame`.
+async function beginAction(tabId, index, snapshot_id) {
+  const message = { type: "beginAction", index, snapshot_id };
+  if (index == null) {
+    // A key goes to whatever has the focus, also where no bridge runs.
+    await sendToContentOnce(tabId, message, activeFrameId).catch(() => {});
+    return;
+  }
   await ensureBridge(tabId, activeFrameId);
-  const answer = await sendToContent(tabId, { type: "frameOf", index, snapshot_id }, activeFrameId);
+  const answer = await sendToContent(tabId, message, activeFrameId);
   if (answer.success === false) throw thrown(answer.error);
   if (answer.frame != null) enterFrame(answer.frame);
 }
@@ -86,7 +102,7 @@ async function readFrames(tabId, request) {
       continue;
     }
     const snapshot = { id: first.snapshot_id, first_index: nextIndex };
-    const { child, page, unread } = await readInside(tabId, frame, view, { ...request, area: view.area, snapshot }, positions);
+    const { child, page, unread } = await readInside(tabId, frame, view, { ...request, area: view.area, snapshot, since: first.last_command_at }, positions);
     lines.push({ parts, heading, depth, iframe: { url: page?.page_url ?? view.url, title: view.title, unread } });
     if (!page) continue;
     const inner = originOf(origin, view);
@@ -147,4 +163,4 @@ async function framePositions(tabId, holder, view) {
   }
 }
 
-export { enterFrameOf, readPage, readText };
+export { beginAction, readPage, readText, textHolds };

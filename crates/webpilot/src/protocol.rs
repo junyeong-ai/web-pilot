@@ -486,6 +486,10 @@ pub enum ResponseData {
     },
     Wait {
         success: bool,
+        /// The condition held when the wait began. Something that was to go away may
+        /// then not have come yet.
+        #[serde(default)]
+        already: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<WebPilotError>,
     },
