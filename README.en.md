@@ -80,8 +80,8 @@ The page you are on stays as it is: a URL opens in a new tab behind it, and only
 Each agent opens a tab and names it in every command. The tab works behind other tabs and windows and does not come to the front.
 
 ```bash
-webpilot tab new "https://example.com" --browser     # prints the tab ID
-webpilot capture --tab ID --browser
+webpilot capture --url "https://example.com" --tab new --browser     # reads it in a new tab and prints the tab ID
+webpilot find --text "Sign in" --click --tab ID --browser
 ```
 
 ---

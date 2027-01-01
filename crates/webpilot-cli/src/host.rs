@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use webpilot::protocol::TabRef;
 use webpilot::{WebPilotError, dirs, ipc, native_messaging};
 
 use crate::{assets, lockfile};
@@ -451,11 +452,6 @@ async fn handle_one_cli_request(
         .await;
     }
     let request: serde_json::Value = serde_json::from_str(line.trim())?;
-    let tab = request
-        .get("tab")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-
     let cli_id = request.get("id").cloned();
 
     // Gate every command on the version handshake. The extension Pings on
@@ -507,6 +503,15 @@ async fn handle_one_cli_request(
         Ok(command) => command,
         Err(e) => return reply_error(&mut writer, cli_id, e).await,
     };
+    let tab = request["tab"]
+        .as_str()
+        .map(|tab| TabRef::from(tab.to_owned()));
+    if let Some(Err(e)) = tab
+        .as_ref()
+        .map(|tab| tab.validate(command.loaded_url().is_some()))
+    {
+        return reply_error(&mut writer, cli_id, e).await;
+    }
 
     // Browser mode writes its screenshots and PDFs into the same artifact root
     // headless does, and this host outlives every CLI that talks to it — so the

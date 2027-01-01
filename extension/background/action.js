@@ -89,7 +89,7 @@ async function runAction(command, tab, requests) {
             id: String(tabId),
             url: landed?.url || action.url,
             title: landed?.title ?? "",
-            pinned: true,
+            pinned: !inNamedTab,
             viewed: viewed?.id === tabId,
           };
         }

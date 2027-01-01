@@ -26,7 +26,46 @@ pub struct Request {
     /// pinned tab. It travels with the command because callers share the pin: one
     /// that moved the pin first could find it moved again by another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tab: Option<String>,
+    pub tab: Option<TabRef>,
+}
+
+/// The tab a caller names, `new` or an ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum TabRef {
+    /// One that is opened for the URL the command loads.
+    New,
+    Id(String),
+}
+
+impl TabRef {
+    /// Whether a command that loads a URL, or does not, can act in it.
+    pub fn validate(&self, loads_url: bool) -> Result<(), crate::WebPilotError> {
+        if *self == Self::New && !loads_url {
+            return Err(crate::WebPilotError::InvalidArgument {
+                detail: "a new tab is opened for a URL, and this command loads none: load the URL in a new tab first, then name the tab's ID".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl From<String> for TabRef {
+    fn from(name: String) -> Self {
+        match name.as_str() {
+            "new" => Self::New,
+            _ => Self::Id(name),
+        }
+    }
+}
+
+impl From<TabRef> for String {
+    fn from(tab: TabRef) -> Self {
+        match tab {
+            TabRef::New => "new".into(),
+            TabRef::Id(id) => id,
+        }
+    }
 }
 
 impl Request {

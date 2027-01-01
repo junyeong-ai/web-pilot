@@ -148,8 +148,14 @@ function pinTab(tabId, { borrowed = false } = {}) {
   chrome.storage.session?.set({ pin });
 }
 
-// Run the next command in the tab its request names, until `leaveTab`.
+// Run the next command in the tab its request names, until `leaveTab`: `new` is one that
+// `navigateBoundTab` opens for the URL the command loads.
 async function enterTab(tabId) {
+  if (tabId === "new") {
+    inNamedTab = true;
+    actIn({ tabId: null, borrowed: false });
+    return;
+  }
   const tab = /^\d+$/.test(tabId) ? await chrome.tabs.get(Number(tabId)).catch(() => null) : null;
   if (!tab) throw tabGone(tabId);
   inNamedTab = true;

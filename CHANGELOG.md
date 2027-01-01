@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--tab new` opens a tab for the URL of `capture --url` or `action navigate`, reads it in
+  the same call and names its ID. The pinned tab, which other agents may be working in,
+  stays pinned; `tab new` moves it. The MCP `browser_navigate` takes `tab: "new"`.
+
+### Changed
+
+- The text form of a capture that saves only a file names the tab it was taken in, in the
+  line that other captures start with.
+
 ### Fixed
 
 - A click, a typed text or an upload right after a page opened was reported as done and

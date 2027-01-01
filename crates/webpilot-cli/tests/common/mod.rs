@@ -1253,23 +1253,30 @@ pub fn assert_console_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
 }
 
 /// A command that names a tab acts there, in view or not, and leaves the pinned tab
-/// pinned; a new tab that fails to load is closed and leaves it pinned too.
+/// pinned, also when it opens the tab; one that fails to load is closed.
 pub fn assert_tab_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
-    let open = |path: &str| {
-        let output = run(&["tab", "new", &format!("{base}{path}")]);
+    let open = |command: &[&str], path: &str| {
+        let output = run(&[command, &[&format!("{base}{path}")]].concat());
         serde_json::from_str::<serde_json::Value>(&stdout(&output)).unwrap()
     };
+    let capture = ["capture", "--tab", "new", "--url"];
+    let navigate = ["action", "navigate", "--tab", "new"];
     let pinned_at = |path: &str| {
         let status = stdout(&run(&["status"]));
         assert!(status.contains(path), "pinned elsewhere: {status}");
     };
-    let behind = open("/second")["id"].as_str().unwrap().to_owned();
-    let pinned = open("/controls")["id"].as_str().unwrap().to_owned();
+    let pinned = open(&["tab", "new"], "/controls")["id"].take();
+    let opened = open(&navigate, "/frame")["new_tab"].take();
+    assert_eq!(opened["pinned"], false, "{opened}");
+    let behind = open(&capture, "/second")["tab_id"].take();
+    let behind = behind.as_str().expect("the capture names its tab");
+    pinned_at("/controls");
+    assert_eq!(code(&run(&["capture", "--tab", "new"])), 7);
 
     // Chrome draws no frame of a tab that is not in view, unless it is made to.
     let drawn = run(&[
         "--tab",
-        &behind,
+        behind,
         "eval",
         "new Promise((done) => requestAnimationFrame(() => done(location.pathname)))",
     ]);
@@ -1280,16 +1287,18 @@ pub fn assert_tab_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
     );
     pinned_at("/controls");
 
-    let failed = open("/empty503")["error"].take();
-    assert_eq!(failed["code"], "NavigationFailed", "{failed}");
-    assert_eq!(failed["pinned_tab"], *pinned, "{failed}");
-    assert!(
-        failed["message"].as_str().unwrap().contains("HTTP 503"),
-        "{failed}"
-    );
-    pinned_at("/controls");
-    let gone = run(&["--tab", failed["closed_tab"].as_str().unwrap(), "eval", "1"]);
-    assert_eq!(code(&gone), 4, "{}", stdout(&gone));
+    for command in [&["tab", "new"][..], &capture] {
+        let failed = open(command, "/empty503")["error"].take();
+        assert_eq!(failed["code"], "NavigationFailed", "{failed}");
+        assert_eq!(failed["pinned_tab"], pinned, "{failed}");
+        assert!(
+            failed["message"].as_str().unwrap().contains("HTTP 503"),
+            "{failed}"
+        );
+        pinned_at("/controls");
+        let gone = run(&["--tab", failed["closed_tab"].as_str().unwrap(), "eval", "1"]);
+        assert_eq!(code(&gone), 4, "{}", stdout(&gone));
+    }
 }
 
 /// One capture shows the page as it reads, iframes included, and every number in it

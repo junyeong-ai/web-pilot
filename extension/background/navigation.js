@@ -1,7 +1,7 @@
 // Navigation settle: commit watch, settled-wait, and document readiness.
 // Mirrors the navigation half of transport/local/mod.rs.
 
-import { PROBE_MS, activeTabBorrowed, activeTabOrThrow, currentPin, navigationTimeoutMs, pageLimitMs, pinTab, recordOpenedTab, restorePin, setActiveFrameId, sleep } from "./session.js";
+import { PROBE_MS, activeTabBorrowed, activeTabOrThrow, currentPin, navigationTimeoutMs, pageLimitMs, pin, pinTab, recordOpenedTab, restorePin, setActiveFrameId, sleep } from "./session.js";
 import { cdpSend, withCdp } from "./cdp.js";
 import { inject } from "./inject.js";
 import { rearmNetworkMonitor } from "./state.js";
@@ -363,9 +363,10 @@ async function waitActiveFrameSettled(tabId, frameId, beforeDocId) {
   }
 }
 
-// Load `url` in the agent's own tab, the pinned one or the one the command names,
-// or open and pin a tab of its own when nothing is pinned, the pin is borrowed, or
-// `newTab` asks for one — a URL load never replaces a page the user is browsing.
+// Load `url` in the agent's own tab, the pinned one or the one the command names, or
+// open a tab of its own when the command names a new one, nothing is pinned, the pin is
+// borrowed, or `newTab` asks for one — a URL load never replaces a page the user is
+// browsing. The tab it opens is pinned, unless the command named it.
 // This is the single path for a top-level URL load, shared by `action navigate`,
 // `capture --url` and `tab new` so they can't drift: navigate is how an agent
 // REACHES an http page, so it must succeed from a non-http start exactly as
@@ -441,7 +442,7 @@ async function navigateBoundTab(url, { newTab = false, onTab = async () => {} } 
     if (!existing) {
       await chrome.tabs.remove(tabId).catch(() => {});
       restorePin(previous);
-      const pinned = previous.tabId == null ? null : await chrome.tabs.get(previous.tabId).catch(() => null);
+      const pinned = pin.tabId == null ? null : await chrome.tabs.get(pin.tabId).catch(() => null);
       e.data = { ...e.data, closed_tab: String(tabId), pinned_tab: pinned && String(pinned.id) };
     }
     throw e;

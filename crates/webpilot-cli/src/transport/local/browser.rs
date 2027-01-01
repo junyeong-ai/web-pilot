@@ -4,7 +4,7 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use webpilot::WebPilotError;
-use webpilot::protocol::{FrameSelector, ResponseData, RunMode, StatusInfo};
+use webpilot::protocol::{FrameSelector, ResponseData, RunMode, StatusInfo, TabRef};
 use webpilot::types::{Download, FrameInfo, PinState, TabInfo};
 
 use super::{LocalTransport, action_success, page_in_context, target_in_context};
@@ -264,80 +264,61 @@ impl LocalTransport {
         })
     }
 
-    pub(super) async fn do_tab_new(&mut self, url: &str) -> Result<ResponseData> {
-        // The tab the agent is bound to now — restored if this `tab new` fails, so
-        // a bad URL never strands an orphan tab or silently drifts the pin onto a
-        // `chrome-error://` page. This is `navigate`'s no-leak contract: a failed
-        // load leaves the agent exactly where it started.
-        let prev_target = self.target_id.clone();
-
-        // Open the tab BLANK, then drive the requested load through
-        // `navigate_reconnect` — the very path `action navigate` uses.
-        // `Target.createTarget(about:blank)` is instant and always lands a stable
-        // page, so the switch's existence guards never race a refused-URL
-        // error-page transition (the source of an occasional false `TabNotFound`).
-        // The load then reuses `navigate`'s fast, typed failure detection
-        // (`Page.navigate`'s `errorText` → NavigationFailed at once) instead of a
-        // bespoke settle-then-`unreachableUrl` probe that waits the whole
-        // navigation timeout on a refused URL. One load-and-failure path for both
-        // commands, by construction.
-        let target_id = self
+    /// Load `url` in the tab this command acts in. One that is opened for it is closed
+    /// again when the load fails, so a bad URL leaves no tab behind.
+    pub(super) async fn load_url(&mut self, url: &str) -> Result<Vec<Download>> {
+        if self.tab != Some(TabRef::New) {
+            return self.navigate_reconnect(url).await;
+        }
+        let before = self.target_id.clone();
+        let pinned_tab = self.pin_vanished.is_none().then(|| before.clone());
+        // Blank first: a tab created on a URL that is refused turns into an error page
+        // while it is being attached, and `navigate_reconnect` reports why at once.
+        let opened = self
             .browser
             .create_target("about:blank", self.browser_context_id.as_deref())
             .await?;
-        // A new tab becomes the active one — same UX as `chrome.tabs.create`
-        // in browser mode. Rebind through the `tab switch` path so a
-        // long-lived transport (the MCP server) acts on the tab it just
-        // created, not the page it was bound to before.
-        match self.do_tab_switch(&target_id).await? {
-            ResponseData::Action { success: true, .. } => {}
-            other => {
-                self.rollback_tab_new(&target_id, &prev_target).await;
-                return Ok(other);
-            }
-        }
-        // Load the URL exactly as `navigate` does: a refused/DNS failure is a
-        // typed `NavigationFailed` (fast, via `Page.navigate`'s `errorText`), and a
-        // failed open rolls back to the agent's previous tab — `navigate`'s no-leak
-        // contract, now literally the same code.
-        let downloads: Vec<Download> = match self.navigate_reconnect(url).await {
-            Ok(downloads) => downloads,
-            Err(e) => {
-                self.rollback_tab_new(&target_id, &prev_target).await;
-                return Err(WebPilotError::NewTabClosed {
-                    cause: Box::new(crate::into_webpilot_error(e)),
-                    closed_tab: target_id,
-                    pinned_tab: Some(self.target_id.clone()),
-                }
-                .into());
-            }
+        self.tab = Some(TabRef::Id(opened.clone()));
+        let error = match self.load_in(&opened, url).await {
+            Ok(downloads) => return Ok(downloads),
+            Err(error) => error,
         };
-        let url = self
-            .eval_in_active("location.href")
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| url.to_string());
-        let title = self
-            .eval_in_active("document.title")
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default();
+        let _ = self
+            .browser
+            .close_target(&opened, webpilot::settings::timeouts().cdp_send)
+            .await;
+        let _ = self.bind_target(&before).await;
+        Err(WebPilotError::NewTabClosed {
+            cause: Box::new(crate::into_webpilot_error(error)),
+            closed_tab: opened,
+            pinned_tab,
+        }
+        .into())
+    }
+
+    async fn load_in(&mut self, tab: &str, url: &str) -> Result<Vec<Download>> {
+        if let ResponseData::Error { error } = self.do_tab_switch(tab).await? {
+            return Err(error.into());
+        }
+        // The tab is followed from before its first request.
+        if self.requests.is_some() {
+            self.follow_requests(false).await;
+        }
+        self.navigate_reconnect(url).await
+    }
+
+    pub(super) async fn do_tab_new(&mut self, url: &str) -> Result<ResponseData> {
+        self.tab = Some(TabRef::New);
+        let downloads = self.load_url(url).await?;
+        self.tab = None;
+        super::write_persisted_active_tab(self.persisted_context_key(), &self.target_id)?;
         Ok(ResponseData::Action {
             success: true,
             tab_id: None,
             error: None,
             dom: None,
             url_changed: None,
-            new_tab: Some(TabInfo {
-                id: target_id,
-                url,
-                title,
-                pinned: true,
-                viewed: false,
-            }),
+            new_tab: Some(self.bound_tab().await),
             capture_error: None,
             asks_for_file: false,
             downloads,
@@ -345,22 +326,17 @@ impl LocalTransport {
         })
     }
 
-    /// Roll back a failed `tab new`: close the just-created tab and re-pin the
-    /// tab the agent was on before it. A failed `tab new` must leave the agent
-    /// exactly where it started — `navigate`'s no-leak contract, where a bad URL
-    /// never strands a tab or drifts the pin onto a `chrome-error://` page.
-    /// Best-effort: the orphan is closed and the previous pin restored; if the
-    /// previous tab itself vanished the re-pin can't bind, but the orphan is gone.
-    async fn rollback_tab_new(&mut self, orphan: &str, prev: &str) {
-        let _ = self
-            .browser
-            .close_target(orphan, webpilot::settings::timeouts().cdp_send)
-            .await;
-        if prev != orphan {
-            // Restoring the agent's previous tab is a plain `tab switch` back, so
-            // the rollback lands the agent exactly where a `tab switch` would,
-            // monitor included, even if `prev` was navigated out-of-band meanwhile.
-            let _ = self.do_tab_switch(prev).await;
+    /// The tab this command acts in, as it is now.
+    pub(super) async fn bound_tab(&self) -> TabInfo {
+        let title = self.eval_in_active("document.title").await.ok();
+        TabInfo {
+            id: self.target_id.clone(),
+            url: self.bound_target_url().await,
+            title: title
+                .and_then(|title| title.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            pinned: self.tab.is_none(),
+            viewed: false,
         }
     }
 
