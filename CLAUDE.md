@@ -58,7 +58,8 @@ and what neither the code, the output nor an error tells them at the moment they
   (`capture_error`). `replaySafe` in `content.js` lists the bridge messages that are safe to send twice.
 - **An effect never lands on a page the agent did not choose.** In browser mode only a read may borrow the tab the user
   is viewing (`resolveTabForRead()`); what changes a page uses `resolveActiveTab()`, and every URL load goes through
-  `navigateBoundTab()`. A tab or frame that vanished is a typed error, never a silent fallback.
+  `navigateBoundTab()`, or `load_url()` in headless. A tab or frame that vanished is a typed error, never a silent
+  fallback.
 - **The page is hostile.** It can read and forge anything in the MAIN world, so state the agent relies on stays in the
   bridge's isolated world, and what is read back from MAIN is checked for shape and never taken as proof. A
   page-controlled string is clipped with `clip()` when extracted and passes `line_safe` or `page_text` when rendered,
@@ -81,6 +82,9 @@ monitors and BiDi. Also settled:
   is state to create, expire and clean up, and the tab ID already is that state.
 - The browser that connected first serves `--browser` until it quits. Were the last one served, a browser the user opens
   would take over the commands of a running task.
+- An action on a control waits for the page's load, up to `settle_ms`; a reading does not. Readings that waited for all
+  scripts took twice as long on 38 sites and met almost as many dead controls, and advertisements can keep a page
+  loading for good.
 - The `row` text of a listing is shown, not checked. Otherwise every action in a row that holds a clock or a price would
   be refused as stale.
 - The MCP server speaks JSON-RPC without a protocol crate and exposes page interaction only. Cookies, sessions, device

@@ -158,7 +158,7 @@ For other MCP hosts, register it like this. `args` also takes `--browser` or `--
 
 - It offers 23 `browser_*` tools for reading and operating pages. Cookies, sessions, devices and policy stay in the CLI.
 - Action tools return what is in view after the action. Pass `capture: false` to skip that.
-- **When several agents use the same Chrome**, through one server or several, each opens its own tab with `browser_tabs` and passes that ID as `tab`. To separate cookies too, give each server its own `--context`.
+- **When several agents use the same Chrome**, through one server or several, each opens its own tab with `browser_navigate` and `tab: "new"`, and passes the ID it gets as `tab` from then on. To separate cookies too, give each server its own `--context`.
 - It supports MCP 2026-07-28, 2025-11-25 and 2025-06-18.
 
 ### How it fits together
