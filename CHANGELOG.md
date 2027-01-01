@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `wait --timeout` above 60 seconds is kept in browser mode.
 - A failed connection to the user's Chrome says that Chrome is not running or its
   extension is off, not `Connection refused`.
+- Contexts no longer leave two empty files behind each.
 
 ## [0.16.0] - 2026-12-25
 
