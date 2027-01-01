@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Frames inside a frame are read right after the page loads.
+- In the user's Chrome, the fields of an iframe without an address of its own, such as a
+  text editor, can be filled, and in both modes `frame` enters it.
 
 ## [0.18.0] - 2027-01-01
 

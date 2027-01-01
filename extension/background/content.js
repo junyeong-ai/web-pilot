@@ -36,7 +36,7 @@ async function frameVanishedError(tabId, frameId, frames = null) {
   // getAllFrames resolves `null` (not a rejection) when the tab is gone, so the
   // `.catch` alone would not guard it — the `list &&` does.
   const list = frames || (await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null));
-  if (list && list.some((f) => f.frameId === frameId && f.url?.startsWith("http"))) return null;
+  if (list && list.some((f) => f.frameId === frameId)) return null;
   // A non-array result means the TAB could not be probed at all — split it the
   // way ensureBridge does (a gone tab makes any frame answer moot): a closed
   // tab is TabNotFound, the root cause the agent must recover from via `tab`,

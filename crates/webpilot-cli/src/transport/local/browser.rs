@@ -29,7 +29,7 @@ fn ambiguous_frame_switch(hits: &[&FrameInfo], what: String) -> ResponseData {
         url: None,
         error: Some(WebPilotError::InvalidArgument {
             detail: format!(
-                "{} frames match {what} — refine it or use `frame predicate` to pick one: {urls}",
+                "{} frames match {what} — refine it or pick one by a predicate: {urls}",
                 hits.len()
             ),
         }),
@@ -423,13 +423,7 @@ impl LocalTransport {
 
         let forest = self.frame_forest().await?;
 
-        // Only HTTP(S) subframes are switch targets, in browser mode too: a named
-        // `about:blank` / `srcdoc` / `data:` / `file:` iframe is none.
-        let subframes = || {
-            forest
-                .iter()
-                .filter(|f| !f.info.is_main && f.info.url.starts_with("http"))
-        };
+        let subframes = || forest.iter().filter(|f| !f.info.is_main);
         // A held frame gives neither its name nor an answer to a predicate.
         let candidates: Vec<&FrameInfo> =
             subframes().filter(|f| !f.held).map(|f| &f.info).collect();
