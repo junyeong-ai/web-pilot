@@ -103,7 +103,8 @@ pub async fn send_request(request: &Request) -> Result<serde_json::Value, IpcErr
     send_to(&socket_path(), &serde_json::to_value(request)?, timeout).await
 }
 
-/// Bind the IPC server (Host side). Removes any stale socket file.
+/// Bind the IPC server (Host side), replacing the socket an exited host left. The
+/// caller holds the lock that makes it the only host to do so.
 pub async fn start_server() -> Result<UnixListener, IpcError> {
     let path = socket_path();
 
