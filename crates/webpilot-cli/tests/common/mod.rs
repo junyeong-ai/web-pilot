@@ -289,6 +289,25 @@ pub const REDIR_TARGET: &str = r#"<!doctype html><html><head><title>redir-target
 pub const HELD_LOAD: &str = r#"<!doctype html><html><head><title>held-load</title></head>
 <body><img src="/slow"></body></html>"#;
 
+/// Controls that are not painted yet take a press: a row's buttons shown on hover
+/// and a checkbox drawn by its label. The dialog beside them is closed, and the
+/// link starts with a badge positioned away from its text, out of the pointer's way.
+pub const CONTROLS: &str = r##"<!doctype html><html><head><title>controls</title><style>
+.onhover { opacity: 0 }
+.closed { position: fixed; inset: 0; opacity: 0; pointer-events: none }
+.drawn { position: absolute; width: 1px; height: 1px; clip: rect(0, 0, 0, 0) }
+.badge { position: absolute; left: 5px; top: 5px; width: 8px; height: 8px; pointer-events: none }
+</style></head><body><p>&nbsp;</p>
+<section id="orders" aria-label="Orders" tabindex="0"><table>
+<tr><td>#1001</td><td class="onhover"><button onclick="document.title='refund 1001'">Refund</button></td></tr>
+<tr><td>#1002</td><td class="onhover"><button onclick="document.title='refund 1002'">Refund</button></td></tr>
+</table></section>
+<div class="closed"><button>Discard</button></div>
+<label><input type="checkbox" class="drawn" id="terms"> Accept terms</label>
+<p><a id="inbox" href="#inbox"><i class="badge"></i>Inbox</a></p>
+<select id="plan"><option value="f">Free</option><option value="t">Team</option></select>
+</body></html>"##;
+
 /// What a pointer can do, in a page small enough for an iframe. Reports into
 /// `window.done`.
 pub const PAD: &str = r#"<!doctype html><html><head><title>pad</title><style>
@@ -447,7 +466,9 @@ pub fn spawn_server() -> String {
                     );
                     return;
                 }
-                let (body, extra_headers) = if req.starts_with("GET /pad") {
+                let (body, extra_headers) = if req.starts_with("GET /controls") {
+                    (CONTROLS, "")
+                } else if req.starts_with("GET /pad") {
                     (PAD, "")
                 } else if req.starts_with("GET /twoframes") {
                     (TWOFRAMES, "")

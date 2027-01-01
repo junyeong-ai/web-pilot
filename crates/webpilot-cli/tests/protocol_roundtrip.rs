@@ -632,7 +632,7 @@ fn action_kind_matches_action_wire_tag() {
         (
             Action::Select {
                 index: 1,
-                value: "v".into(),
+                option: "v".into(),
             },
             ActionKind::Select,
             "select",

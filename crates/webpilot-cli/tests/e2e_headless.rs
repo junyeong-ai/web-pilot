@@ -4699,6 +4699,47 @@ fn headless_behavioral_flow() {
 
     common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_pointer_contract(|args| fx.run(args), &base);
+
+    // A control that takes a press is listed whether or not it is painted, and two
+    // that read the same say which row they are in. What only holds controls is
+    // known by its name, so `find --text` reaches the control.
+    let controls = fx.run(&["capture", "--url", &format!("{base}/controls")]);
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&controls)).unwrap();
+    let listed = listed["elements"].as_array().unwrap();
+    let refunds: Vec<_> = listed.iter().filter(|e| e["text"] == "Refund").collect();
+    assert_eq!(refunds.len(), 2, "{listed:?}");
+    assert_eq!(refunds[1]["row"], "#1002 Refund");
+    assert_eq!(refunds[1]["transparent"], true);
+    assert!(!listed.iter().any(|e| e["text"] == "Discard"), "{listed:?}");
+    let orders = listed.iter().find(|e| e["id"] == "orders").unwrap();
+    assert_eq!(
+        (&orders["text"], &orders["name"]),
+        (&"".into(), &"Orders".into())
+    );
+
+    let refund = refunds[1]["index"].to_string();
+    let (terms, inbox) = (index_of(&controls, "terms"), index_of(&controls, "inbox"));
+    let plan = index_of(&controls, "plan");
+    for args in [
+        ["click", &refund, ""],
+        ["click", &terms, ""],
+        ["click", &inbox, ""],
+        ["select", &plan, "Team"],
+    ] {
+        let args: Vec<_> = args.into_iter().filter(|arg| !arg.is_empty()).collect();
+        let acted = fx.run(&[&["action"], &args[..]].concat());
+        assert_eq!(code(&acted), 0, "{args:?}: {}", stdout(&acted));
+    }
+    let state = fx.run(&[
+        "eval",
+        "[document.title, document.querySelector(':checked').id, location.hash, document.getElementById('plan').value].join()",
+    ]);
+    assert!(
+        stdout(&state).contains("refund 1002,terms,#inbox,t"),
+        "{}",
+        stdout(&state)
+    );
+
     common::assert_navigation_wait_contract(|args| fx.run(args), &base);
     common::assert_observation_contract(|args| fx.run(args), &base);
     let setup = fx.run(&["eval", "document.getElementById('victim').onclick=()=>{window.executed++;const start=performance.now();while(performance.now()-start<1200){}};'ready'"]);

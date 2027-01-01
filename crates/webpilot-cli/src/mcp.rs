@@ -68,7 +68,9 @@ snapshot, a navigation to another document, or a change to the element makes an 
 (StaleSnapshot): take a new snapshot instead of retrying. Acting tools return a fresh snapshot \
 unless capture is false; it lists the elements in view and the ones the action added, while \
 browser_snapshot lists the whole page. browser_find searches every indexed element, including ones a \
-shortened listing omits, and takes a new snapshot: use its snapshot_id afterwards.
+shortened listing omits, and takes a new snapshot: use its snapshot_id afterwards. [transparent] marks \
+a control the page shows only on hover: act on it as on any other. row tells elements that read the \
+same apart by the row they are in.
 Every snapshot names its tab ('in tab N'). Tools act in the pinned tab unless they pass tab; a tool \
 given a snapshot_id acts in that snapshot's tab. Neither moves the pin, which is one per browser and \
 shared with every other agent there: open your own tab with browser_tabs new and pass it as tab from \
@@ -1288,14 +1290,14 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_select",
             "title": "Select option",
-            "description": "Select an option by value in the <select> element at the given index.",
+            "description": "Select an option of the <select> element at the given index.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "index": index,
-                    "value": { "type": "string", "description": "The option value to select." },
+                    "option": { "type": "string", "description": "The option's label as the listing shows it, or its value." },
                 },
-                "required": ["index", "value"],
+                "required": ["index", "option"],
                 "additionalProperties": false,
             },
         },

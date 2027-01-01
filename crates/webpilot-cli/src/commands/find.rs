@@ -54,6 +54,27 @@ pub struct FindArgs {
     pub capture: bool,
 }
 
+/// One match, with what tells it from the others. Every page-controlled field is
+/// line-safed: a `\n` in an id, the text, or a landmark would otherwise forge an
+/// extra match row.
+fn match_line(el: &InteractiveElement) -> String {
+    let mut line = format!("[{}] {}", el.index, el.tag);
+    if let Some(id) = &el.id {
+        line.push_str(&format!("#{}", line_safe(id)));
+    }
+    line.push_str(&format!(" \"{}\"", line_safe(el.shown_text())));
+    if el.spatial.transparent {
+        line.push_str(" [transparent]");
+    }
+    if let Some(row) = &el.semantics.row {
+        line.push_str(&format!(" row=\"{}\"", line_safe(row)));
+    }
+    if let Some(landmark) = &el.spatial.landmark {
+        line.push_str(&format!(" @{}", line_safe(landmark)));
+    }
+    line
+}
+
 pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<CommandOutput> {
     let named: [(&str, &Option<String>); 5] = [
         ("role", &args.role),
@@ -153,30 +174,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
     let total = matches.len();
     let listed = &matches[..total.min(webpilot::settings::get().capture.max_elements)];
 
-    let human_lines: Vec<String> = listed
-        .iter()
-        .map(|el| {
-            // Every page-controlled field is line-safed: a `\n` in an id, the
-            // text, or a landmark would otherwise forge an extra match row.
-            let id_suffix = el
-                .id
-                .as_deref()
-                .map(|i| format!("#{}", line_safe(i)))
-                .unwrap_or_default();
-            let landmark = el
-                .spatial
-                .landmark
-                .as_deref()
-                .map(|l| format!(" @{}", line_safe(l)))
-                .unwrap_or_default();
-            format!(
-                "[{}] {}{id_suffix} \"{}\"{landmark}",
-                el.index,
-                el.tag,
-                line_safe(el.shown_text())
-            )
-        })
-        .collect();
+    let mut human_lines: Vec<String> = listed.iter().map(|el| match_line(el)).collect();
     let summary = if listed.len() < total {
         format!(
             "({total} matches, {} shown — narrow the filter)",
@@ -192,7 +190,6 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
         "count": total,
         "matches_truncated": listed.len() < total,
     });
-    let mut human_lines = human_lines;
     if let Some(id) = &snapshot.snapshot_id {
         let tab = snapshot
             .tab_id
@@ -210,18 +207,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
     // bare `find` (no action) lists its matches up to the render bound, and says
     // how many it had — that is its job.
     if (args.click || args.fill.is_some()) && matches.len() > 1 {
-        let listed: Vec<String> = matches
-            .iter()
-            .take(5)
-            .map(|el| {
-                format!(
-                    "[{}] {} \"{}\"",
-                    el.index,
-                    el.tag,
-                    line_safe(el.shown_text())
-                )
-            })
-            .collect();
+        let listed: Vec<String> = matches.iter().take(5).map(|el| match_line(el)).collect();
         return Err(webpilot::WebPilotError::InvalidArgument {
             detail: format!(
                 "{} elements match the filter; narrow it or act on one by index: {}{}",

@@ -55,6 +55,8 @@ Step 1 prints:
 | `"Sign in"` | Visible name or placeholder |
 | `@form` | The region the element is in (navigation, main, form, …) |
 | Leading `*` | New since the previous capture |
+| `[transparent]` | The page shows it only on hover. It can be acted on as it is. |
+| `row="#1002 …"` | The row it is in, where several elements read the same |
 | `not shown` · `clipped` · `shortened` · `not listed` | Something is missing from the list |
 
 ### Read, act, check
