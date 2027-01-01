@@ -105,6 +105,9 @@ pub(crate) fn dom_extra_lines(extra: &serde_json::Map<String, serde_json::Value>
                 .map(|v| format!("{label}: {}", line_safe_clip(v, 200)))
         })
         .collect();
+    if extra.get("wait_already") == Some(&serde_json::Value::Bool(true)) {
+        lines.push(format!("Wait: {}", crate::commands::wait::ALREADY));
+    }
     // The screenshot's saved dimensions are numbers, so the string label table
     // skips them — surface them with the downscale ratio when one was applied,
     // so an agent reading the human/MCP render can map image pixels back to

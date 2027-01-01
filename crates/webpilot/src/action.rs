@@ -194,6 +194,14 @@ impl Action {
         }
     }
 
+    /// Whether the action loads a page rather than acting on the one that is there.
+    pub fn leaves_page(&self) -> bool {
+        matches!(
+            self,
+            Self::Navigate { .. } | Self::Back | Self::Forward | Self::Reload
+        )
+    }
+
     pub fn kind(&self) -> ActionKind {
         use Action as A;
         match self {

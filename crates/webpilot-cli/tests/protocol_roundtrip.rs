@@ -82,6 +82,7 @@ fn wait_condition_is_tagged() {
         request_id: None,
         condition: WaitCondition::Selector {
             value: ".loading".into(),
+            gone: true,
         },
         timeout_ms: 5_000,
     };

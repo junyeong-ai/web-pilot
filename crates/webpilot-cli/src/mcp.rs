@@ -832,11 +832,7 @@ async fn call_tool<T: Transport>(
                     action,
                     accept_dialogs: bool_arg(args, "accept_dialogs")?,
                     timeout: timeout_arg(args)?,
-                    capture: args
-                        .get("capture")
-                        .map(|_| bool_arg(args, "capture"))
-                        .transpose()?
-                        .unwrap_or(true),
+                    capture: capture_arg(args)?,
                     snapshot_id: args
                         .get("snapshot_id")
                         .map(|_| str_arg(args, "snapshot_id"))
@@ -943,16 +939,22 @@ async fn call_tool<T: Transport>(
             if let Some(until) = args.get("until") {
                 cond.insert("until".into(), until.clone());
             }
-            if let Some(value) = args.get("value") {
-                cond.insert("value".into(), value.clone());
+            for field in ["value", "gone"] {
+                if let Some(value) = args.get(field) {
+                    cond.insert(field.into(), value.clone());
+                }
             }
             let condition = serde_json::from_value(Value::Object(cond)).map_err(|e| {
                 WebPilotError::InvalidArgument {
                     detail: format!("invalid wait condition: {e}"),
                 }
             })?;
-            let timeout_ms = timeout_ms_arg(args)?.unwrap_or(10_000);
-            wait::dispatch(transport, condition, timeout_ms, request_id).await
+            let wait = wait::WaitArgs {
+                condition,
+                timeout: timeout_arg(args)?.unwrap_or(Duration::from_secs(10)),
+                capture: capture_arg(args)?,
+            };
+            wait::dispatch(transport, wait, request_id).await
         }
         other => {
             return Err(WebPilotError::InvalidArgument {
@@ -1105,6 +1107,11 @@ fn bool_arg(args: &Value, key: &str) -> std::result::Result<bool, WebPilotError>
             detail: format!("{key} must be a boolean"),
         }),
     }
+}
+
+/// Whether an acting tool shows the page it leaves, which it does unless told not to.
+fn capture_arg(args: &Value) -> std::result::Result<bool, WebPilotError> {
+    Ok(args.get("capture").is_none() || bool_arg(args, "capture")?)
 }
 
 /// The exposed tool surface, with JSON Schemas. Curated to the agent loop —
@@ -1414,12 +1421,14 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_wait",
             "title": "Wait for condition",
-            "description": "Wait until a selector or text appears, the page has moved to another document since the last call on it and it loads, or the DOM stays unchanged for 500 ms (idle; not network idle). A same-document route change is no navigation.",
+            "description": "Wait until a selector or text appears or is gone, the text of the page differs from what the last snapshot or action left (change), the page has moved to another document since the last call on it and it loads (navigation; a route change inside the document is none), or the DOM stays unchanged for 500 ms (idle; the work may still be going on). Then return a snapshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "until": { "type": "string", "enum": ["selector", "text", "navigation", "idle"] },
-                    "value": { "type": "string", "description": "Selector or text (required for until=selector|text)." },
+                    "until": { "type": "string", "enum": ["selector", "text", "change", "navigation", "idle"] },
+                    "value": { "type": "string", "description": "The selector or text (required for both)." },
+                    "gone": { "type": "boolean", "default": false, "description": "Wait until the selector or text is no longer there, such as a spinner." },
+                    "capture": { "type": "boolean", "default": true, "description": "Return a snapshot once the wait is over." },
                     "timeout_ms": { "type": "integer", "minimum": 1, "default": 10000 },
                 },
                 "required": ["until"],
@@ -1544,6 +1553,7 @@ mod tests {
                         self.cancelled.fetch_add(1, Ordering::SeqCst);
                         Ok(ResponseData::Wait {
                             success: true,
+                            already: false,
                             error: None,
                         })
                     }

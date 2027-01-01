@@ -58,6 +58,20 @@ pub struct PageText {
     pub truncated: bool,
 }
 
+impl PageText {
+    /// Whether the page reads `text` somewhere, whatever its case and line breaks.
+    pub fn contains(&self, text: &str) -> bool {
+        let parts = self.lines.iter().flat_map(|line| {
+            let texts = line.parts.iter().map(|part| match part {
+                LinePart::Text(text) => text.as_str(),
+                LinePart::Control(_) => "",
+            });
+            texts.chain([" "])
+        });
+        norm_ws(&parts.collect::<String>()).contains(&norm_ws(text))
+    }
+}
+
 /// One line of the page: what sits side by side on it, or an iframe, whose own lines
 /// follow one `depth` further in.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

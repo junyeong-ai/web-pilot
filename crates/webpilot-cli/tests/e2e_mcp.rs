@@ -359,7 +359,7 @@ fn mcp_long_lived_transport_flow() {
     );
     let named = mcp.tool("browser_snapshot", json!({"tab": second}));
     assert!(
-        named.text().contains(&format!(" in tab {second} ---")),
+        named.text().contains(&format!(" in tab {second}\n")),
         "a snapshot names its tab: {}",
         named.text()
     );
