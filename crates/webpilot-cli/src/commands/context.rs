@@ -7,7 +7,7 @@ use webpilot::types::line_safe;
 use crate::output::CommandOutput;
 use crate::transport::LocalTransport;
 use crate::transport::local_context::{
-    ContextEntry, context_file_path, is_context_file, try_lock_live,
+    ContextEntry, context_file_path, forget_context, is_context_file, lock_store, try_lock_live,
 };
 
 #[derive(Args)]
@@ -113,6 +113,8 @@ async fn close_contexts(
     crate::policy::enforce_key(webpilot::types::PolicyKey::ContextClose)?;
 
     let browser = local.browser();
+    // Until the contexts are disposed, so that no resolve binds one meanwhile.
+    let _store = lock_store()?;
     // The context THIS transport is bound to, if any. Closing your own context is
     // always allowed — your transport holds its shared liveness lock, so the probe
     // below would see it as "in use" and falsely refuse, yet you are deliberately
@@ -138,13 +140,12 @@ async fn close_contexts(
                 };
                 // `--all` is a cleanup, not an eviction: skip a context another
                 // live process holds (the GC's invariant) rather than wipe a
-                // running agent. Hold the exclusive liveness lock through disposal
-                // so a resolve can't bind it mid-dispose; our OWN context can't be
-                // probed (we hold its shared lock), so dispose it directly.
+                // running agent. Our OWN context can't be probed (we hold its shared
+                // lock), so dispose it directly.
                 let _held = if own == Some(ctx.browser_context_id.as_str()) {
                     None
                 } else {
-                    match try_lock_live(&ctx.name) {
+                    match try_lock_live(&entry.path()) {
                         Some(h) => Some(h),
                         None => {
                             in_use += 1;
@@ -162,8 +163,7 @@ async fn close_contexts(
                     failed += 1;
                     continue;
                 }
-                crate::transport::local::clear_context_state(&ctx.browser_context_id);
-                let _ = std::fs::remove_file(entry.path());
+                forget_context(&entry.path(), &ctx.browser_context_id);
                 closed += 1;
             }
         }
@@ -187,20 +187,20 @@ async fn close_contexts(
     if let Ok(ctx) = serde_json::from_str::<ContextEntry>(&data) {
         // A named close targets ONE context: if another live process holds it,
         // fail loud rather than evict that agent — the caller stops it first.
-        // Closing your own context is always allowed. The exclusive liveness lock
-        // is held through disposal (TOCTOU-safe), exactly as the GC sweep does.
+        // Closing your own context is always allowed.
         let _held = if own == Some(ctx.browser_context_id.as_str()) {
             None
         } else {
-            match try_lock_live(&name) {
+            match try_lock_live(&file_path) {
                 Some(h) => Some(h),
                 None => return Err(WebPilotError::ContextInUse { name }.into()),
             }
         };
         dispose_if_live(browser, &ctx.browser_context_id).await?;
-        crate::transport::local::clear_context_state(&ctx.browser_context_id);
+        forget_context(&file_path, &ctx.browser_context_id);
+    } else {
+        let _ = std::fs::remove_file(&file_path);
     }
-    let _ = std::fs::remove_file(&file_path);
     Ok(CommandOutput::Ok(format!(
         "Closed context '{}'",
         line_safe(&name)

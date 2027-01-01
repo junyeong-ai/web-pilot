@@ -44,70 +44,83 @@ pub(crate) fn is_context_file(name: &str) -> bool {
     name.starts_with(CONTEXT_FILE_PREFIX) && name.ends_with(CONTEXT_FILE_SUFFIX)
 }
 
-/// Serialize resolution of one context name across processes. Without this two
-/// agents racing on the same name would each create a CDP browser context and
-/// only the last would be recorded, leaking the other until Chrome exits. The
-/// returned file handle holds an exclusive `flock` until it is dropped.
-fn lock_context(name: &str) -> Result<std::fs::File> {
-    let guard = crate::lockfile::flock_exclusive(&context_lock_path(name), false)
-        .with_context(|| format!("lock context '{name}'"))?;
-    Ok(guard.expect("a blocking flock returns Some"))
-}
-
-/// Serialize store-wide mutations (GC + cap check + create) across processes.
-/// The per-name lock alone cannot enforce `MAX_CONTEXTS`: two processes
-/// creating *different* names would each count the same existing entries and
-/// both pass the cap. Lock order is always name → store; nothing acquires
-/// them the other way, so the pair cannot deadlock.
-fn lock_store() -> Result<std::fs::File> {
+/// Serialize every change to the store across processes: resolving a name, which
+/// creates its context, and disposing one. Two agents racing on one name would
+/// otherwise each create a CDP browser context and record only the last, and two
+/// creating different names would both pass the `MAX_CONTEXTS` check.
+pub(crate) fn lock_store() -> Result<std::fs::File> {
     let guard = crate::lockfile::flock_exclusive(&dirs::contexts_dir().join("store.lock"), false)
         .context("lock context store")?;
     Ok(guard.expect("a blocking flock returns Some"))
 }
 
-/// The per-context serialization-lock file (held only across a resolve). Hashed
-/// so an arbitrary context name maps to a fixed, filesystem-safe path.
-fn context_lock_path(name: &str) -> std::path::PathBuf {
-    dirs::contexts_dir().join(format!("ctx-{}.lock", context_hash(name)))
-}
-
-/// The per-context liveness-lock file. Distinct from the serialization lock so
-/// the two never contend: a live transport holds this *shared* for its whole
-/// lifetime, while resolves keep taking the serialization lock briefly and the
-/// GC probes this one exclusively — none of which blocks another resolve.
-fn context_live_path(name: &str) -> std::path::PathBuf {
-    dirs::contexts_dir().join(format!("ctx-{}.live", context_hash(name)))
+/// The liveness-lock file of the context recorded at `record`.
+fn live_path(record: &std::path::Path) -> std::path::PathBuf {
+    record.with_extension("live")
 }
 
 /// Shared liveness lock on a context, held by a live transport for its entire
 /// lifetime. Shared, so any number of transports can hold it at once without
 /// blocking one another (it is *not* a mutex on the context); it exists purely
-/// so the GC's non-blocking *exclusive* probe fails while any transport is
-/// alive. Blocks only against the GC holding it exclusively mid-disposal — a
-/// brief wait, never another resolve.
-fn lock_context_live(name: &str) -> Result<std::fs::File> {
-    let guard = crate::lockfile::flock_shared(&context_live_path(name), false)
-        .with_context(|| format!("liveness-lock context '{name}'"))?;
+/// so that [`try_lock_live`] fails while any transport is alive. Taken under the
+/// store lock, as the file is deleted under it: a lock on a deleted file would
+/// protect nothing.
+fn lock_context_live(record: &std::path::Path) -> Result<std::fs::File> {
+    let guard = crate::lockfile::flock_shared(&live_path(record), false)
+        .with_context(|| format!("liveness-lock {}", record.display()))?;
     Ok(guard.expect("a blocking flock returns Some"))
 }
 
-/// Non-blocking exclusive probe of the liveness lock. `Some` = acquired (no live
-/// transport holds the shared lock — the context is idle and can be disposed).
-/// `None` = would-block (at least one transport is alive). GC holds `lock_store`
-/// then probes each context **without waiting**, so the store→name order it
-/// takes here (the reverse of resolve's name→store) cannot deadlock — a
-/// non-blocking probe never waits on a held lock, it just skips it.
-///
-/// The returned guard must be **held through disposal**: keeping the exclusive
-/// lock blocks a concurrent resolve from binding the context mid-dispose, closing
-/// the probe→dispose TOCTOU. The GC sweep and explicit `context close` both rely
-/// on this — the only two paths that may dispose a context.
-pub(crate) fn try_lock_live(name: &str) -> Option<std::fs::File> {
+/// Non-blocking exclusive probe of the liveness lock. `Some` = no live transport
+/// holds the context, so it is idle and can be disposed. `None` = at least one
+/// transport is alive.
+pub(crate) fn try_lock_live(record: &std::path::Path) -> Option<std::fs::File> {
     // `Err` (a real open/lock failure) and `Ok(None)` (held) both mean "don't
-    // touch it" for a best-effort GC probe, so flatten them together.
-    crate::lockfile::flock_exclusive(&context_live_path(name), true)
+    // touch it" for a best-effort probe, so flatten them together.
+    crate::lockfile::flock_exclusive(&live_path(record), true)
         .ok()
         .flatten()
+}
+
+/// Delete what the store holds of a context that is gone from Chrome. The caller
+/// holds the store lock.
+pub(crate) fn forget_context(record: &std::path::Path, browser_context_id: &str) {
+    super::local::clear_context_state(browser_context_id);
+    let _ = std::fs::remove_file(record);
+    let _ = std::fs::remove_file(live_path(record));
+}
+
+/// Delete the files of contexts that have no record: a resolve that failed before
+/// it wrote one leaves its liveness lock. The caller holds the store lock.
+fn sweep_unrecorded() {
+    let Ok(entries) = std::fs::read_dir(dirs::contexts_dir()) else {
+        return;
+    };
+    for path in entries.filter_map(|e| e.ok()).map(|e| e.path()) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let record = path.with_extension("json");
+        if !name.starts_with(CONTEXT_FILE_PREFIX) || record.exists() {
+            continue;
+        }
+        if let Ok(Some(_held)) = crate::lockfile::flock_exclusive(&path, true) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Delete every context file, Chrome and all its contexts being gone.
+pub(crate) fn clear_store() -> Result<()> {
+    let _store = lock_store()?;
+    for entry in std::fs::read_dir(dirs::contexts_dir())?.filter_map(|e| e.ok()) {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(CONTEXT_FILE_PREFIX)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
 }
 
 fn now_secs() -> u64 {
@@ -124,20 +137,12 @@ pub(crate) async fn resolve_context_target(
     browser: &CdpClient,
     name: &str,
 ) -> Result<(String, String, std::fs::File)> {
-    // The serialization lock is held only for this resolution: concurrent
-    // same-name callers can't both create a context (double-checked: the
-    // existing-entry path below re-reads under the lock). It is dropped on
-    // return — the transport's liveness signal is the *separate* shared lock.
-    let _lock = lock_context(name)?;
-    // The shared liveness lock, taken now and handed to the caller for the whole
-    // transport lifetime. Held from here so a concurrent GC cannot dispose this
-    // context anywhere in the resolve — closing even the read-to-refresh window.
-    // Shared, so it never blocks another resolve; the GC's non-blocking
-    // exclusive probe simply fails while we hold it. Dropped (released) if this
-    // resolve errors before a transport is built.
-    let live_lock = lock_context_live(name)?;
-
+    // Held for this resolution only. The caller keeps the liveness lock instead,
+    // for as long as its transport lives.
+    let _store = lock_store()?;
     let file_path = context_file_path(name);
+    let live_lock = lock_context_live(&file_path)?;
+
     let now = now_secs();
     let chrome_pid = crate::session::read_pid();
 
@@ -145,6 +150,7 @@ pub(crate) async fn resolve_context_target(
         && let Ok(mut entry) = serde_json::from_str::<ContextEntry>(&data)
     {
         if entry.chrome_pid != chrome_pid {
+            // The record alone: the liveness lock just taken is the new context's.
             super::local::clear_context_state(&entry.browser_context_id);
             let _ = std::fs::remove_file(&file_path);
         } else {
@@ -187,9 +193,6 @@ pub(crate) async fn resolve_context_target(
             }
         }
     }
-
-    // GC, cap check, and create are one atomic store mutation.
-    let _store_lock = lock_store()?;
 
     gc_expired_contexts(browser, chrome_pid).await;
 
@@ -244,7 +247,9 @@ pub(crate) async fn resolve_context_target(
     Ok((tid, ctx_id, live_lock))
 }
 
-pub(crate) async fn gc_expired_contexts(browser: &CdpClient, current_pid: i32) {
+/// Dispose the contexts nobody has used for the configured time. The caller holds
+/// the store lock.
+async fn gc_expired_contexts(browser: &CdpClient, current_pid: i32) {
     let ttl = webpilot::settings::get().context.ttl.as_secs();
     let now = now_secs();
     let Ok(entries) = std::fs::read_dir(dirs::contexts_dir()) else {
@@ -263,8 +268,7 @@ pub(crate) async fn gc_expired_contexts(browser: &CdpClient, current_pid: i32) {
             continue;
         };
         if ctx.chrome_pid != current_pid {
-            super::local::clear_context_state(&ctx.browser_context_id);
-            let _ = std::fs::remove_file(entry.path());
+            forget_context(&entry.path(), &ctx.browser_context_id);
             continue;
         }
         if now.saturating_sub(ctx.last_used) > ttl {
@@ -274,9 +278,8 @@ pub(crate) async fn gc_expired_contexts(browser: &CdpClient, current_pid: i32) {
             // TTL) would otherwise look abandoned. Every live transport holds the
             // context's *shared* liveness lock for its whole lifetime, so this
             // non-blocking *exclusive* probe succeeds only when none is alive: if
-            // it fails, the context is live — skip it. Held exclusively through
-            // disposal so a resolve can't bind mid-dispose.
-            let Some(_held) = try_lock_live(&ctx.name) else {
+            // it fails, the context is live — skip it.
+            let Some(_held) = try_lock_live(&entry.path()) else {
                 continue;
             };
             // Deleting the metadata is only safe once the CDP context is
@@ -299,9 +302,9 @@ pub(crate) async fn gc_expired_contexts(browser: &CdpClient, current_pid: i32) {
                     Ok(live) if !live.contains(&ctx.browser_context_id)
                 );
             if gone {
-                super::local::clear_context_state(&ctx.browser_context_id);
-                let _ = std::fs::remove_file(entry.path());
+                forget_context(&entry.path(), &ctx.browser_context_id);
             }
         }
     }
+    sweep_unrecorded();
 }

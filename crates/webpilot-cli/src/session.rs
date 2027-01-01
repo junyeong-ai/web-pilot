@@ -573,13 +573,14 @@ pub async fn quit_session() -> Result<()> {
     let _ = std::fs::remove_file(&pid_file);
     let _ = std::fs::remove_file(ws_url_path());
 
-    // Per-(context|default) active-frame, active-tab, armed-monitor, and
-    // device-emulation state — all session-scoped, gone with Chrome.
+    // Per-(context|default) tab, monitor, and device-emulation state — all
+    // session-scoped, gone with Chrome.
     if let Ok(entries) = std::fs::read_dir(dirs::runtime_dir()) {
         for entry in entries.filter_map(|e| e.ok()) {
             let n = entry.file_name();
             let name = n.to_string_lossy();
             if name.starts_with("active_frame_")
+                || name.starts_with("observed_document_")
                 || name.starts_with("active_tab_")
                 || name.starts_with("monitor_")
                 || name.starts_with("device_")
@@ -589,17 +590,7 @@ pub async fn quit_session() -> Result<()> {
         }
     }
 
-    // Context state files (leave the `.lock` coordination files in place).
-    let contexts = dirs::contexts_dir();
-    if let Ok(entries) = std::fs::read_dir(&contexts) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            if crate::transport::local_context::is_context_file(
-                &entry.file_name().to_string_lossy(),
-            ) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
+    crate::transport::local_context::clear_store()?;
 
     // Chrome profile dir
     let profile_dir = dirs::chrome_profile_dir();
