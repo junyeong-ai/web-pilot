@@ -60,7 +60,8 @@ async function runAction(command, tab, requests) {
     try {
       // A drag between two elements may cross frames, so it enters neither's.
       const elements = [action.index, action.source, action.target, action.over, action.to].filter(Number.isInteger);
-      await beginAction(tab.id, elements.length === 1 ? elements[0] : null, command.snapshot_id);
+      const ready = elements.length > 0 || action.kind === "upload";
+      await beginAction(tab.id, elements.length === 1 ? elements[0] : null, command.snapshot_id, ready);
     } catch (e) {
       return { type: "Action", success: false, error: exceptionErr(e), tab_id: String(tab.id) };
     }

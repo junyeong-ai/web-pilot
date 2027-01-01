@@ -69,8 +69,8 @@ pub struct Timeouts {
     /// than were written. Paid only by commands that actually download.
     pub download_window: Duration,
     /// How long a page that was loaded or acted on may go on showing what it fetches
-    /// before it is read, and how long `find` looks for what is not there yet. Zero
-    /// reads at once.
+    /// before it is read, how long `find` looks for what is not there yet, and how long
+    /// a page may go on loading before an action is done to it. Zero waits for nothing.
     pub settle: Duration,
 }
 

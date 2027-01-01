@@ -314,6 +314,12 @@ impl Action {
         named.into_iter().flatten()
     }
 
+    /// Whether the action is done to a control of the page, which answers only once the
+    /// page's scripts have run.
+    pub fn acts_on_control(&self) -> bool {
+        self.elements().next().is_some() || matches!(self, Self::Upload { .. })
+    }
+
     /// Whether the action loads a page rather than acting on the one that is there.
     pub fn leaves_page(&self) -> bool {
         matches!(

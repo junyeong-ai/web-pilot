@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A click, a typed text or an upload right after a page opened was reported as done and
+  had no effect when the page had yet to run the scripts behind its controls. An action
+  on a control waits until the page has loaded, for up to 5 seconds after it was parsed.
+- `find` with an action looks once more when the page draws its match anew before it is
+  acted on, instead of failing with `StaleSnapshot`.
+
 ## [0.19.0] - 2027-01-01
 
 ### Added

@@ -7,7 +7,7 @@
 // the reading started from keeps which frame holds which numbers, so an action finds
 // its frame for as long as that document lives.
 
-import { PROBE_MS, activeFrameId, enterFrame, sleep } from "./session.js";
+import { PROBE_MS, activeFrameId, enterFrame, settleMs, sleep } from "./session.js";
 import { BRIDGE_FILES, askContent, ensureBridge, sendToContent, sendToContentOnce } from "./content.js";
 import { thrown } from "./errors.js";
 import { askFrames, tabFrames } from "./inject.js";
@@ -69,9 +69,14 @@ async function textHolds(tabId, { until, value, gone }) {
   return text.includes(normal(value)) !== !!gone;
 }
 
-// Tell the page that an action begins, and act in the frame that holds element `index`
-// of the snapshot until `leaveFrame`.
-async function beginAction(tabId, index, snapshot_id) {
+// Tell the page that an action begins, once it is `ready` to answer if the action needs
+// that, and act in the frame that holds element `index` of the snapshot until
+// `leaveFrame`.
+async function beginAction(tabId, index, snapshot_id, ready) {
+  if (ready) {
+    // A page that goes away meanwhile leaves the action to find that out.
+    await sendToContent(tabId, { type: "ready", limit_ms: settleMs() }, activeFrameId, settleMs() + PROBE_MS).catch(() => {});
+  }
   if (index == null) {
     // A key goes to whatever has the focus, also where no bridge runs.
     await sendToContentOnce(tabId, { type: "beginAction" }, activeFrameId).catch(() => {});
