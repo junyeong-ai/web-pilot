@@ -98,7 +98,7 @@ webpilot action type N "text" --clear --snapshot-id ID  # without --clear it app
 webpilot action select N "Team" --snapshot-id ID        # an option's label or value
 webpilot action upload N "/abs/path/file.pdf" --snapshot-id ID
 webpilot wait selector ".results" --timeout 10          # seconds
-webpilot capture --include screenshot --selector "#chart"  # that element only, wherever it is
+webpilot capture --include screenshot --selector "#chart" --output chart.png  # that element only
 webpilot frame url "/checkout/"                         # then `frame main` to leave it
 ```
 

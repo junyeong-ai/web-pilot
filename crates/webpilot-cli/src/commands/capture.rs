@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -28,8 +29,50 @@ pub struct CaptureArgs {
     #[arg(long, requires = "url", value_name = "SECONDS", value_parser = seconds)]
     pub timeout: Option<Duration>,
 
+    /// Save the screenshot, PDF or accessibility tree here, replacing a file that is
+    /// there. Takes a capture that includes exactly one of them.
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
     #[command(flatten)]
     pub opts: CaptureOpts,
+}
+
+/// Where `--output` puts the one file the capture saves, checked before the capture
+/// loads a page.
+fn output_path(output: &Path, include: &[CaptureField]) -> Result<PathBuf> {
+    let invalid = |detail: String| webpilot::WebPilotError::InvalidArgument { detail };
+    let files = [
+        CaptureField::Screenshot,
+        CaptureField::Pdf,
+        CaptureField::Accessibility,
+    ];
+    if files.iter().filter(|file| include.contains(file)).count() != 1 {
+        return Err(invalid(
+            "--output names one file: include exactly one of screenshot, pdf, accessibility".into(),
+        )
+        .into());
+    }
+    let path = std::path::absolute(output)?;
+    if path.is_dir() || !path.parent().is_some_and(Path::is_dir) {
+        return Err(invalid(format!(
+            "--output {} is not a file path in an existing directory",
+            path.display()
+        ))
+        .into());
+    }
+    Ok(path)
+}
+
+/// Move a saved file to where `--output` wants it, which may be another filesystem.
+fn place(saved: String, output: Option<&Path>) -> Result<String> {
+    let Some(output) = output else {
+        return Ok(saved);
+    };
+    std::fs::copy(&saved, output)
+        .with_context(|| format!("Cannot save to {}; it is at {saved}", output.display()))?;
+    let _ = std::fs::remove_file(&saved);
+    Ok(output.to_string_lossy().into_owned())
 }
 
 pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<CommandOutput> {
@@ -38,6 +81,12 @@ pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<C
         .map_err(|m| webpilot::WebPilotError::InvalidArgument {
             detail: m.to_owned(),
         })?;
+
+    let output = args
+        .output
+        .as_deref()
+        .map(|output| output_path(output, &args.include))
+        .transpose()?;
 
     let result = transport
         .send(Command::Capture {
@@ -90,7 +139,14 @@ pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<C
             } else {
                 None
             };
-            let pdf_path = pdf_path.or(pdf_written);
+            let place = |saved: Option<String>| {
+                saved
+                    .map(|saved| place(saved, output.as_deref()))
+                    .transpose()
+            };
+            let screenshot_path = place(screenshot_path)?;
+            let pdf_path = place(pdf_path.or(pdf_written))?;
+            let ax_path = place(ax_path)?;
 
             let mut extra = serde_json::Map::new();
             if !downloads.is_empty() {
