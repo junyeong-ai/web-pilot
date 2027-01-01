@@ -5,19 +5,20 @@
 
 > **[English](README.en.md)** | **한국어**
 
-**AI 에이전트가 Chrome을 조작하는 CLI이자 MCP 서버입니다.**
-페이지를 번호가 붙은 요소 목록으로 읽고, 그 번호로 클릭하고 입력합니다.
+**AI 에이전트가 Chrome을 쓰게 하는 CLI이자 MCP 서버입니다.**
+페이지를 번호가 붙은 요소 목록으로 읽고, 그 번호로 누르고 입력합니다.
 
 - **바로 시작** — 첫 명령이 Chrome을 띄우고, 다음 명령부터는 같은 Chrome에 다시 연결합니다.
-- **짧은 출력** — HTML 전체 대신 조작할 수 있는 요소만 보여 줍니다.
-- **로그인된 Chrome** — `--browser`를 붙이면 평소 쓰는 Chrome을 SSO 로그인 상태 그대로 조작합니다.
+- **짧은 출력** — HTML 전체 대신 누르거나 입력할 수 있는 요소만 보여 줍니다.
+- **로그인된 Chrome** — `--browser`를 붙이면 평소 쓰는 Chrome을 로그인 상태 그대로 씁니다.
+- **여럿이 동시에** — 에이전트마다 자기 탭을 지정하므로 서로의 페이지를 건드리지 않습니다.
 - **오조작 방지** — 페이지가 바뀌면 예전 번호를 거절하고, 정책으로 동작별 허용과 차단을 정합니다.
 
-[빠른 시작](#빠른-시작) · [모드 선택](#모드-선택) · [명령어](#명령어) · [MCP](#mcp-서버) · [안전 정책](#안전-정책) · [설치와 관리](#설치와-관리) · [설정](#설정) · [문제 해결](#문제-해결)
+[시작하기](#시작하기) · [어떤 Chrome을 쓸지](#어떤-chrome을-쓸지) · [할 수 있는 일](#할-수-있는-일) · [MCP 서버](#mcp-서버) · [안전 정책](#안전-정책) · [설치와 관리](#설치와-관리) · [설정](#설정) · [문제 해결](#문제-해결)
 
 ---
 
-## 빠른 시작
+## 시작하기
 
 macOS 또는 Linux에 Chrome이 있어야 합니다.
 
@@ -25,126 +26,79 @@ macOS 또는 Linux에 Chrome이 있어야 합니다.
 curl -fsSL https://raw.githubusercontent.com/junyeong-ai/web-pilot/main/scripts/install.sh | bash
 ```
 
-아래는 가상의 할 일 관리 앱에 로그인하는 예입니다.
+Claude Code와 Codex가 읽는 스킬도 함께 설치됩니다. 이제 에이전트에게 말로 시키면 됩니다.
+
+> localhost:8700에 로그인해서 주문 목록이 제대로 나오는지 확인해 줘.
+
+에이전트는 다음과 같은 명령을 실행하며, 직접 실행해도 됩니다.
 
 ```bash
-webpilot capture --url "http://localhost:8700/"            # 1. 페이지를 열고 읽기
-webpilot find --label "Email" --fill "ada@acme.com"        # 2. 라벨로 찾아 입력
-webpilot find --label "Password" --fill "s3cret"
-webpilot find --role button --text "Sign in" --click       # 3. 버튼을 찾아 클릭
-webpilot capture                                           # 4. 결과 확인
+webpilot capture --url "http://localhost:8700/"
+webpilot find --label "Email" --fill "ada@acme.com" &&
+webpilot find --label "Password" --fill "s3cret" &&
+webpilot find --role button --text "Sign in" --click --capture
 ```
 
-1번 명령의 출력입니다.
+첫 명령의 출력입니다. 한 줄이 누르거나 입력할 수 있는 요소 하나입니다.
 
 ```
 [1] a role=link "Acme Tasks" href="/" @navigation
 [2] input#email role=textbox "you@acme.com" label="Email" type=email autocomplete=email @form
-[3] input#pw "Password" label="Password" type=password autocomplete=current-password @form
+[3] input#pw "Password" type=password autocomplete=current-password @form
 [4] button "Sign in" @form
-[5] a role=link "Forgot password?" href="/reset.html" @main
 --- Snapshot: ID ---
 --- Page: http://localhost:8700/ "Acme Tasks" in tab TAB ---
---- Scroll: entire page visible ---
---- 5 elements (from 15 nodes, 2ms) ---
 ```
 
-| 표기 | 의미 |
-|---|---|
-| `[4]` | 요소 번호. 같은 출력의 `Snapshot` ID와 함께 씁니다. |
-| `"Sign in"` | 화면에 보이는 이름 또는 플레이스홀더 |
-| `@form` | 요소가 속한 영역(navigation, main, form 등) |
-| 맨 앞의 `*` | 직전 캡처 이후 새로 생긴 요소 |
-| `[transparent]` | 마우스를 올려야 보이는 요소. 그대로 누를 수 있습니다. |
-| `row="#1002 …"` | 똑같이 읽히는 요소가 여럿일 때, 그 요소가 있는 행의 내용 |
-| `not shown` · `clipped` · `shortened` · `not listed` | 목록에서 빠진 내용이 있다는 안내 |
-
-### 읽고, 동작하고, 확인하기
-
-```mermaid
-flowchart LR
-    A["1. 읽기<br/>capture · find<br/>번호와 ID를 얻음"] --> B["2. 동작<br/>action · find --click<br/>번호와 ID를 넘김"]
-    B --> C["3. 확인<br/>--capture · wait<br/>새 번호와 ID를 얻음"]
-    C --> B
-```
-
-번호로 동작하고 결과까지 한 번에 보려면 이렇게 씁니다.
-
-```bash
-webpilot action click 4 --snapshot-id ID --capture
-```
-
-- **ID는 항상 최신 것을 씁니다.** `capture`와 `find`는 실행할 때마다 새 ID를 만듭니다. `StaleSnapshot`이 나오면 페이지가 바뀐 것이니 다시 읽으세요.
-- **ID가 업무 대상까지 보증하지는 않습니다.** 결제나 삭제 전에는 버튼 주변의 내용도 확인하세요.
-- **`Capture failed (the action itself succeeded)`가 나오면 동작을 반복하지 마세요.** 동작은 이미 끝났으니 `capture`로 결과만 확인합니다.
-- **확인 창과 입력 창은 기본적으로 취소하고 결과에 알립니다.** 승인하려면 그 동작에 `--accept-dialogs`를 붙입니다. 브라우저 모드의 "사이트에서 나가시겠습니까?"는 Chrome이 사용자에게 직접 묻습니다.
+번호로 동작할 때는 그 번호와 함께 나온 `Snapshot` ID를 넘깁니다. 그 사이 페이지가 바뀌었으면 동작하지 않고 다시 읽으라고 알려 줍니다.
 
 ---
 
-## 모드 선택
+## 어떤 Chrome을 쓸지
 
-```mermaid
-flowchart LR
-    Q1{"내 로그인 상태가<br/>필요한가요?"}
-    Q1 -- "예" --> B["--browser<br/>평소 쓰는 Chrome"]
-    Q1 -- "아니요" --> Q2{"쿠키와 저장소를<br/>나눠야 하나요?"}
-    Q2 -- "아니요" --> H["기본값<br/>헤드리스 Chrome"]
-    Q2 -- "예" --> C["--context 이름<br/>격리된 헤드리스"]
-```
+| | 헤드리스 (기본) | `--context 이름` | `--browser` |
+|---|---|---|---|
+| 대상 | WebPilot 전용 Chrome | 쿠키와 저장소를 나눈 헤드리스. 최대 16개, 1시간 쓰지 않으면 정리 | 평소 쓰는, 로그인된 Chrome |
+| 준비 | 없음 | 없음 | 아래의 확장 설치 |
+| 다운로드 | 파일로 저장하고 결과에 보고 | 같음 | Chrome 설정을 따르며 보고하지 않음 |
 
-| | 헤드리스 (기본) | 브라우저 (`--browser`) |
-|---|---|---|
-| 대상 | WebPilot 전용 Chrome과 프로필 | 평소 쓰는, 로그인된 Chrome |
-| 준비 | 없음 | `webpilot setup` 후 확장 로드 |
-| 여러 에이전트 | `--context`로 최대 16개까지 격리. 1시간 쓰지 않으면 정리 | `--tab ID`로 각자 자기 탭에서 작업 |
-| 작업 탭 | 전용 탭 | URL을 열면 새 탭. 읽기 명령은 보고 있는 탭을 빌리고, 그 밖의 명령은 탭이 정해질 때까지 거절 |
-| 다운로드 | 파일로 저장하고 결과에 보고 | Chrome 설정을 따르며 보고하지 않음 |
-
-**브라우저 모드 준비**
+**`--browser` 준비**
 
 1. `webpilot setup`을 실행합니다.
 2. `chrome://extensions`에서 개발자 모드를 켜고, **압축해제된 확장 프로그램 로드**로 안내된 폴더를 선택합니다.
 3. `webpilot status --browser`로 연결을 확인합니다.
 
-확장이 설치된 브라우저나 프로필이 여럿이면, 먼저 연결된 쪽을 종료할 때까지 사용합니다.
+보고 있던 페이지는 바뀌지 않습니다. URL은 새 탭에서 열고, 읽기 명령만 지금 보고 있는 탭을 사용합니다. 확장이 설치된 브라우저나 프로필이 여럿이면 먼저 연결된 쪽을 종료할 때까지 사용합니다.
 
-**자기 탭에서 작업하기**
+**여러 에이전트가 함께 쓸 때**
 
-명령은 고정된 탭 하나에서 실행되고, 이 탭은 같은 Chrome을 쓰는 모두가 공유합니다. 다른 사람이나 에이전트와 함께 쓸 때는 탭을 새로 열고 명령마다 그 탭을 지정하세요.
+각 에이전트가 탭을 새로 열고, 명령마다 그 탭을 지정합니다. 지정한 탭은 다른 탭이나 창에 가려져 있어도 동작하며 화면 앞으로 나오지 않습니다.
 
 ```bash
-webpilot tab new "https://example.com" --browser           # 탭 ID를 출력
+webpilot tab new "https://example.com" --browser     # 탭 ID를 출력
 webpilot capture --tab ID --browser
-webpilot action click 4 --snapshot-id ID --tab ID --browser
 ```
-
-고정된 탭은 그대로 두고, 지정한 탭을 화면 앞으로 가져오지도 않습니다.
 
 ---
 
-## 명령어
+## 할 수 있는 일
 
 | 하려는 일 | 명령 |
 |---|---|
 | 페이지 읽기 | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
-| 스크린샷 옵션 | `capture --include screenshot`에 `--full-page`, `--selector CSS`(그 요소만) 또는 `--annotate`(번호 표시) |
-| 저장할 파일 지정 | `capture --include screenshot --output 경로` (`pdf`, `accessibility`도 가능) |
-| 요소 찾기 | `find --role` · `--text` · `--label` · `--placeholder` · `--tag` |
-| 찾아서 바로 동작 | `find … --click` · `--fill 값` (정확히 하나만 일치할 때). `--capture`를 붙이면 결과까지 읽음 |
+| 화면 일부나 전체를 저장 | `capture --include screenshot`에 `--selector CSS` · `--full-page` · `--annotate`, 저장 위치는 `--output 경로` |
+| 찾아서 바로 동작 | `find --label` · `--text` · `--role` · `--placeholder` · `--tag`에 `--click` 또는 `--fill 값` |
 | 번호로 동작 | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |
-| 키 입력, 스크롤 | `action key-press Enter` · `action scroll` |
-| 이동 | `action navigate URL` · `back` · `forward` · `reload` |
+| 키 입력, 스크롤, 이동 | `action key-press` · `scroll` · `navigate` · `back` · `forward` · `reload` |
 | 기다리기 | `wait selector` · `text` · `navigation` · `idle` |
-| 탭, 프레임 | `tab` (`switch` · `new` · `close` · `find`), `frame` (`switch` · `url` · `find` · `main`) |
-| DOM, JavaScript | `dom get-text` · `dom set-text` 등 · `eval "JS"` |
-| 콘솔, 네트워크 관찰 | `console start` → `console read` · `network start` → `network read` |
-| 로그인 상태 다루기 | `cookie` · `session export` · `session import` · `fetch URL` |
-| 기기 에뮬레이션, 화면 기록, 성능 측정 | `device preset iphone-15` · `record` · `profile` (헤드리스 전용) |
-| 전후 비교 | `diff --dom 이전 이후` · `diff --screenshot 이전 이후` |
-| 세션 관리 | `status` · `context list` · `context close` · `quit` |
+| 탭과 프레임 | `tab` · `frame` |
+| 페이지 안의 코드와 요청 | `eval` · `dom` · `fetch` · `console` · `network` |
+| 로그인 상태 | `cookie` · `session export` · `session import` |
+| 기기 에뮬레이션, 화면 기록, 성능 측정 | `device` · `record` · `profile` (헤드리스 전용) |
+| 전후 비교 | `diff --dom` · `diff --screenshot` |
+| 세션 관리 | `status` · `context` · `quit` |
 
-- 옵션은 `webpilot <명령> --help`에 있습니다.
-- 결과는 stdout으로, 오류는 stderr로 나옵니다. `fetch`의 HTTP 상태처럼 값에 딸린 안내도 stderr로 나오므로 값만 파이프로 넘길 수 있습니다. `--json`을 붙이면 결과와 오류가 모두 JSON으로 stdout에 나옵니다.
+옵션은 `webpilot <명령> --help`에 있습니다. 결과는 stdout으로, 오류와 부가 안내는 stderr로 나오며, `--json`을 붙이면 모두 JSON으로 stdout에 나옵니다.
 
 <details>
 <summary><b>다운로드 결과 읽기</b> (헤드리스)</summary>
@@ -289,26 +243,15 @@ curl -fsSL https://raw.githubusercontent.com/junyeong-ai/web-pilot/main/scripts/
 
 ## 문제 해결
 
-먼저 `webpilot status`로 연결을 확인하고, `-v`로 자세한 로그를 봅니다.
+오류 메시지가 다음에 할 일을 알려 줍니다. 메시지만으로 풀리지 않는 경우입니다.
 
 | 증상 | 해결 |
 |---|---|
 | Chrome을 찾지 못함 | `WEBPILOT_CHROME`에 실행 파일의 절대 경로 지정 |
 | 컨테이너나 CI에서 Chrome이 안 뜸 | `WEBPILOT_CHROME_NO_SANDBOX=1` (샌드박스가 약해지므로 필요할 때만) |
-| `StaleSnapshot` | `capture`나 `find`로 다시 읽고 새 ID 사용 |
 | 페이지를 여는 데 15초가 넘게 걸림 | `action navigate`, `tab new`, `capture --url`에 `--timeout 초` |
-| `NoPinnedTab` (브라우저 모드) | `capture`로 보고 있는 탭을 빌리거나 URL 열기 |
-| `VersionMismatch` | `webpilot setup extension` 실행 후 확장 새로고침 |
-| `OutcomeUnknown` | 이미 실행됐을 수 있으니 재시도 전에 `capture`로 확인 |
 | 브라우저 모드가 다른 브라우저나 프로필에서 동작 | 먼저 연결된 쪽입니다. 그 브라우저를 종료하거나 그쪽 확장을 끄기 |
-| 브라우저 모드 실패 원인이 안 보임 | 아래 `host.log` 확인 |
-
-```bash
-tail -f ~/Library/Caches/webpilot/logs/host.log        # macOS
-tail -f "$XDG_RUNTIME_DIR/webpilot/logs/host.log"      # Linux (없으면 ~/.cache/webpilot/logs/)
-```
-
-이미 끝난 세션의 기록은 옆의 `host.log.1`에 있을 수 있습니다.
+| 브라우저 모드 실패 원인이 안 보임 | `host.log` 확인. macOS는 `~/Library/Caches/webpilot/logs/`, Linux는 `$XDG_RUNTIME_DIR/webpilot/logs/` 또는 `~/.cache/webpilot/logs/` |
 
 <details>
 <summary><b>종료 코드</b></summary>

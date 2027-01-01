@@ -46,9 +46,9 @@ pub enum Command {
     Eval(eval::EvalArgs),
     /// Wait for a condition (selector, text, idle, navigation)
     Wait(wait::WaitArgs),
-    /// Manage browser tabs
+    /// List the tabs, or open, close or pin one
     Tab(tab::TabArgs),
-    /// Navigate and manage iframes
+    /// List the iframes, or choose the one commands act in
     Frame(frame::FrameArgs),
     /// Read/write DOM elements (innerHTML, textContent, attributes)
     Dom(dom::DomArgs),
