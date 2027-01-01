@@ -48,6 +48,12 @@ pub struct CaptureOpts {
     #[arg(long)]
     #[serde(default)]
     pub annotate: bool,
+
+    /// Give every element the whole text of the row it stands in, which `find --row`
+    /// looks in.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rows: bool,
 }
 
 impl CaptureOpts {

@@ -28,6 +28,7 @@ pub(super) struct PageRead {
     pub(super) full_page: bool,
     pub(super) bounds: bool,
     pub(super) occlusion: bool,
+    pub(super) rows: bool,
 }
 
 /// One frame's answer to `readPage` or `readText`.
@@ -52,6 +53,8 @@ struct FramePage {
     #[serde(default)]
     elements: Vec<InteractiveElement>,
     outside_view: Option<OutsideView>,
+    #[serde(default)]
+    dialog: bool,
     #[serde(default)]
     shadow_truncated: bool,
     /// Whether the text differs from what it was at the last command.
@@ -169,6 +172,7 @@ impl LocalTransport {
                 "full_page": read.full_page,
                 "bounds": read.bounds,
                 "occlusion": read.occlusion,
+                "rows": read.rows,
             }))
             .await?;
         if !held.is_empty() {
@@ -187,6 +191,7 @@ impl LocalTransport {
                 page.snapshot_id = frame.snapshot_id;
                 page.scroll = frame.scroll;
                 page.outside_view = frame.outside_view;
+                page.dialog = frame.dialog;
             } else if let (Some(all), Some(own)) = (&mut page.outside_view, frame.outside_view) {
                 all.controls += own.controls;
                 all.added += own.added;

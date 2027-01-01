@@ -55,24 +55,26 @@ webpilot capture --url "https://example.com/login"
 webpilot find --label "Email" --fill "ada@example.com" &&
 webpilot find --label "Password" --fill "…" &&
 webpilot find --role button --text "Sign in" --click &&
-webpilot wait text "Signed in" --capture
+webpilot find --text "Refund" --row "#1043" --click --capture
 
 # By number, with the snapshot ID it came with. One ID serves several actions in a row.
 webpilot action select 9 "Team" --snapshot-id ID && webpilot action click 12 --snapshot-id ID --capture
 ```
 
 - A capture reads the page as it looks, iframes included, with each control in its place as `[12 button "Save"]`. It
-  shows what is in view, and so does `--capture` after an action or a wait. `capture --full-page` shows the whole page,
-  and `--include text` all of its text without the controls, the short way to read something long. `*` is new since the
-  last capture, and `transparent` shows only on hover but can be pressed now.
+  shows what is in view, and so does `--capture` after an action or a wait; of a page with a dialog open, the dialog
+  alone. `capture --full-page` shows the whole page, and `--include text` all of its text without the controls, the
+  short way to read something long. `*` is new since the last capture, and `transparent` shows only on hover but can be
+  pressed now.
 - `find` searches the whole page for a control by part of its text or label. With `--click`, `--fill`, `--select` or
-  `--hover` it acts when exactly one element matches, so what you can name needs no capture and no number.
+  `--hover` it acts when exactly one element matches, so what you can name needs no capture and no number. `--row` picks
+  the one in that table row or card.
 - Every capture and every `find` makes a new snapshot, so only the newest ID is valid.
-- A click waits for the page it loads, not for what scripts add to it later. Wait for what proves the result: `wait
-  text` or `wait selector`, with `--gone` for a spinner. When you cannot know the wording, `wait change` ends once the
-  page reads differently than at your last command; repeat it while the page still says it is working. `wait idle`
-  means no DOM change for 500 ms, not done. `wait navigation` is for a page that leaves by itself later, and ignores a
-  route change inside the same document.
+- `capture --url` and `--capture` read a page once it has settled, and `find` looks until something matches, both for
+  up to 5 seconds. For what takes longer, wait for what proves it: `wait text` or `wait selector`, with `--gone` for a
+  spinner. When you cannot know the wording, `wait change` ends once the page reads differently than at your last
+  command; repeat it while the page still says it is working. `wait idle` means no DOM change for 500 ms, not done.
+  `wait navigation` is for a page that leaves by itself later, and ignores a route change inside the same document.
 - What has no number, such as a cell of a canvas or a place on a map, takes a point. Scroll it into view and take
   `capture --include dom,screenshot`: a position in that image is the `X,Y` of `action click`, `hover`, `drag` and
   `scroll --over`. `action type focus "…"` then types into what the click selected.

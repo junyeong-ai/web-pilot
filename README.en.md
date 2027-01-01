@@ -10,6 +10,7 @@ It reads a page as it looks, then presses and types by the number on each button
 
 - **Starts at once** — the first command launches Chrome, and later commands reconnect to it.
 - **Short output** — you get the text and controls in view, in reading order, not the HTML. iframes are read too.
+- **No waiting to script** — a page that scripts draw is read once it is complete, and a button is looked for until it is there.
 - **Your logged-in Chrome** — add `--browser` to use the Chrome you already use, with its logins.
 - **Several at a time** — each agent names its own tab, so none touches another's page.
 - **Guarded actions** — numbers from an outdated page are refused, and a policy allows or denies each kind of action.

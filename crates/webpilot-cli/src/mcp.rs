@@ -64,13 +64,14 @@ const CACHE_TTL_MS: u64 = 3_600_000;
 const INSTRUCTIONS: &str = "\
 WebPilot drives a real Chrome. browser_navigate and browser_snapshot read the page as it looks, \
 iframes included, with each control in its place as [12 button \"Save\"], and give a snapshot_id; a \
-tool that takes a number needs both. They show what is in view: full_page shows the whole page, and \
-include text all of its text without the controls. Acting tools return a new snapshot unless \
-capture is false. Any newer snapshot makes the old snapshot_id stale. * is new since the last one, \
-and transparent shows only on hover but can be pressed now.
+tool that takes a number needs both. They show what is in view, or an open dialog alone: full_page \
+shows the whole page, and include text all of its text without the controls. Acting tools return a \
+new snapshot unless capture is false. Any newer snapshot makes the old snapshot_id stale. * is new \
+since the last one, and transparent shows only on hover but can be pressed now.
 browser_find searches the whole page for a control and with click, fill, select or hover acts in \
-one call, without a number, when exactly one element matches. What has no number, such as a cell of \
-a canvas, takes a point {x, y}: a position in a browser_screenshot.
+one call, without a number, when exactly one element matches; row picks the one in that table row \
+or card. What has no number, such as a cell of a canvas, takes a point {x, y}: a position in a \
+browser_screenshot.
 Tools act in the pinned tab, which every agent using this Chrome shares, unless they pass tab or a \
 snapshot_id taken in another tab. Beside other agents, open a tab of your own with browser_tabs \
 new, pass it as tab from then on, and close it when done. A tab keeps the frame chosen with \
@@ -78,9 +79,11 @@ browser_frame.
 In the user's own Chrome with no tab pinned, browser_snapshot borrows the tab the user is viewing \
 and browser_navigate opens a new one. In a tab you name or switch to, browser_navigate replaces the \
 page and its unsaved input.
-Wait for what proves a result: browser_wait text or selector, with gone for a spinner, or change \
-when you cannot know the wording, again while the page still says it is working. A page has 15 s to \
-load by default; timeout_ms allows more.
+A snapshot after a navigation or an action is read once the page has settled, and browser_find \
+looks until something matches, both for up to 5 s. For what takes longer, wait for what proves it: \
+browser_wait text or selector, with gone for a spinner, or change when you cannot know the wording, \
+again while the page still says it is working. A page has 15 s to load by default; timeout_ms \
+allows more.
 Confirm, prompt and 'leave site?' dialogs are dismissed and reported. Pass accept_dialogs only when \
 the task wants that answer.
 After OutcomeUnknown or a capture_error the action may already have run: observe before repeating \
@@ -1380,7 +1383,7 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_find",
             "title": "Find elements",
-            "description": "Find controls anywhere on the page, in view or not and iframes included, by role, text, label, placeholder or tag, and list them with their numbers. With one of click, fill, select and hover it acts on the match instead, which must be the only one.",
+            "description": "Find controls anywhere on the page, in view or not and iframes included, by role, text, label, placeholder, tag or row, and list them with their numbers. With one of click, fill, select and hover it acts on the match instead, which must be the only one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1389,6 +1392,7 @@ fn build_tool_specs() -> Value {
                     "label": { "type": "string", "description": "Substring of the element's label." },
                     "placeholder": { "type": "string", "description": "Substring of the element's placeholder." },
                     "tag": { "type": "string", "description": "Exact tag name, e.g. input, button." },
+                    "row": { "type": "string", "description": "Substring of the text of the row it stands in, such as an order in a table or a product in a grid." },
                     "click": { "type": "boolean", "description": "Click the match.", "default": false },
                     "fill": { "type": "string", "description": "Replace the value of the matching field with this text." },
                     "select": { "type": "string", "description": "Select this option of the matching <select>, by its label or value." },

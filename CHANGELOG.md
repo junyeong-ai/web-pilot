@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `find` waits for its match, for up to 5 seconds, and `--row` picks the one in a table
+  row or a card: `find --text Refund --row "#1043" --click`. What it refuses says what
+  was close.
+- `capture` shows an open dialog alone when nothing behind it takes a press, and names
+  an icon that has only a tooltip.
+
 ### Changed
 
 - `capture --url` and every `--capture` read a page once it has settled, for up to

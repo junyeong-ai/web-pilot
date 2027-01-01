@@ -54,11 +54,16 @@ pub enum WebPilotError {
     )]
     SelectorNotFound { selector: String },
 
-    /// No control of the page matches what `find` was given.
+    /// No control of the page matches what `find` was given, nor came while it looked.
+    /// `hint` says what kept one that comes close from matching.
     #[error(
-        "No control matches {filter}. It may still be rendering: wait for it. find looks only for what can be pressed or filled; capture --include text reads everything else."
+        "No control matches {filter}. {}.",
+        .hint.as_deref().unwrap_or("None came while find looked either. It looks only for what can be pressed or filled; capture --include text reads everything else")
     )]
-    NoMatch { filter: String },
+    NoMatch {
+        filter: String,
+        hint: Option<String>,
+    },
 
     #[error("{kind} timed out after {elapsed_ms}ms")]
     Timeout { kind: String, elapsed_ms: u64 },
@@ -233,6 +238,7 @@ impl WebPilotError {
             },
             "NoMatch" => Self::NoMatch {
                 filter: str_field("filter").unwrap_or(w.message),
+                hint: str_field("hint"),
             },
             "Timeout" => Self::Timeout {
                 kind: str_field("kind").unwrap_or_else(|| "operation".into()),
@@ -323,7 +329,12 @@ impl WebPilotError {
                 put("expected", expected.clone().into());
             }
             E::SelectorNotFound { selector } => put("selector", selector.clone().into()),
-            E::NoMatch { filter } => put("filter", filter.clone().into()),
+            E::NoMatch { filter, hint } => {
+                put("filter", filter.clone().into());
+                if let Some(hint) = hint {
+                    put("hint", hint.clone().into());
+                }
+            }
             E::Timeout { kind, elapsed_ms } => {
                 put("kind", kind.clone().into());
                 put("elapsed_ms", (*elapsed_ms).into());
