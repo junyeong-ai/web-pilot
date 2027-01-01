@@ -897,8 +897,8 @@ pub fn assert_wait_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
           const inside = e.target.contentDocument;
           inside.querySelector('button').onclick = () => setTimeout(() => inside.body.append('Paid'), 2000);
         };
-        document.querySelector('button').onclick = () => {
-          setTimeout(() => { out.textContent = 'Working'; }, 2000);
+        window.refund = () => {
+          setTimeout(() => { out.textContent = 'Working'; }, 1000);
           setTimeout(() => { out.hidden = true; document.body.append('Ref R-77'); }, 5000);
         }; 'ready'"#,
     ]);
@@ -906,8 +906,10 @@ pub fn assert_wait_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
     let early = read(&["wait", "text", "Working", "--gone"]);
     assert_eq!(early["already"], true, "{early}");
 
-    read(&["find", "--text", "Refund", "--click"]);
+    // Begun only after the page was last read, so that no command can read the change
+    // before the wait, however long one takes.
     read(&["find", "--role", "button"]);
+    read(&["eval", "refund(), 'begun'"]);
     let changed = run(&["wait", "change", "--capture"]);
     let page = snapshot(&changed).page_lines().join("\n");
     assert!(page.contains("Working"), "{page}");
