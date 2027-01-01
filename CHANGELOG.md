@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `capture --url` and every `--capture` read a page once it has settled, for up to
+  5 seconds (`[timeouts] settle_ms`), and say when it was still loading. Pages drawn by
+  scripts were often read before they had their content.
 - `console read` shows what Chrome recorded since the page loaded, files that did not
   load included, with the line each message comes from and the content of an object.
 

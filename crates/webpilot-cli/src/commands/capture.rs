@@ -138,6 +138,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<C
             pdf_b64,
             page_url,
             page_title,
+            still_loading,
             downloads,
             dialogs,
         } => {
@@ -218,10 +219,14 @@ pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<C
                 extra.insert("screenshot_scale".into(), serde_json::json!(s));
             }
 
-            if let Some(snapshot) = dom {
+            if let Some(mut snapshot) = dom {
                 // Its own header says which page was captured.
+                snapshot.still_loading = still_loading;
                 Ok(CommandOutput::dom(snapshot, extra))
             } else {
+                if still_loading {
+                    extra.insert("still_loading".into(), true.into());
+                }
                 // A file alone must still say which page it shows, or a redirected
                 // `--url` or a switched iframe goes unnoticed.
                 extra.insert("page_url".into(), serde_json::json!(page_url));

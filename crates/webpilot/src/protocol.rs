@@ -425,6 +425,9 @@ pub enum ResponseData {
         pdf_b64: Option<String>,
         page_url: String,
         page_title: String,
+        /// The page was read after the longest wait for it to settle.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        still_loading: bool,
         /// Files Chrome wrote to disk while this command ran. A navigation that
         /// resolves to an attachment leaves the page where it was, so without
         /// this the agent sees an unchanged snapshot and reads the command as a

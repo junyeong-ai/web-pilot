@@ -10,6 +10,7 @@ import { inject } from "./inject.js";
 import { navigateBoundTab } from "./navigation.js";
 import { readPage, readText } from "./page.js";
 import { whileDrawing } from "./rendering.js";
+import { requestFollower } from "./settle.js";
 import { takeDialogs } from "./state.js";
 
 // ── Capture ────────────────────────────────────────────────────────────────
@@ -29,6 +30,7 @@ async function handleCapture(command) {
     );
   }
   let tabId;
+  const requests = requestFollower();
 
   try {
     if (command.url) {
@@ -37,19 +39,24 @@ async function handleCapture(command) {
       // happens to be looking at. It resets the frame scope and re-arms the monitor
       // at settle, so a capture after `frame switch` + `--url` is main-frame
       // scoped, exactly as headless `navigate_reconnect`.
-      ({ tabId } = await navigateBoundTab(command.url));
+      ({ tabId } = await navigateBoundTab(command.url, { onTab: requests.follow }));
     } else {
       const t = await resolveTabForRead();
       if (!t) return topErr(noPageErr());
       tabId = t.id;
     }
   } catch (e) {
+    await requests.stop();
     // A typed failure (e.g. TabNotFound for a vanished pin) keeps its code;
     // only a raw navigation error becomes NavigationFailed.
     if (e?.code) return topErr(exceptionErr(e));
     return topErr(err("NavigationFailed", e.message, { url: command.url || "", reason: e.message }));
   }
-  return whileDrawing(tabId, () => captureTab(tabId, include, opts));
+  return whileDrawing(tabId, async () => {
+    const still_loading = await requests.settle();
+    await requests.stop();
+    return { ...(await captureTab(tabId, include, opts)), still_loading };
+  });
 }
 
 async function captureTab(tabId, include, opts) {

@@ -222,7 +222,7 @@ function within(promise, limitMs, kind) {
 // Defaults match the headless settings defaults; the host overwrites them on
 // connect (and after an SW restart) with the operator's resolved settings, so a
 // single source of truth tunes both modes.
-const hostConfig = { acceptDialogs: false, navigationTimeoutMs: 15000, cdpSendMs: 30000, annotationPaintMs: 200 };
+const hostConfig = { acceptDialogs: false, navigationTimeoutMs: 15000, cdpSendMs: 30000, annotationPaintMs: 200, settleMs: 5000 };
 
 function applyHostConfig(cfg) {
   if (typeof cfg?.accept_dialogs === "boolean") hostConfig.acceptDialogs = cfg.accept_dialogs;
@@ -232,6 +232,8 @@ function applyHostConfig(cfg) {
   if (Number.isFinite(send) && send > 0) hostConfig.cdpSendMs = send;
   const paint = cfg?.timeouts?.annotation_paint_ms;
   if (Number.isFinite(paint) && paint >= 0) hostConfig.annotationPaintMs = paint;
+  const settle = cfg?.timeouts?.settle_ms;
+  if (Number.isFinite(settle) && settle >= 0) hostConfig.settleMs = settle;
 }
 
 // The limit the running command's caller set, as `LocalTransport::time_limit`.
@@ -265,6 +267,11 @@ function acceptDialogs() {
 
 function annotationPaintMs() {
   return hostConfig.annotationPaintMs;
+}
+
+// The longest a page may take to settle before it is read.
+function settleMs() {
+  return hostConfig.settleMs;
 }
 
 // Bounded window for an async browser event to be observed — a document to
@@ -367,6 +374,7 @@ export {
   saveMonitoringState,
   setActiveFrameId,
   setCommandLimit,
+  settleMs,
   sleep,
   unpinTab,
   viewedTab,

@@ -534,11 +534,16 @@ impl LocalTransport {
         })
     }
 
-    /// What is in view after an action, read from the frame the agent chose: the
-    /// action itself ran in the one that holds its control.
+    /// What is in view once the page has settled after an action, read from the frame
+    /// the agent chose: the action itself ran in the one that holds its control.
     async fn capture_action_snapshot(&self) -> Result<webpilot::snapshot::DomSnapshot> {
         self.load_frame_scope().await;
-        self.read_page(PageRead::default()).await
+        let still_loading = self.settle().await;
+        let snapshot = self.read_page(PageRead::default()).await?;
+        Ok(webpilot::snapshot::DomSnapshot {
+            still_loading,
+            ..snapshot
+        })
     }
 
     /// Build the result for an action that has already settled its own page
