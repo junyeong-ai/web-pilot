@@ -1473,8 +1473,8 @@ fn headless_behavioral_flow() {
         stdout(&empty_filter)
     );
     assert!(
-        stdout(&empty_filter).contains("--text") && stdout(&empty_filter).contains("empty"),
-        "the empty-filter error must name the flag and the cause: {}",
+        stdout(&empty_filter).contains("text was given an empty value"),
+        "the empty-filter error must name the filter and the cause: {}",
         stdout(&empty_filter)
     );
     // `href=""` is a real link to the current page (ARIA role `link`): the

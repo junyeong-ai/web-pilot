@@ -849,7 +849,7 @@ async fn call_tool<T: Transport>(
                     }
                 })?;
             if args.get("capture").is_none() {
-                find_args.capture = find_args.click || find_args.fill.is_some();
+                find_args.capture = find_args.acts();
             }
             find::run(transport, find_args).await
         }
@@ -1360,7 +1360,7 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_find",
             "title": "Find elements",
-            "description": "Find interactive elements by semantic filters (role, visible text, label, placeholder, tag) and list them with their snapshot indices. With click or fill, also acts on the match — the filter must then match exactly one element.",
+            "description": "Find controls anywhere on the page, in view or not and iframes included, by role, text, label, placeholder or tag, and list them with their numbers. With one of click, fill, select and hover it acts on the match instead, which must be the only one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1369,9 +1369,11 @@ fn build_tool_specs() -> Value {
                     "label": { "type": "string", "description": "Substring of the element's label." },
                     "placeholder": { "type": "string", "description": "Substring of the element's placeholder." },
                     "tag": { "type": "string", "description": "Exact tag name, e.g. input, button." },
-                    "click": { "type": "boolean", "description": "Click the single match. Mutually exclusive with fill.", "default": false },
-                    "fill": { "type": "string", "description": "Replace the single match's value with this text. Mutually exclusive with click." },
-                    "capture": { "type": "boolean", "default": true, "description": "After click or fill, return a new DOM snapshot, listing the elements in view and the ones the action added." },
+                    "click": { "type": "boolean", "description": "Click the match.", "default": false },
+                    "fill": { "type": "string", "description": "Replace the value of the matching field with this text." },
+                    "select": { "type": "string", "description": "Select this option of the matching <select>, by its label or value." },
+                    "hover": { "type": "boolean", "description": "Hover over the match.", "default": false },
+                    "capture": { "type": "boolean", "default": true, "description": "After the action, return a new snapshot." },
                 },
                 "additionalProperties": false,
             },

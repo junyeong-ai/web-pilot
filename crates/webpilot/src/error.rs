@@ -54,6 +54,12 @@ pub enum WebPilotError {
     )]
     SelectorNotFound { selector: String },
 
+    /// No control of the page matches what `find` was given.
+    #[error(
+        "No control matches {filter}. It may still be rendering: wait for it. find looks only for what can be pressed or filled; capture --include text reads everything else."
+    )]
+    NoMatch { filter: String },
+
     #[error("{kind} timed out after {elapsed_ms}ms")]
     Timeout { kind: String, elapsed_ms: u64 },
 
@@ -147,6 +153,7 @@ impl WebPilotError {
             E::ElementNotFound { .. }
             | E::StaleSnapshot { .. }
             | E::SelectorNotFound { .. }
+            | E::NoMatch { .. }
             | E::TabNotFound { .. }
             | E::NoPinnedTab
             | E::ContextNotFound { .. }
@@ -171,6 +178,7 @@ impl WebPilotError {
             E::StaleSnapshot { .. } => "StaleSnapshot",
             E::VersionMismatch { .. } => "VersionMismatch",
             E::SelectorNotFound { .. } => "SelectorNotFound",
+            E::NoMatch { .. } => "NoMatch",
             E::Timeout { .. } => "Timeout",
             E::OutcomeUnknown { .. } => "OutcomeUnknown",
             E::NavigationFailed { .. } => "NavigationFailed",
@@ -222,6 +230,9 @@ impl WebPilotError {
             },
             "SelectorNotFound" => Self::SelectorNotFound {
                 selector: str_field("selector").unwrap_or(w.message),
+            },
+            "NoMatch" => Self::NoMatch {
+                filter: str_field("filter").unwrap_or(w.message),
             },
             "Timeout" => Self::Timeout {
                 kind: str_field("kind").unwrap_or_else(|| "operation".into()),
@@ -312,6 +323,7 @@ impl WebPilotError {
                 put("expected", expected.clone().into());
             }
             E::SelectorNotFound { selector } => put("selector", selector.clone().into()),
+            E::NoMatch { filter } => put("filter", filter.clone().into()),
             E::Timeout { kind, elapsed_ms } => {
                 put("kind", kind.clone().into());
                 put("elapsed_ms", (*elapsed_ms).into());
