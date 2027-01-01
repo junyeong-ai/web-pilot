@@ -228,7 +228,6 @@ impl LocalTransport {
                 target,
                 steps,
             } => {
-                self.require_main_frame("drag").await?;
                 self.do_drag(*source, *target, *steps, snapshot_id)
                     .await
                     .map_err(|error| super::unconfirmed_effect(error, "drag"))?;
@@ -239,13 +238,12 @@ impl LocalTransport {
                 // Browser-input mouse move so CSS `:hover` actually fires.
                 // Bridge.js dispatchEvent only triggers JS listeners, not the
                 // internal hover state.
-                self.require_main_frame("hover").await?;
                 self.do_hover(*index, snapshot_id).await?;
                 let downloads = self.downloads_from(&mut download_events, false).await;
                 return Ok(self.settled_action_result(capture, None, downloads).await);
             }
             Action::Upload { index, path } => {
-                // No `require_main_frame`: upload resolves the index in the ACTIVE
+                // Upload resolves the index in the ACTIVE
                 // frame's bridge world and sets the file on a frame-independent CDP
                 // objectId (`DOM.setFileInputFiles`), with no viewport coordinate
                 // or main-document lookup — so it works on a file input inside a
@@ -527,11 +525,8 @@ impl LocalTransport {
         }
     }
 
-    /// Typed guard for actions whose CDP path uses page-viewport coordinates
-    /// (`drag`, `hover`) and so cannot target an iframe: inside a switched frame
-    /// they would silently act on the wrong position — fail loudly instead.
-    /// (Index-resolved actions like `click`/`upload` run in the active frame's
-    /// own bridge world, so they are NOT gated here.)
+    /// Typed guard for a capture that only the whole page has: inside a switched
+    /// frame it would show the page around the frame, so it fails loudly instead.
     pub(super) async fn require_main_frame(&self, kind: &str) -> Result<()> {
         if self.active_frame_id.lock().await.is_some() {
             return Err(WebPilotError::InvalidArgument {
@@ -571,64 +566,60 @@ impl LocalTransport {
         modifiers: &webpilot::action::Modifiers,
         snapshot_id: Option<&str>,
     ) -> Result<Value> {
-        let mut prep = Self::parse_bridge_response(
-            self.invoke_bridge(
-                &json!({"type":"prepareClick", "index":index, "snapshot_id":snapshot_id}),
+        let prepare = |watch: bool| async move {
+            Self::parse_bridge_response(
+                self.invoke_bridge(&json!({
+                    "type": "prepareClick", "index": index, "snapshot_id": snapshot_id, "watch": watch,
+                }))
+                .await?,
             )
-            .await?,
-        )?;
-        let (object_id, host) = self.eval_object_id("(()=>{const t=window.__webpilot_state.pointerTarget;return t&&t.isConnected?t:null;})()")
-            .await?.ok_or(WebPilotError::StaleSnapshot { index })?;
-        // The target's quads and hit test are its host's; the pointer events go
-        // to the page, at the point the frame boundaries put it.
-        let session = self.require_host_session(&host).await?;
+        };
         let outcome = async {
-            let fragment = prep["fragment_index"].as_u64().ok_or_else(|| WebPilotError::Other { detail:"Click preparation omitted its layout fragment".into() })? as usize;
-            let deadline = tokio::time::Instant::now() + webpilot::settings::timeouts().navigation;
-            let mut previous = Value::Null;
-            let quad = loop {
-                let geometry = session.send("DOM.getContentQuads", Some(json!({"objectId":object_id}))).await?;
-                let quad = geometry["quads"].as_array().and_then(|quads| quads.get(fragment)).cloned()
-                    .ok_or_else(|| WebPilotError::InvalidArgument { detail: "Click target has no content quad".into() })?;
-                if quad == previous { break quad; }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(WebPilotError::Timeout { kind:"click target stability".into(), elapsed_ms:webpilot::settings::timeouts().navigation.as_millis() as u64 }.into());
-                }
-                previous = quad;
+            let limit = webpilot::settings::timeouts().navigation;
+            let deadline = tokio::time::Instant::now() + limit;
+            let mut prep = prepare(false).await?;
+            loop {
                 tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-            };
-            let ready = Self::parse_bridge_response(self.invoke_bridge(&json!({"type":"prepareClick", "index":index, "snapshot_id":snapshot_id, "watch":true})).await?)?;
-            if ready["fragment_index"] != prep["fragment_index"] {
-                return Err(WebPilotError::InvalidArgument { detail:"Click target layout changed during preparation; capture again".into() }.into());
+                let next = prepare(false).await?;
+                let still = next["point"] == prep["point"];
+                prep = next;
+                if still {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(WebPilotError::Timeout {
+                        kind: "click target stability".into(),
+                        elapsed_ms: limit.as_millis() as u64,
+                    }
+                    .into());
+                }
             }
-            let fx = coord(&ready, "x_fraction")?;
-            let fy = coord(&ready, "y_fraction")?;
-            let q: Vec<f64> = serde_json::from_value(quad)?;
-            if q.len() != 8 { anyhow::bail!("Malformed content quad"); }
-            let x = q[0] + (q[2]-q[0])*fx + (q[6]-q[0])*fy;
-            let y = q[1] + (q[3]-q[1])*fx + (q[7]-q[1])*fy;
-            let boundaries = self.frame_boundaries(&host).await?;
-            let (page_x, page_y) = boundaries.iter().fold((x, y), |(x, y), b| (x + b.origin.0, y + b.origin.1));
+            let moved = || WebPilotError::InvalidArgument {
+                detail: "Click target moved while the pointer went to it; capture again".into(),
+            };
+            if prepare(true).await?["point"] != prep["point"] {
+                return Err(moved().into());
+            }
+            let placement = self.frame_placement().await?;
+            let (point, viewport) = (measured(&prep, "point")?, viewport(&prep)?);
+            let (x, y) = placement.in_host(point, viewport);
+            let (page_x, page_y) = placement.on_page(point, viewport);
             let params = json!({"x":page_x,"y":page_y,"button":"left","clickCount":1,"modifiers":modifier_mask(modifiers)});
             self.page.send("Input.dispatchMouseEvent", Some(json!({"type":"mouseMoved", "x":page_x, "y":page_y, "modifiers":modifier_mask(modifiers)}))).await?;
             // Arriving can itself move the target or cover it (a `:hover` rule, a
-            // menu that opens), so geometry and hit target are read again before
-            // the press.
-            let verified = Self::parse_bridge_response(self.invoke_bridge(&json!({"type":"prepareClick", "index":index, "snapshot_id":snapshot_id})).await?)?;
-            let geometry = session.send("DOM.getContentQuads", Some(json!({"objectId":object_id}))).await?;
-            let current_quad: Vec<f64> = serde_json::from_value(geometry["quads"][fragment].clone()).map_err(|_| WebPilotError::InvalidArgument { detail:"Click target has no content quad after pointer positioning".into() })?;
-            if current_quad != q || verified["fragment_index"] != ready["fragment_index"] || coord(&verified, "x_fraction")? != fx || coord(&verified, "y_fraction")? != fy {
-                return Err(WebPilotError::InvalidArgument { detail:"Click target moved after pointer positioning; capture again".into() }.into());
+            // menu that opens), so the point is read again before the press.
+            if prepare(false).await?["point"] != prep["point"] {
+                return Err(moved().into());
             }
             let covered = || WebPilotError::InvalidArgument { detail:"Click target is covered by another frame or page element".into() };
-            let frame = self.active_frame_id.lock().await.clone().unwrap_or_else(|| self.main_frame_id.clone());
-            if super::frames::node_at(&session, x, y).await?["frameId"].as_str() != Some(frame.as_str()) {
+            let session = self.require_host_session(&placement.host).await?;
+            if super::frames::node_at(&session, x, y).await?["frameId"].as_str() != Some(placement.frame.as_str()) {
                 return Err(covered().into());
             }
             // Each <iframe> on the way up must be what the point lands on in the
             // document that holds it, or that document draws over the frame.
             let (mut outer_x, mut outer_y) = (x, y);
-            for boundary in &boundaries {
+            for boundary in &placement.boundaries {
                 outer_x += boundary.origin.0;
                 outer_y += boundary.origin.1;
                 let outer = self.require_host_session(&boundary.host).await?;
@@ -650,9 +641,6 @@ impl LocalTransport {
             }
             Ok(prep)
         }.await;
-        let _ = session
-            .send("Runtime.releaseObject", Some(json!({"objectId":object_id})))
-            .await;
         let _ = self.invoke_bridge(&json!({"type":"clearPointer"})).await;
         outcome
     }
@@ -735,8 +723,8 @@ impl LocalTransport {
             }))
             .await?;
         let resp = Self::parse_bridge_response(coords)?;
-        let x = coord(&resp, "sx")?;
-        let y = coord(&resp, "sy")?;
+        let placement = self.frame_placement().await?;
+        let (x, y) = placement.on_page(measured(&resp, "source")?, viewport(&resp)?);
         self.page
             .send(
                 "Input.dispatchMouseEvent",
@@ -1327,7 +1315,7 @@ impl LocalTransport {
         steps: u32,
         snapshot_id: Option<&str>,
     ) -> Result<()> {
-        let coords = self
+        let ends = self
             .invoke_bridge(&json!({
                 "type": "getElementCoords",
                 "snapshot_id": snapshot_id,
@@ -1335,12 +1323,11 @@ impl LocalTransport {
                 "target": target,
             }))
             .await?;
-        let resp = Self::parse_bridge_response(coords)?;
-
-        let sx = coord(&resp, "sx")?;
-        let sy = coord(&resp, "sy")?;
-        let tx = coord(&resp, "tx")?;
-        let ty = coord(&resp, "ty")?;
+        let resp = Self::parse_bridge_response(ends)?;
+        let placement = self.frame_placement().await?;
+        let viewport = viewport(&resp)?;
+        let (sx, sy) = placement.on_page(measured(&resp, "source")?, viewport);
+        let (tx, ty) = placement.on_page(measured(&resp, "target")?, viewport);
 
         // `buttons` (the held-button bitmask, 1 = left) must accompany every
         // event of the gesture: CDP tracks the drag through it, and a move
@@ -1397,17 +1384,25 @@ impl LocalTransport {
     }
 }
 
-/// Read a numeric coordinate field from a `getElementCoords` response. The
-/// bridge always returns all four coordinates on success (a failure is already
-/// lifted by `parse_bridge_response`), so a missing field means the response
-/// shape itself is wrong — surface it rather than actuating at the origin.
-fn coord(resp: &Value, key: &str) -> Result<f64> {
-    resp.get(key).and_then(Value::as_f64).ok_or_else(|| {
-        WebPilotError::Other {
-            detail: format!("getElementCoords response missing numeric field `{key}`"),
-        }
-        .into()
-    })
+/// A point the bridge measured. It always returns one on success (a failure is
+/// already lifted by `parse_bridge_response`), so a missing field means the response
+/// shape itself is wrong: surface it rather than actuating at the origin.
+fn measured(resp: &Value, key: &str) -> Result<(f64, f64)> {
+    let axis = |axis: &str| resp[key][axis].as_f64();
+    axis("x")
+        .zip(axis("y"))
+        .ok_or_else(|| malformed(&format!("no point `{key}`")).into())
+}
+
+fn viewport(resp: &Value) -> Result<super::frames::Viewport> {
+    serde_json::from_value(resp["viewport"].clone())
+        .map_err(|e| malformed(&format!("viewport: {e}")).into())
+}
+
+fn malformed(what: &str) -> WebPilotError {
+    WebPilotError::Other {
+        detail: format!("malformed bridge coordinates: {what}"),
+    }
 }
 
 #[cfg(test)]

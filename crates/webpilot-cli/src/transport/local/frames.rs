@@ -167,6 +167,46 @@ pub(super) struct Boundary {
     pub(super) origin: (f64, f64),
 }
 
+/// A frame's place on the page. The bridge measures points in its own frame's
+/// viewport, while a session's hit tests take its host's and input events the page's.
+pub(super) struct FramePlacement {
+    pub(super) frame: String,
+    pub(super) host: Host,
+    /// The corners of the `<iframe>`'s content box in the host's viewport, unless the
+    /// frame is the document the host is for.
+    iframe: Option<Vec<f64>>,
+    pub(super) boundaries: Vec<Boundary>,
+}
+
+/// The size of the viewport a point was measured in.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+pub(super) struct Viewport {
+    width: f64,
+    height: f64,
+}
+
+impl FramePlacement {
+    pub(super) fn in_host(&self, (x, y): (f64, f64), viewport: Viewport) -> (f64, f64) {
+        let Some(q) = &self.iframe else {
+            return (x, y);
+        };
+        // Along the box's own edges, so that a scaled or rotated <iframe> counts.
+        let (along, down) = (x / viewport.width, y / viewport.height);
+        (
+            q[0] + (q[2] - q[0]) * along + (q[6] - q[0]) * down,
+            q[1] + (q[3] - q[1]) * along + (q[7] - q[1]) * down,
+        )
+    }
+
+    pub(super) fn on_page(&self, point: (f64, f64), viewport: Viewport) -> (f64, f64) {
+        self.boundaries
+            .iter()
+            .fold(self.in_host(point, viewport), |(x, y), boundary| {
+                (x + boundary.origin.0, y + boundary.origin.1)
+            })
+    }
+}
+
 /// A host's session: borrowed for the page, shared for a remote frame.
 pub(super) enum HostSession<'a> {
     Page(&'a CdpSession),
@@ -461,7 +501,7 @@ impl LocalTransport {
     }
 
     /// The `<iframe>` boundaries between `host` and the page, innermost first.
-    pub(super) async fn frame_boundaries(&self, host: &Host) -> Result<Vec<Boundary>> {
+    async fn frame_boundaries(&self, host: &Host) -> Result<Vec<Boundary>> {
         let mut boundaries = Vec::new();
         let mut current = host.clone();
         while let Host::Remote(id) = current {
@@ -475,25 +515,7 @@ impl LocalTransport {
                 frame.parent.clone()
             };
             let session = self.require_host_session(&parent).await?;
-            let owner = session
-                .send("DOM.getFrameOwner", Some(json!({ "frameId": id })))
-                .await?
-                .get("backendNodeId")
-                .cloned()
-                .ok_or_else(|| WebPilotError::FrameNotFound {
-                    selector: format!("frame {id}"),
-                })?;
-            let model = session
-                .send("DOM.getBoxModel", Some(json!({ "backendNodeId": owner })))
-                .await?;
-            let content: Vec<f64> = model
-                .pointer("/model/content")
-                .cloned()
-                .and_then(|quad| serde_json::from_value(quad).ok())
-                .filter(|quad: &Vec<f64>| quad.len() == 8)
-                .ok_or_else(|| WebPilotError::InvalidArgument {
-                    detail: "the frame's <iframe> has no layout box".into(),
-                })?;
+            let (owner, content) = iframe_box(&session, &id).await?;
             boundaries.push(Boundary {
                 host: parent.clone(),
                 owner,
@@ -503,6 +525,54 @@ impl LocalTransport {
         }
         Ok(boundaries)
     }
+
+    /// Where the viewport of the frame commands act in sits.
+    pub(super) async fn frame_placement(&self) -> Result<FramePlacement> {
+        let frame = self.scoped_frame().await;
+        let host = self.bridge_context_id().await?.host;
+        let root = match &host {
+            Host::Page => &self.main_frame_id,
+            Host::Remote(id) => id,
+        };
+        let iframe = if &frame == root {
+            None
+        } else {
+            let session = self.require_host_session(&host).await?;
+            Some(iframe_box(&session, &frame).await?.1)
+        };
+        let boundaries = self.frame_boundaries(&host).await?;
+        Ok(FramePlacement {
+            frame,
+            host,
+            iframe,
+            boundaries,
+        })
+    }
+}
+
+/// The `<iframe>` that holds `frame`, as the session of the document it is in
+/// reports it: its `backendNodeId`, and the corners of its content box.
+async fn iframe_box(session: &CdpSession, frame: &str) -> Result<(Value, Vec<f64>)> {
+    let owner = session
+        .send("DOM.getFrameOwner", Some(json!({ "frameId": frame })))
+        .await?
+        .get("backendNodeId")
+        .cloned()
+        .ok_or_else(|| WebPilotError::FrameNotFound {
+            selector: format!("frame {frame}"),
+        })?;
+    let model = session
+        .send("DOM.getBoxModel", Some(json!({ "backendNodeId": owner })))
+        .await?;
+    let content: Vec<f64> = model
+        .pointer("/model/content")
+        .cloned()
+        .and_then(|quad| serde_json::from_value(quad).ok())
+        .filter(|quad: &Vec<f64>| quad.len() == 8)
+        .ok_or_else(|| WebPilotError::InvalidArgument {
+            detail: "the frame's <iframe> has no layout box".into(),
+        })?;
+    Ok((owner, content))
 }
 
 /// The element at `(x, y)` of `session`'s viewport, as `DOM.getNodeForLocation`

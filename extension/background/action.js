@@ -8,7 +8,7 @@ import { ensureBridge, frameVanishedError, installDialogHandler, sendToContent }
 import { inject, tabFrames } from "./inject.js";
 import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl, waitActiveFrameSettled, waitHistoryTraversed, waitNavigationSettled, watchMainFrameCommit } from "./navigation.js";
 import { whileDrawing } from "./rendering.js";
-import { frameBoundaries, nodeAt, resolveFrameWorld } from "./query.js";
+import { framePlacement, nodeAt, resolveFrameWorld } from "./query.js";
 import { countHttpSubframes } from "./capture.js";
 import { rearmMonitors, takeDialogs } from "./state.js";
 
@@ -43,23 +43,6 @@ async function runAction(command, tab) {
   // Answer dialogs in every frame of the tab as this action asks.
   if (tab) {
     await installDialogHandler(tab.id, await tabFrames(tab.id), command.accept_dialogs || acceptDialogs());
-  }
-
-  // Viewport-coordinate actions (`hover`, `drag`) cannot target an iframe: their
-  // CDP path uses page-level coordinates, so inside a switched frame they would
-  // act on the wrong position. Reject them, matching the headless
-  // `require_main_frame` guard. (`upload` is NOT gated — it resolves in the active
-  // frame's content-script world and sets the file on a frame-independent CDP
-  // objectId, so it works inside a switched iframe; headless agrees.)
-  if (activeFrameId !== 0 && (action.kind === "hover" || action.kind === "drag")) {
-    return {
-      type: "Action",
-      success: false,
-      error: err(
-        "InvalidArgument",
-        `'${action.kind}' targets the main frame only and an iframe is active. Switch back to the main frame first.`,
-      ),
-    };
   }
 
   let result;
@@ -417,89 +400,67 @@ async function dispatchKeyPress(tabId, action) {
 async function dispatchClick(tabId, action, snapshot_id) {
   await ensureBridge(tabId, activeFrameId);
   const prepare = (watch = false) => sendToContent(tabId, { type: "prepareClick", index: action.index, snapshot_id, watch }, activeFrameId);
-  const prep = await prepare();
-  if (prep.success === false) return prep;
+  const samePoint = (a, b) => a.x === b.x && a.y === b.y;
+  const moved = { success: false, error: err("InvalidArgument", "Click target moved while the pointer went to it; capture again") };
   try {
     return await withCdp(tabId, async (tid) => {
-      const resolved = await resolveFrameWorld(tid, tabId, activeFrameId, "ISOLATED");
-      const uniqueContextId = resolved?.contextId;
-      if (!uniqueContextId) return { success: false, error: err("FrameNotFound", "Click frame is unavailable", { selector: String(activeFrameId) }) };
-      // The target's quads and hit test are its session's; the pointer events go
-      // to the tab, at the point the frame boundaries put it.
-      const session = resolved.sessionId;
-      const remote = await cdpSend(tid, "Runtime.evaluate", {
-        expression: "(()=>{const t=window.__webpilot_state.pointerTarget;return t&&t.isConnected?t:null;})()",
-        uniqueContextId, returnByValue: false,
-      }, session);
-      const objectId = remote.result?.objectId;
-      if (!objectId) return { success: false, error: err("StaleSnapshot", "Click target left the document", { index: action.index }) };
-      try {
-        const deadline = Date.now() + navigationTimeoutMs();
-        let previous = null;
-        let quad;
-        for (;;) {
-          const geometry = await cdpSend(tid, "DOM.getContentQuads", { objectId }, session);
-          quad = geometry.quads?.[prep.fragment_index];
-          if (!quad || quad.length !== 8) return { success: false, error: err("InvalidArgument", "Click target has no content quad") };
-          if (previous && quad.every((value, i) => value === previous[i])) break;
-          if (Date.now() >= deadline) return { success: false, error: err("Timeout", "Click target did not become stable", { kind: "click target stability", elapsed_ms: navigationTimeoutMs() }) };
-          previous = quad;
-          await sleep(16);
-        }
-        const ready = await prepare(true);
-        if (ready.success === false) return ready;
-        if (ready.fragment_index !== prep.fragment_index) return { success: false, error: err("InvalidArgument", "Click target layout changed during preparation; capture again") };
-        const x = quad[0] + (quad[2] - quad[0]) * ready.x_fraction + (quad[6] - quad[0]) * ready.y_fraction;
-        const y = quad[1] + (quad[3] - quad[1]) * ready.x_fraction + (quad[7] - quad[1]) * ready.y_fraction;
-        const boundaries = await frameBoundaries(tid, resolved);
-        const pageX = boundaries.reduce((sum, b) => sum + b.x, x);
-        const pageY = boundaries.reduce((sum, b) => sum + b.y, y);
-        const m = action.modifiers || {};
-        const modifiers = (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0) | (m.shift ? 8 : 0);
-        const params = { x: pageX, y: pageY, button: "left", clickCount: 1, modifiers };
-        await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", x: pageX, y: pageY, modifiers });
-        // Arriving can itself move the target or cover it (a `:hover` rule, a menu
-        // that opens), so geometry and hit target are read again before the press.
-        const verified = await prepare();
-        if (verified.success === false) return verified;
-        const geometry = await cdpSend(tid, "DOM.getContentQuads", { objectId }, session);
-        const currentQuad = geometry.quads?.[prep.fragment_index];
-        if (!currentQuad || currentQuad.length !== quad.length || !quad.every((value, i) => value === currentQuad[i]) || verified.fragment_index !== ready.fragment_index || verified.x_fraction !== ready.x_fraction || verified.y_fraction !== ready.y_fraction) {
-          return { success: false, error: err("InvalidArgument", "Click target moved after pointer positioning; capture again") };
-        }
-        const covered = { success: false, error: err("InvalidArgument", "Click target is covered by another frame or page element") };
-        if ((await nodeAt(tid, session, x, y)).frameId !== resolved.frameId) return covered;
-        // Each <iframe> on the way up must be what the point lands on in the
-        // document that holds it, or that document draws over the frame.
-        let outerX = x;
-        let outerY = y;
-        for (const boundary of boundaries) {
-          outerX += boundary.x;
-          outerY += boundary.y;
-          if ((await nodeAt(tid, boundary.sessionId, outerX, outerY)).backendNodeId !== boundary.owner) return covered;
-        }
-        let pressError = null;
-        try {
-          await cdpSend(tid, "Input.dispatchMouseEvent", { ...params, type: "mousePressed" });
-        } catch (e) {
-          pressError = e;
-        }
-        try {
-          await cdpSend(tid, "Input.dispatchMouseEvent", { ...params, type: "mouseReleased" });
-        } catch (e) {
-          pressError ??= e;
-        }
-        if (pressError) return { success: false, error: err("OutcomeUnknown", "Click outcome is unknown; observe before retrying", { operation: "click", reason: String(pressError) }) };
-        const effects = await sendToContent(tabId, { type:"finishClick" }, activeFrameId).catch(() => null);
-        if (effects) {
-          for (const key of ["navigates", "frame_navigates"]) prep[key] = (!effects.click_cancelled && prep[key]) || effects[key];
-          if (effects.click_cancelled) { prep.opens_context = false; prep.target_name = null; }
-          prep.downloads = effects.downloads;
-        }
-        return prep;
-      } finally {
-        cdpSend(tid, "Runtime.releaseObject", { objectId }, session).catch(() => {});
+      const deadline = Date.now() + navigationTimeoutMs();
+      let prep = await prepare();
+      for (;;) {
+        if (prep.success === false) return prep;
+        await sleep(16);
+        const next = await prepare();
+        if (next.success === false) return next;
+        const still = samePoint(next.point, prep.point);
+        prep = next;
+        if (still) break;
+        if (Date.now() >= deadline) return { success: false, error: err("Timeout", "Click target did not become stable", { kind: "click target stability", elapsed_ms: navigationTimeoutMs() }) };
       }
+      const ready = await prepare(true);
+      if (ready.success === false) return ready;
+      if (!samePoint(ready.point, prep.point)) return moved;
+      const placement = await framePlacement(tid, tabId);
+      const { x, y } = placement.inSession(prep.point, prep.viewport);
+      const page = placement.onPage(prep.point, prep.viewport);
+      const m = action.modifiers || {};
+      const modifiers = (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0) | (m.shift ? 8 : 0);
+      const params = { ...page, button: "left", clickCount: 1, modifiers };
+      await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", ...page, modifiers });
+      // Arriving can itself move the target or cover it (a `:hover` rule, a menu
+      // that opens), so the point is read again before the press.
+      const verified = await prepare();
+      if (verified.success === false) return verified;
+      if (!samePoint(verified.point, prep.point)) return moved;
+      const covered = { success: false, error: err("InvalidArgument", "Click target is covered by another frame or page element") };
+      if ((await nodeAt(tid, placement.sessionId, x, y)).frameId !== placement.frameId) return covered;
+      // Each <iframe> on the way up must be what the point lands on in the
+      // document that holds it, or that document draws over the frame.
+      let outerX = x;
+      let outerY = y;
+      for (const boundary of placement.boundaries) {
+        outerX += boundary.x;
+        outerY += boundary.y;
+        if ((await nodeAt(tid, boundary.sessionId, outerX, outerY)).backendNodeId !== boundary.owner) return covered;
+      }
+      let pressError = null;
+      try {
+        await cdpSend(tid, "Input.dispatchMouseEvent", { ...params, type: "mousePressed" });
+      } catch (e) {
+        pressError = e;
+      }
+      try {
+        await cdpSend(tid, "Input.dispatchMouseEvent", { ...params, type: "mouseReleased" });
+      } catch (e) {
+        pressError ??= e;
+      }
+      if (pressError) return { success: false, error: err("OutcomeUnknown", "Click outcome is unknown; observe before retrying", { operation: "click", reason: String(pressError) }) };
+      const effects = await sendToContent(tabId, { type:"finishClick" }, activeFrameId).catch(() => null);
+      if (effects) {
+        for (const key of ["navigates", "frame_navigates"]) prep[key] = (!effects.click_cancelled && prep[key]) || effects[key];
+        if (effects.click_cancelled) { prep.opens_context = false; prep.target_name = null; }
+        prep.downloads = effects.downloads;
+      }
+      return prep;
     });
   } finally {
     await sendToContent(tabId, { type: "clearPointer" }, activeFrameId, 3000).catch(() => {});
@@ -759,8 +720,9 @@ async function handleHover(tabId, action, snapshot_id) {
       return { type: "Action", success: false, error: coords?.error || otherErr("hover: no coordinates") };
     }
     await withCdp(tabId, async (tid) => {
+      const placement = await framePlacement(tid, tabId);
       await cdpSend(tid, "Input.dispatchMouseEvent", {
-        type: "mouseMoved", x: coords.sx, y: coords.sy,
+        type: "mouseMoved", ...placement.onPage(coords.source, coords.viewport),
       });
     });
     return { type: "Action", success: true };
@@ -784,7 +746,6 @@ async function handleDrag(tabId, action, snapshot_id) {
       return { type: "Action", success: false, error: coords?.error || otherErr("drag: no coordinates") };
     }
 
-    const { sx, sy, tx, ty } = coords;
     const steps = Math.max(action.steps || 1, 1);
     // `buttons` (held-button bitmask, 1 = left) must ride every event of the
     // gesture: CDP tracks the drag through it, and a move carrying buttons:0
@@ -792,6 +753,9 @@ async function handleDrag(tabId, action, snapshot_id) {
     // button — silently ignored, the page never sees mouseup (headless parity;
     // empirically verified there).
     await withCdp(tabId, async (tid) => {
+      const placement = await framePlacement(tid, tabId);
+      const { x: sx, y: sy } = placement.onPage(coords.source, coords.viewport);
+      const { x: tx, y: ty } = placement.onPage(coords.target, coords.viewport);
       let gestureError = null;
       try {
         await cdpSendEffect(tid, "Input.dispatchMouseEvent", {

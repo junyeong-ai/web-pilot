@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that needs more than the configured 15 seconds could not be opened.
 - `find --click --capture` and `--fill --capture` return the page after the action,
   as `action --capture` does. The MCP `browser_find` tool does so by default.
+- `action hover` and `action drag` work inside an iframe.
 
 ### Changed
 
@@ -42,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `tab new` that fails says that its tab was closed and which tab commands act on.
 - `NavigationFailed` gives the HTTP status of an error response without a body, and a
   command on a page that did not load says so instead of `Bridge not loaded`.
+- A click lands on its element when something positioned away from its text comes
+  first in it, such as a badge in a link. It pressed where the badge is, and did
+  nothing when the badge lets the pointer through.
+- A frame on the page's own site inside another site's iframe can be entered in
+  browser mode.
 - A navigation in browser mode no longer fails for an error of the one before it.
 - `wait --timeout` above 60 seconds is kept in browser mode.
 - A failed connection to the user's Chrome says that Chrome is not running or its
