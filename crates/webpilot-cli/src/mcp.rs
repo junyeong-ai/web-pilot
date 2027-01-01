@@ -790,7 +790,10 @@ async fn call_tool<T: Transport>(
                     url: None,
                     accept_dialogs: false,
                     timeout: None,
-                    opts: CaptureOpts::default(),
+                    opts: CaptureOpts {
+                        full_page: bool_arg(args, "full_page")?,
+                        ..CaptureOpts::default()
+                    },
                 },
             )
             .await
@@ -1149,7 +1152,7 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_navigate",
             "title": "Navigate to URL",
-            "description": "Navigate to a URL and return the page's interactive-element snapshot.",
+            "description": "Load a URL and return the snapshot of what is in view.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1163,8 +1166,15 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_snapshot",
             "title": "Page snapshot",
-            "description": "Capture interactive elements (dom), visible text, or both. DOM results include the snapshot_id required by indexed actions.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "description": "Read the page as it stands: its text, with every control numbered in place, iframes included. Returns the snapshot_id an action on a number needs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "full_page": { "type": "boolean", "description": "Read the whole page instead of what is in view.", "default": false },
+                    "include": { "type": "array", "items": { "type": "string", "enum": ["dom", "text"] }, "minItems": 1, "default": ["dom"], "description": "text reads all the text of the page without numbering anything." },
+                },
+                "additionalProperties": false,
+            },
             "annotations": { "readOnlyHint": true },
         },
         {
@@ -1454,9 +1464,6 @@ fn build_tool_specs() -> Value {
         let properties = tool["inputSchema"]["properties"]
             .as_object_mut()
             .expect("tool properties");
-        if name == "browser_snapshot" {
-            properties.insert("include".into(), json!({"type":"array", "items":{"type":"string", "enum":["dom","text"]}, "minItems":1, "default":["dom"]}));
-        }
         let limited = match name.as_str() {
             "browser_eval" => Some("How long the code may run."),
             "browser_navigate" | "browser_back" | "browser_forward" | "browser_reload" => {
@@ -1493,7 +1500,7 @@ fn build_tool_specs() -> Value {
             )
         {
             let indexed = properties.contains_key("index") || properties.contains_key("source");
-            properties.insert("capture".into(), json!({"type":"boolean", "default":true, "description":"Return a new DOM snapshot after the action, listing the elements in view and the ones the action added."}));
+            properties.insert("capture".into(), json!({"type":"boolean", "default":true, "description":"Return a snapshot of what is in view after the action."}));
             properties.insert("accept_dialogs".into(), json!({"type":"boolean", "default":false, "description":"Answer OK to the confirm, prompt and 'leave site?' dialogs this action raises; they are dismissed otherwise, and every dialog is reported."}));
             if indexed {
                 properties.insert("snapshot_id".into(), json!({"type":"string", "description":"Snapshot identifier returned with the observed elements."}));
@@ -1921,7 +1928,7 @@ mod tests {
                     Command::Capture { .. } => (
                         "capture",
                         json!({"type": "Capture", "page_url": "http://x/", "page_title": "x", "dom": {
-                            "snapshot_id": "S2", "tab_id": "T2", "elements": [], "total_nodes": 0,
+                            "snapshot_id": "S2", "tab_id": "T2", "elements": [],
                             "page_url": "http://x/", "page_title": "x", "extraction_ms": 0,
                         }}),
                     ),

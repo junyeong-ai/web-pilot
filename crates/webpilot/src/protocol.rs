@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::action::Action;
 use crate::capture::{CaptureField, CaptureOpts};
 use crate::error::WebPilotError;
+use crate::snapshot::{DomSnapshot, PageText};
 use crate::types::{
-    ConsoleEntry, CookieInfo, Dialog, DomSnapshot, Download, FrameInfo, NetworkEntry, PinState,
-    PolicyKey, SameSite, TabInfo,
+    ConsoleEntry, CookieInfo, Dialog, Download, FrameInfo, NetworkEntry, PinState, PolicyKey,
+    SameSite, TabInfo,
 };
 use crate::wait::WaitCondition;
 
@@ -400,6 +401,13 @@ pub enum ResponseData {
     Capture {
         #[serde(skip_serializing_if = "Option::is_none")]
         dom: Option<DomSnapshot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<PageText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accessibility_tree: Option<String>,
+        /// The tab the capture was taken in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         screenshot_path: Option<String>,
         /// Saved image's pixel dimensions, and the downscale ratio applied

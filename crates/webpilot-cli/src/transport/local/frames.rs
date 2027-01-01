@@ -12,7 +12,7 @@
 //! belong to that session.
 //!
 //! Remote sessions are attached when a command needs them — the frame forest
-//! (a listing, a switch, the subframe count) or a scoped command whose frame no
+//! (a listing, a switch, a page read with its iframes) or a scoped command whose frame no
 //! known context names — and live as long as the page binding. A dialog a
 //! remote frame raises still reaches the page's session, whose responder
 //! answers it.
@@ -125,10 +125,9 @@ impl Drop for RemoteFrame {
     }
 }
 
-/// One frame of the forest, with the host of the document that embeds it.
+/// One frame of the forest.
 pub(super) struct HostedFrame {
     pub(super) info: FrameInfo,
-    pub(super) owner_host: Host,
     /// The frame's renderer does not answer: it is listed from the browser's
     /// record of it, without its name or the frames its own process renders.
     pub(super) held: bool,
@@ -260,7 +259,7 @@ impl LocalTransport {
         let tree = self.page.send("Page.getFrameTree", None).await?;
         let mut frames = Vec::new();
         if let Some(root) = tree.get("frameTree") {
-            collect_hosted(root, &Host::Page, &Host::Page, 0, &mut frames);
+            collect_hosted(root, 0, &mut frames);
         }
         let read = self
             .sync_remote_frames()
@@ -286,8 +285,7 @@ impl LocalTransport {
             match tree {
                 Some(Ok(tree)) => {
                     if let Some(root) = tree.get("frameTree") {
-                        let parent = &remote.frame.parent;
-                        collect_hosted(root, &Host::Remote(remote.id), parent, 0, &mut frames);
+                        collect_hosted(root, 0, &mut frames);
                     }
                 }
                 // A frame that went away since the target list was read.
@@ -300,7 +298,6 @@ impl LocalTransport {
                         parent_frame_id: remote.parent_frame_id,
                         is_main: false,
                     },
-                    owner_host: remote.frame.parent.clone(),
                     held: true,
                 }),
             }
@@ -598,13 +595,7 @@ pub(super) async fn node_at(session: &CdpSession, x: f64, y: f64) -> Result<Valu
         .await
 }
 
-fn collect_hosted(
-    node: &Value,
-    host: &Host,
-    root_owner_host: &Host,
-    depth: u32,
-    out: &mut Vec<HostedFrame>,
-) {
+fn collect_hosted(node: &Value, depth: u32, out: &mut Vec<HostedFrame>) {
     if depth > MAX_FRAME_DEPTH {
         return;
     }
@@ -618,13 +609,6 @@ fn collect_hosted(
                 parent_frame_id: text("parentId"),
                 is_main: frame.get("parentId").is_none(),
             },
-            // A tree's root is embedded by the document its host's parent
-            // renders; every frame below it, by a document of the same host.
-            owner_host: if depth == 0 {
-                root_owner_host.clone()
-            } else {
-                host.clone()
-            },
             held: false,
         });
     }
@@ -634,7 +618,7 @@ fn collect_hosted(
         .into_iter()
         .flatten()
     {
-        collect_hosted(child, host, root_owner_host, depth + 1, out);
+        collect_hosted(child, depth + 1, out);
     }
 }
 
@@ -681,7 +665,6 @@ mod tests {
                 parent_frame_id: parent.map(str::to_owned),
                 is_main: parent.is_none(),
             },
-            owner_host: Host::Page,
             held: false,
         }
     }

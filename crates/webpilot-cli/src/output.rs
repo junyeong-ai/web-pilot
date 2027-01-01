@@ -5,7 +5,8 @@
 //! structured `WebPilotError` — there is no message-string parsing.
 
 use webpilot::WebPilotError;
-use webpilot::types::{DomSnapshot, line_safe_clip};
+use webpilot::snapshot::DomSnapshot;
+use webpilot::types::line_safe_clip;
 
 /// Text is the default whether or not stdout is a terminal: an agent's shell
 /// tool reads a pipe, and the text render is the form written for it. JSON is
@@ -32,7 +33,7 @@ pub enum CommandOutput {
         human: String,
     },
     Dom {
-        snapshot: DomSnapshot,
+        snapshot: Box<DomSnapshot>,
         extra: serde_json::Map<String, serde_json::Value>,
     },
     Content {
@@ -92,9 +93,8 @@ pub(crate) const MONITOR_PARTIAL_NOTE: &str = "--- recorder installed after this
 /// handler's no-DOM path. Every value passes through `line_safe_clip`:
 /// `page_title`/`page_url` are page-controlled, so a value carrying a newline or
 /// a bidi override could otherwise inject a fake `[index]` line or spoof a URL,
-/// and an unbounded title/URL could flood the line — exactly what
-/// `DomSnapshot::to_text` guards against in the DOM footer, at the same 200-char
-/// cap. The full value stays in the JSON channel.
+/// and an unbounded title/URL could flood the line. The full value stays in the
+/// JSON channel.
 pub(crate) fn dom_extra_lines(extra: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
     let mut lines: Vec<String> = DOM_EXTRA_LABELS
         .iter()
@@ -174,8 +174,11 @@ impl CommandOutput {
         mut snapshot: DomSnapshot,
         extra: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
-        snapshot.truncate_elements(webpilot::settings::get().capture.max_elements);
-        Self::Dom { snapshot, extra }
+        snapshot.truncate_controls(webpilot::settings::get().capture.max_elements);
+        Self::Dom {
+            snapshot: Box::new(snapshot),
+            extra,
+        }
     }
 
     /// The snapshot id this output hands the agent and the tab it was taken in:
@@ -208,12 +211,13 @@ impl CommandOutput {
                 None => stdout.clone(),
             },
             CommandOutput::Dom { snapshot, extra } => {
-                // The snapshot text is included even with zero interactive
-                // elements: it carries the page header (title/URL/scroll),
-                // which is exactly what an agent needs after landing on a
-                // sparse page — an empty reply would hide where it is.
-                let mut lines = vec![snapshot.to_text().trim_end().to_string()];
+                let mut lines = snapshot.header_lines();
                 lines.extend(dom_extra_lines(extra));
+                let page = snapshot.page_lines();
+                if !page.is_empty() {
+                    lines.push(String::new());
+                    lines.extend(page);
+                }
                 lines.join("\n")
             }
             CommandOutput::List {

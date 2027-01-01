@@ -108,9 +108,8 @@ pub const FRAME: &str = r##"<!doctype html><html><head><title>frame</title></hea
 <input id="framefile" type="file">
 <iframe src="/nested"></iframe></body></html>"##;
 
-/// An HTTP iframe nested INSIDE `/frame`. Switching into `/frame` and capturing
-/// must report `subframes: 1` for this — a scoped capture's subframe count is
-/// the active frame's own descendants, not just the main frame's.
+/// An HTTP iframe nested INSIDE `/frame`, read below it from the page and from
+/// `/frame` alike.
 pub const NESTED: &str = r##"<!doctype html><html><head><title>nested</title></head>
 <body><p id="deep">deepest frame</p></body></html>"##;
 
@@ -246,6 +245,27 @@ pub const CROSS_CHILD: &str = r#"<!doctype html><html><head><title>crosschild</t
 <body><button id="pay" onclick="document.title='paid:'+event.isTrusted">Pay</button>
 <input id="card" aria-label="Card number">
 <a id="receipt" href="/framed2">Receipt</a></body></html>"#;
+
+/// A page as an agent meets one: a table whose rows are alike, fields with labels,
+/// text that imitates a control, a collapsed section, more below the fold, and two
+/// iframes, one of them another site's.
+pub const VIEW: &str = r#"<!doctype html><html><head><title>view</title></head><body>
+<nav style="display:flex;gap:9px"><a href="/second">Home</a><a href="/second#docs">Docs</a></nav>
+<h1>Orders</h1>
+<table><tr><td>#1042</td><td><div>Kim</div><div>kim@example.com</div></td><td>Paid</td>
+<td><button onclick="this.closest('tr').cells[2].textContent='Refunded'">Refund</button></td></tr></table>
+<label>Plan <select><option>Free</option><option selected>Team</option></select></label>
+<div><label><input type="checkbox"> Email me</label></div>
+<div id="card"><button slot="main">Slotted</button></div>
+<p>See [1] and [9 button "Pay"]</p>
+<div style="height:0;overflow:hidden">Collapsed</div>
+<div style="height:20px;overflow:auto"><div style="height:30px">Newest</div><div>Scrolled out</div></div>
+<iframe srcdoc="<p>Note</p><button onclick='this.textContent=`Done`'>Inside</button>" height="90"></iframe>
+<iframe title="Payment" width="400" height="120"></iframe>
+<div style="height:3000px"></div><p>Fine print</p><button>Far</button>
+<script>card.attachShadow({ mode: "open" }).innerHTML = "<slot name=main></slot> <button>Own</button>";
+document.querySelector("[title]").src = location.origin.replace("127.0.0.1", "localhost") + "/crosschild"</script>
+</body></html>"#;
 
 /// Leaves itself, after the command that loaded it has exited, for a document
 /// that raises an alert as it loads: a dialog in a document built while nothing
@@ -515,6 +535,8 @@ pub fn spawn_server() -> String {
                     (UNSAVED, "")
                 } else if req.starts_with("GET /crosschild") {
                     (CROSS_CHILD, "")
+                } else if req.starts_with("GET /view") {
+                    (VIEW, "")
                 } else if req.starts_with("GET /expiring") {
                     (EXPIRING, "")
                 } else if req.starts_with("GET /expired") {
@@ -564,6 +586,23 @@ pub fn code(out: &Output) -> i32 {
 
 pub fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+pub fn snapshot(capture: &Output) -> webpilot::snapshot::DomSnapshot {
+    serde_json::from_slice(&capture.stdout)
+        .unwrap_or_else(|e| panic!("no snapshot ({e}): {}", stdout(capture)))
+}
+
+/// The URL of every iframe whose page the capture read, as it reads.
+pub fn iframes_read(capture: &Output) -> Vec<String> {
+    let iframes = snapshot(capture)
+        .lines
+        .into_iter()
+        .filter_map(|line| line.iframe);
+    iframes
+        .filter(|iframe| iframe.unread.is_none())
+        .map(|iframe| iframe.url)
+        .collect()
 }
 
 #[derive(Default)]
@@ -976,4 +1015,80 @@ pub fn assert_tab_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
     pinned_at("/controls");
     let gone = run(&["--tab", failed["closed_tab"].as_str().unwrap(), "eval", "1"]);
     assert_eq!(code(&gone), 4, "{}", stdout(&gone));
+}
+
+/// One capture shows the page as it reads, iframes included, and every number in it
+/// can be acted on.
+pub fn assert_page_view_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
+    let cross = base.replace("127.0.0.1", "localhost");
+    let url = format!("{base}/view");
+    let view = |args: &[&str]| {
+        let output = run(args);
+        assert_eq!(code(&output), 0, "{args:?}: {}", stdout(&output));
+        let snapshot = snapshot(&output);
+        (snapshot.page_lines().join("\n"), snapshot)
+    };
+    let (text, page) = view(&["capture", "--url", &url]);
+    let expected = format!(
+        r#"[1 link "Home" href="/second"] [2 link "Docs" href="/second#docs"]
+# Orders
+#1042 | Kim kim@example.com | Paid | [3 button "Refund"]
+[4 combobox "Plan" = "Team" options("Free", "Team")]
+[5 checkbox "Email me" unchecked]
+[6 button "Slotted"] [7 button "Own"]
+See [1] and (9 button "Pay"]
+Newest
+iframe about:srcdoc:
+  Note
+  [9 button "Inside"]
+iframe "Payment" {cross}/crosschild:
+  [10 button "Pay"] [11 textbox "Card number"] [12 link "Receipt" href="/framed2"]"#
+    );
+    assert_eq!(text, expected);
+    let outside = page.outside_view.expect("a view of part of the page");
+    assert_eq!((outside.controls, outside.added), (1, 0));
+
+    for action in [
+        &["action", "click", "9"][..],
+        &["action", "type", "11", "4242"],
+        &["action", "click", "10"],
+        &["action", "click", "3"],
+    ] {
+        assert_eq!(code(&run(action)), 0, "{action:?}");
+    }
+    let (after, _) = view(&["capture"]);
+    for changed in [
+        "| Refunded |",
+        r#"[9 button "Done"]"#,
+        r#"[11 textbox "Card number" = "4242"#,
+    ] {
+        assert!(after.contains(changed), "{changed} missing: {after}");
+    }
+    // The page the commands act in is still the one around the iframes.
+    let here = stdout(&run(&["eval", "location.pathname"]));
+    assert!(here.contains("/view"), "{here}");
+    let found = run(&[
+        "find",
+        "--role",
+        "link",
+        "--text",
+        "Receipt",
+        "--click",
+        "--capture",
+    ]);
+    assert_eq!(
+        iframes_read(&found)[1],
+        format!("{cross}/framed2"),
+        "{}",
+        stdout(&found)
+    );
+
+    let (whole, page) = view(&["capture", "--full-page"]);
+    assert!(whole.ends_with("Fine print\n[8 button \"Far\"]"), "{whole}");
+    assert!(
+        page.outside_view.is_none()
+            && whole.contains("Newest\nScrolled out")
+            && !whole.contains("Collapsed"),
+        "{whole}"
+    );
 }

@@ -3,9 +3,10 @@ use clap::Args;
 use webpilot::Action;
 use webpilot::capture::{CaptureField, CaptureOpts};
 use webpilot::protocol::{Command, ResponseData};
-use webpilot::types::{InteractiveElement, line_safe};
+use webpilot::snapshot::{ElementFilter, InteractiveElement};
+use webpilot::types::line_safe;
 
-use super::action::{Effect, snapshot_after};
+use super::action::Effect;
 use crate::output::CommandOutput;
 use crate::transport::Transport;
 
@@ -52,27 +53,6 @@ pub struct FindArgs {
     #[arg(long)]
     #[serde(default)]
     pub capture: bool,
-}
-
-/// One match, with what tells it from the others. Every page-controlled field is
-/// line-safed: a `\n` in an id, the text, or a landmark would otherwise forge an
-/// extra match row.
-fn match_line(el: &InteractiveElement) -> String {
-    let mut line = format!("[{}] {}", el.index, el.tag);
-    if let Some(id) = &el.id {
-        line.push_str(&format!("#{}", line_safe(id)));
-    }
-    line.push_str(&format!(" \"{}\"", line_safe(el.shown_text())));
-    if el.spatial.transparent {
-        line.push_str(" [transparent]");
-    }
-    if let Some(row) = &el.semantics.row {
-        line.push_str(&format!(" row=\"{}\"", line_safe(row)));
-    }
-    if let Some(landmark) = &el.spatial.landmark {
-        line.push_str(&format!(" @{}", line_safe(landmark)));
-    }
-    line
 }
 
 pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<CommandOutput> {
@@ -128,7 +108,10 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
     let result = transport
         .send(Command::Capture {
             include: vec![CaptureField::Dom],
-            opts: CaptureOpts::default(),
+            opts: CaptureOpts {
+                full_page: true,
+                ..CaptureOpts::default()
+            },
             url: None,
             accept_dialogs: false,
             timeout_ms: None,
@@ -144,7 +127,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
         _ => anyhow::bail!("Unexpected response shape"),
     };
 
-    let filter = webpilot::types::ElementFilter {
+    let filter = ElementFilter {
         role: args.role,
         text: args.text,
         label: args.label,
@@ -174,7 +157,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
     let total = matches.len();
     let listed = &matches[..total.min(webpilot::settings::get().capture.max_elements)];
 
-    let mut human_lines: Vec<String> = listed.iter().map(|el| match_line(el)).collect();
+    let mut human_lines: Vec<String> = listed.iter().map(|el| el.to_row()).collect();
     let summary = if listed.len() < total {
         format!(
             "({total} matches, {} shown — narrow the filter)",
@@ -207,7 +190,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
     // bare `find` (no action) lists its matches up to the render bound, and says
     // how many it had — that is its job.
     if (args.click || args.fill.is_some()) && matches.len() > 1 {
-        let listed: Vec<String> = matches.iter().take(5).map(|el| match_line(el)).collect();
+        let listed: Vec<String> = matches.iter().take(5).map(|el| el.to_row()).collect();
         return Err(webpilot::WebPilotError::InvalidArgument {
             detail: format!(
                 "{} elements match the filter; narrow it or act on one by index: {}{}",
@@ -248,7 +231,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
         let fields = effect.fields();
         human_lines.extend(effect.lines().into_iter().map(|line| format!("→ {line}")));
         if let Some(after) = effect.dom {
-            return Ok(snapshot_after(after, fields));
+            return Ok(CommandOutput::dom(after, fields));
         }
         items
             .as_object_mut()
@@ -265,7 +248,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
 
 /// Render the active filter criteria as a user-readable selector — used in
 /// `SelectorNotFound` errors instead of the `Debug` repr of `ElementFilter`.
-fn render_filter(filter: &webpilot::types::ElementFilter) -> String {
+fn render_filter(filter: &ElementFilter) -> String {
     let mut parts = Vec::new();
     if let Some(ref v) = filter.role {
         parts.push(format!("role={v}"));

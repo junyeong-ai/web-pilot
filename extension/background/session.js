@@ -128,7 +128,17 @@ function recordObservedDocument(document) {
 function actIn({ tabId, borrowed }) {
   activeTabId = tabId;
   activeTabBorrowed = borrowed;
-  activeFrameId = frameScopes[tabId] ?? 0;
+  leaveFrame();
+}
+
+// Act in frame `id` of the running command's tab, until `leaveFrame` returns to the
+// one the agent chose.
+function enterFrame(id) {
+  activeFrameId = id;
+}
+
+function leaveFrame() {
+  activeFrameId = frameScopes[activeTabId] ?? 0;
 }
 
 // Act in `tabId` and pin it, so the commands that follow act there. Every pin is
@@ -344,9 +354,11 @@ export {
   cdpSendMs,
   currentPin,
   enterTab,
+  enterFrame,
   ensureRestored,
   forgetTab,
   inNamedTab,
+  leaveFrame,
   isAgentTab,
   leaveTab,
   monitoringState,

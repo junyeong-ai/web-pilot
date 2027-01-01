@@ -106,8 +106,10 @@ async function ensureBridge(tabId, frameId = 0) {
   throw e;
 }
 
+const BRIDGE_FILES = ["vendor/semantics.js", "content/bridge.js"];
+
 function injectBridge(tabId, frameId) {
-  return inject({ target: { tabId, frameIds: [frameId] }, files: ["vendor/semantics.js", "content/bridge.js"] }, 3000);
+  return inject({ target: { tabId, frameIds: [frameId] }, files: BRIDGE_FILES }, 3000);
 }
 
 async function injectBridgeOnly(tabId, frameId = 0) {
@@ -135,7 +137,7 @@ async function sendToContent(tabId, message, frameId = 0, timeoutMs = 10000) {
   try {
     return await sendOnce();
   } catch (firstError) {
-    const replaySafe = new Set(["ping", "extractDom", "extractText", "prepareClick", "finishClick", "prepareUpload", "getElementCoords", "wait", "getHtml", "getText", "getAttr", "getValue", "exportStorage"]);
+    const replaySafe = new Set(["ping", "readPage", "readText", "placeFrames", "frameOf", "prepareClick", "finishClick", "prepareUpload", "getElementCoords", "wait", "getHtml", "getText", "getAttr", "getValue", "exportStorage"]);
     if (!replaySafe.has(message.type)) {
       const operation = message.action?.kind || message.type;
       throw Object.assign(new Error(`Execution outcome unknown for ${operation}; observe before retrying`), {
@@ -156,4 +158,4 @@ async function sendToContent(tabId, message, frameId = 0, timeoutMs = 10000) {
   }
 }
 
-export { ensureBridge, frameVanishedError, injectBridgeOnly, installDialogHandler, sendToContent, sendToContentOnce };
+export { BRIDGE_FILES, ensureBridge, frameVanishedError, injectBridgeOnly, installDialogHandler, sendToContent, sendToContentOnce };

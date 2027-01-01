@@ -28,6 +28,7 @@ mod browser;
 mod capture;
 pub(crate) mod device;
 mod frames;
+mod page;
 mod query;
 mod state;
 
@@ -41,7 +42,8 @@ use tokio::sync::Mutex;
 
 use webpilot::dirs;
 use webpilot::protocol::{Command, ResponseData};
-use webpilot::types::{DomSnapshot, Download, DownloadOutcome, PolicyKey};
+use webpilot::snapshot::DomSnapshot;
+use webpilot::types::{Download, DownloadOutcome, PolicyKey};
 use webpilot::wait::WaitCondition;
 use webpilot::{WebPilotError, WireError};
 
@@ -315,8 +317,11 @@ impl LocalTransport {
     /// typed `FrameNotFound` if it never appears rather than silently routing a
     /// bridge call into the page's main world.
     async fn bridge_context_id(&self) -> Result<FrameContext> {
-        let fid = self.scoped_frame().await;
-        self.await_context(&self.bridge_contexts, &fid).await
+        self.bridge_context_of(&self.scoped_frame().await).await
+    }
+
+    async fn bridge_context_of(&self, frame: &str) -> Result<FrameContext> {
+        self.await_context(&self.bridge_contexts, frame).await
     }
 
     /// The frame commands act in: the switched one, else the main frame.
@@ -587,6 +592,18 @@ impl LocalTransport {
         msg: &Value,
         timeout: std::time::Duration,
     ) -> Result<Value> {
+        self.invoke_bridge_in(&self.scoped_frame().await, msg, timeout)
+            .await
+    }
+
+    /// As [`Self::invoke_bridge_with_timeout`], in a frame other than the one
+    /// commands act in.
+    pub(super) async fn invoke_bridge_in(
+        &self,
+        frame: &str,
+        msg: &Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value> {
         // Hand the message to the bridge via `JSON.parse`, NOT as an inlined
         // object literal: `__webpilot_handle({…})` evaluates the payload as
         // source, where `{"__proto__": v}` is a prototype SETTER that silently
@@ -598,7 +615,7 @@ impl LocalTransport {
         let payload = serde_json::to_string(&msg.to_string()).expect("string serializes");
         let js = format!("(async () => __webpilot_handle(JSON.parse({payload})))()");
 
-        let cid = self.bridge_context_id().await?;
+        let cid = self.bridge_context_of(frame).await?;
         match self
             .eval_in_context_with_timeout(&js, Some(&cid), true, timeout)
             .await
@@ -609,14 +626,14 @@ impl LocalTransport {
                 // the context map can still hand it back until the async
                 // `executionContextDestroyed` event is processed (a window the
                 // slower the machine, the wider). Drop just that stale id and
-                // re-resolve — `bridge_context_id` then waits for the new
+                // re-resolve — `bridge_context_of` then waits for the new
                 // document's context — and retry once. This is the renderer-swap
                 // race Puppeteer/Playwright also retry through.
                 self.bridge_contexts
                     .lock()
                     .await
                     .retain(|_, v| v.unique_id != cid.unique_id);
-                let fresh = self.bridge_context_id().await?;
+                let fresh = self.bridge_context_of(frame).await?;
                 let result = self
                     .eval_in_context_with_timeout(&js, Some(&fresh), true, timeout)
                     .await?;

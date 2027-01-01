@@ -11,6 +11,7 @@ use webpilot::types::Download;
 use webpilot::{Action, WebPilotError};
 
 use super::LocalTransport;
+use super::page::PageRead;
 
 /// History traversal direction — typed so the probe and the page expression
 /// derive from one discriminant instead of string inspection.
@@ -147,6 +148,9 @@ impl LocalTransport {
         // no less a download than a click on a link, and classifying kinds as
         // unable to download is how one gets missed.
         let mut download_events = self.browser.subscribe_events();
+        if let Some(index) = action.index() {
+            self.enter_frame_of(index, snapshot_id).await?;
+        }
         match &action {
             Action::Navigate { url } => {
                 let url = url.clone();
@@ -378,7 +382,10 @@ impl LocalTransport {
         let frame_vanished =
             self.active_frame_id.lock().await.is_some() && !self.holds_scoped_frame().await;
         if frame_vanished {
-            self.clear_active_frame().await;
+            self.load_frame_scope().await;
+            if !self.holds_scoped_frame().await {
+                self.clear_active_frame().await;
+            }
         }
         let has_active_frame = self.active_frame_id.lock().await.is_some();
         if frame_vanished || (!has_active_frame && url_changed.is_some()) {
@@ -475,21 +482,11 @@ impl LocalTransport {
         })
     }
 
-    /// One post-action DOM snapshot from the currently bound page.
-    async fn capture_action_snapshot(&self) -> Result<webpilot::types::DomSnapshot> {
-        let r = self
-            .invoke_bridge(&json!({"type": "extractDom", "options": {}}))
-            .await?;
-        let r = Self::parse_bridge_response(r)?;
-        let mut snapshot: webpilot::types::DomSnapshot =
-            serde_json::from_value(r).map_err(|e| WebPilotError::Other {
-                detail: format!("malformed DOM snapshot from bridge: {e}"),
-            })?;
-        // Scoped to the active frame inside `count_http_subframes` (correct from
-        // the main frame and a switched one), so no main-frame gate here.
-        snapshot.subframes = self.count_http_subframes().await;
-        snapshot.tab_id = Some(self.target_id.clone());
-        Ok(snapshot)
+    /// What is in view after an action, read from the frame the agent chose: the
+    /// action itself ran in the one that holds its control.
+    async fn capture_action_snapshot(&self) -> Result<webpilot::snapshot::DomSnapshot> {
+        self.load_frame_scope().await;
+        self.read_page(PageRead::default()).await
     }
 
     /// Build the result for an action that has already settled its own page

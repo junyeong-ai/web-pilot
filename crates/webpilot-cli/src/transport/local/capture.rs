@@ -1,15 +1,16 @@
 //! Capture: DOM extraction, screenshot, PDF, accessibility tree.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::json;
 use webpilot::WebPilotError;
 use webpilot::capture::{CaptureField, CaptureOpts};
 use webpilot::dirs;
 use webpilot::protocol::ResponseData;
-use webpilot::types::DomSnapshot;
+use webpilot::snapshot::{DomSnapshot, PageText};
 
 use super::LocalTransport;
 use super::frames::Host;
+use super::page::PageRead;
 use crate::cdp::ShotArea;
 
 impl LocalTransport {
@@ -54,13 +55,12 @@ impl LocalTransport {
         let bounds = opts.bounds || opts.annotate;
 
         let mut snapshot: Option<DomSnapshot> = None;
+        let mut text: Option<PageText> = None;
         let mut screenshot_path: Option<String> = None;
         let mut screenshot_width: Option<u32> = None;
         let mut screenshot_height: Option<u32> = None;
         let mut screenshot_scale: Option<f64> = None;
         let mut screenshot_error: Option<String> = None;
-        let mut text_content: Option<String> = None;
-        let mut text_truncated = false;
         let mut pdf_path: Option<String> = None;
         // Captured in memory and committed to disk only at the very end, after
         // every fallible CDP step — so a capture that fails partway never leaves
@@ -69,28 +69,15 @@ impl LocalTransport {
         let mut pdf_bytes: Option<Vec<u8>> = None;
 
         if want_dom {
-            let dom = self
-                .invoke_bridge(&json!({
-                    "type": "extractDom",
-                    "options": {"bounds": bounds, "occlusion": opts.occlusion},
-                }))
-                .await?;
-            // A bridge-side extraction failure comes back as a typed
-            // `{success:false, error}` — surface it rather than feeding it to
-            // the snapshot parser as if it were a (suspiciously empty) page.
-            let dom = Self::parse_bridge_response(dom)?;
-            snapshot = Some(serde_json::from_value(dom).context("Failed to parse DOM snapshot")?);
+            let read = PageRead {
+                full_page: opts.full_page,
+                bounds,
+                occlusion: opts.occlusion,
+            };
+            snapshot = Some(self.read_page(read).await?);
         }
-
         if want_text {
-            let r = self.invoke_bridge(&json!({"type": "extractText"})).await?;
-            if let Some(text) = r.get("text").and_then(|v| v.as_str()) {
-                text_content = Some(text.to_string());
-                text_truncated = r
-                    .get("truncated")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-            }
+            text = Some(self.read_text().await?);
         }
 
         // `Page.captureScreenshot` is top-level (no frame-scoped capture), so a
@@ -294,27 +281,6 @@ impl LocalTransport {
             }
         };
 
-        // Text and accessibility tree are stored on `DomSnapshot`. When a
-        // caller asks for *only* those (no DOM), we still need a snapshot
-        // shell to carry the data — otherwise the response silently drops it.
-        let needs_snapshot_shell =
-            snapshot.is_none() && (text_content.is_some() || ax_tree_json.is_some());
-        if needs_snapshot_shell {
-            snapshot = Some(empty_snapshot(&page_url, &page_title));
-        }
-        if let Some(s) = snapshot.as_mut() {
-            s.text_content = text_content;
-            s.text_truncated = text_truncated;
-            s.accessibility_tree = ax_tree_json;
-            // Capture is scoped to the active frame; surface how many HTTP
-            // iframes are nested inside it (and so not shown) so the agent knows
-            // `frame switch` is the way deeper. Scoped per active frame inside
-            // `count_http_subframes` — correct from the main frame AND a switched
-            // one.
-            s.subframes = self.count_http_subframes().await;
-            s.tab_id = Some(self.target_id.clone());
-        }
-
         // Every fallible CDP step is done — only now commit artifacts to disk, so
         // a capture that failed partway (a PDF/AX/metadata error after the image
         // was taken) never leaves an orphaned file, the same "nothing outlives a
@@ -346,6 +312,9 @@ impl LocalTransport {
 
         Ok(ResponseData::Capture {
             dom: snapshot,
+            text,
+            accessibility_tree: ax_tree_json,
+            tab_id: Some(self.target_id.clone()),
             screenshot_path,
             screenshot_width,
             screenshot_height,
@@ -359,172 +328,6 @@ impl LocalTransport {
             downloads,
             dialogs: self.take_dialogs().await,
         })
-    }
-
-    /// Number of HTTP(S) subframes in the page's frame tree (main excluded).
-    /// HTTP iframes nested inside the ACTIVE frame's document but not included in
-    /// its capture — the count behind the "N iframe(s) not shown" hint. Scoped to
-    /// the active frame: from the main frame it counts every HTTP iframe in the
-    /// page; from a switched iframe it counts that frame's own HTTP descendants,
-    /// so going deeper stays discoverable.
-    ///
-    /// An iframe joins the tree on its initial empty document and commits its
-    /// own a moment later, so a capture taken as the page parses can run ahead of
-    /// it — and of the frames it nests. While a frame still on that initial
-    /// document has an owner naming an HTTP(S) URL, the count waits for it,
-    /// bounded by `PROBE`; a frame left empty on purpose is never waited for.
-    pub(super) async fn count_http_subframes(&self) -> u32 {
-        let deadline = tokio::time::Instant::now() + super::PROBE;
-        loop {
-            let Some(tally) = self.tally_subframes().await else {
-                return 0;
-            };
-            if tokio::time::Instant::now() >= deadline {
-                return tally.http;
-            }
-            let mut uncommitted = false;
-            for (frame_id, owner_host) in &tally.initial {
-                let named = self.owner_names_http_url(frame_id, owner_host);
-                if tokio::time::timeout_at(deadline, named).await == Ok(true) {
-                    uncommitted = true;
-                    break;
-                }
-            }
-            if !uncommitted {
-                return tally.http;
-            }
-            tokio::time::sleep(webpilot::settings::timeouts().poll_interval).await;
-        }
-    }
-
-    /// The frames below the active frame, in every process: how many show an
-    /// HTTP(S) document, and which still show the initial empty one.
-    async fn tally_subframes(&self) -> Option<SubframeTally> {
-        let forest = self.frame_forest().await.ok()?;
-        let parents: std::collections::HashMap<&str, Option<&str>> = forest
-            .iter()
-            .map(|f| (f.info.frame_id.as_str(), f.info.parent_frame_id.as_deref()))
-            .collect();
-        // The frame the capture already shows: the active one, or the main frame.
-        let active = self.active_frame_id.lock().await.clone();
-        let shown = match &active {
-            Some(fid) => fid.as_str(),
-            None => forest
-                .iter()
-                .find(|f| f.info.is_main)?
-                .info
-                .frame_id
-                .as_str(),
-        };
-        // Strictly below `shown`, bounded like every frame walk: the forest is
-        // browser-supplied, so a pathological depth degrades to "not below".
-        let below = |frame: &str| {
-            let mut parent = parents.get(frame).copied().flatten();
-            for _ in 0..=super::MAX_FRAME_DEPTH {
-                match parent {
-                    Some(p) if p == shown => return true,
-                    Some(p) => parent = parents.get(p).copied().flatten(),
-                    None => return false,
-                }
-            }
-            false
-        };
-        let mut into = SubframeTally::default();
-        for frame in forest.iter().filter(|f| below(&f.info.frame_id)) {
-            let url = frame.info.url.as_str();
-            if url.starts_with("http") {
-                into.http += 1;
-            } else if matches!(url, "" | "about:blank") {
-                into.initial
-                    .push((frame.info.frame_id.clone(), frame.owner_host.clone()));
-            }
-        }
-        Some(into)
-    }
-
-    /// Whether frame `frame_id`'s owner element (`<iframe>`, `<frame>`), in the
-    /// document `owner_host` reaches, names an HTTP(S) URL — read from its
-    /// resolved `src`, as the browser loads it.
-    async fn owner_names_http_url(&self, frame_id: &str, owner_host: &Host) -> bool {
-        let Some(session) = self.host_session(owner_host).await else {
-            return false;
-        };
-        let Ok(owner) = session
-            .send("DOM.getFrameOwner", Some(json!({ "frameId": frame_id })))
-            .await
-        else {
-            return false;
-        };
-        let Some(backend_node_id) = owner.get("backendNodeId").cloned() else {
-            return false;
-        };
-        let Ok(resolved) = session
-            .send(
-                "DOM.resolveNode",
-                Some(json!({ "backendNodeId": backend_node_id })),
-            )
-            .await
-        else {
-            return false;
-        };
-        let Some(object_id) = resolved
-            .pointer("/object/objectId")
-            .and_then(|v| v.as_str())
-        else {
-            return false;
-        };
-        let src = session
-            .send(
-                "Runtime.callFunctionOn",
-                Some(json!({
-                    "objectId": object_id,
-                    "functionDeclaration": "function () { return this.src; }",
-                    "returnByValue": true,
-                })),
-            )
-            .await;
-        let _ = session
-            .send(
-                "Runtime.releaseObject",
-                Some(json!({ "objectId": object_id })),
-            )
-            .await;
-        src.ok()
-            .and_then(|r| {
-                r.pointer("/result/value")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-            })
-            .is_some_and(|src| src.starts_with("http://") || src.starts_with("https://"))
-    }
-}
-
-#[derive(Default)]
-struct SubframeTally {
-    http: u32,
-    /// Each frame still on its initial document, with the host of the document
-    /// holding its `<iframe>`.
-    initial: Vec<(String, Host)>,
-}
-
-fn empty_snapshot(page_url: &str, page_title: &str) -> DomSnapshot {
-    DomSnapshot {
-        snapshot_id: None,
-        elements: Vec::new(),
-        total_nodes: 0,
-        page_url: page_url.to_string(),
-        page_title: page_title.to_string(),
-        tab_id: None,
-        scroll: None,
-        scroll_percent: 0,
-        extraction_ms: 0,
-        subframes: 0,
-        shadow_truncated: false,
-        elements_truncated: false,
-        offscreen_omitted: 0,
-        text_content: None,
-        text_truncated: false,
-        accessibility_tree: None,
     }
 }
 

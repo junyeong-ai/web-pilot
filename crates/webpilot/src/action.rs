@@ -158,14 +158,14 @@ serde_plain::derive_fromstr_from_deserialize!(ActionKind);
 
 impl Action {
     pub fn validate_snapshot(&self, snapshot_id: Option<&str>) -> Result<(), crate::WebPilotError> {
-        let detail = match (self.requires_snapshot(), snapshot_id) {
-            (true, None | Some("")) => {
+        let detail = match (self.index(), snapshot_id) {
+            (Some(_), None | Some("")) => {
                 "an action on an element needs the snapshot_id its index came from (--snapshot-id ID)"
                     .into()
             }
             // Taken and ignored, it would read as a check that the page is still
             // the one observed.
-            (false, Some(_)) => format!(
+            (None, Some(_)) => format!(
                 "snapshot_id says which snapshot an element's index came from, and {} takes no index",
                 self.kind()
             ),
@@ -174,22 +174,23 @@ impl Action {
         Err(crate::WebPilotError::InvalidArgument { detail })
     }
 
-    pub fn requires_snapshot(&self) -> bool {
+    /// The control the action acts on; a drag's is the one it takes hold of.
+    pub fn index(&self) -> Option<ElementIndex> {
         match self {
-            Self::Click { .. }
-            | Self::Type { .. }
-            | Self::ScrollTo { .. }
-            | Self::Hover { .. }
-            | Self::Focus { .. }
-            | Self::Select { .. }
-            | Self::Upload { .. }
-            | Self::Drag { .. } => true,
+            Self::Click { index, .. }
+            | Self::Type { index, .. }
+            | Self::ScrollTo { index }
+            | Self::Hover { index }
+            | Self::Focus { index }
+            | Self::Select { index, .. }
+            | Self::Upload { index, .. }
+            | Self::Drag { source: index, .. } => Some(*index),
             Self::KeyPress { .. }
             | Self::Navigate { .. }
             | Self::Scroll { .. }
             | Self::Back
             | Self::Forward
-            | Self::Reload => false,
+            | Self::Reload => None,
         }
     }
 

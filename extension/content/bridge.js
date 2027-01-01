@@ -14,9 +14,14 @@
   // ── Per-document state ────────────────────────────────────────────────────
   if (!window.__webpilot_state) {
     window.__webpilot_state = {
+      // The controls of the newest snapshot by number, from `firstIndex` on, what the
+      // agent was told about each it saw, and the numbers the frames read with this one
+      // hold.
       snapshot: null,
       snapshotId: null,
-      snapshotSemantics: null,
+      firstIndex: 1,
+      observed: new Map(),
+      frames: [],
       waits: new Map(),
       scrolled: [],
     };
@@ -32,6 +37,14 @@
     const cps = Array.from(s);
     return cps.length > n ? cps.slice(0, n).join("") : s;
   };
+
+  // `clip` for text an agent reads, where a cut must show.
+  const shorten = (s, n) => {
+    const kept = clip(s, n);
+    return kept === s ? s : `${kept}…`;
+  };
+
+  const oneLine = (s) => s.trim().replace(/\s+/g, " ");
 
   // ── Error helpers ─────────────────────────────────────────────────────────
   const err = (code, message, data) => ({
@@ -113,13 +126,7 @@
       selectors.forEach((sel, i) => {
         for (const el of r.querySelectorAll(sel)) results[i].push(el);
       });
-      // The same `*` scan that finds shadow hosts also counts this root's
-      // elements, so `budget.nodes` ends up the DEEP node total — light DOM plus
-      // every open shadow root visited — matching the shadow-piercing element
-      // index, with no extra traversal.
-      const here = r.querySelectorAll("*");
-      budget.nodes = (budget.nodes || 0) + here.length;
-      for (const host of here) {
+      for (const host of r.querySelectorAll("*")) {
         if (!host.shadowRoot) continue;
         if (budget.hosts <= 0) {
           budget.truncated = true;
@@ -134,7 +141,7 @@
   }
 
   function collectInteractiveElements() {
-    const budget = { hosts: SHADOW_HOST_BUDGET, truncated: false, nodes: 0 };
+    const budget = { hosts: SHADOW_HOST_BUDGET, truncated: false };
 
     // Explicit interaction markers. `tabindex` qualifies only when >= 0: a
     // tabindex of -1 is script-only focus (route announcers, modal roots,
@@ -266,19 +273,29 @@
       if (redundant) continue;
       add(el);
     }
-    // Indices must follow document (reading) order, not the order the three
-    // passes ran — semantic, then markers, then cursor:pointer. Otherwise a
-    // `<div onclick>` sitting ABOVE a `<button>` would be indexed AFTER it, so
-    // the agent's `[N]` no longer tracks top-to-bottom layout.
-    // `compareDocumentPosition` orders light-DOM nodes exactly and cross-tree
-    // (shadow) nodes consistently.
-    all.sort((a, b) => {
-      const pos = a.compareDocumentPosition(b);
-      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
-      if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
-      return 0;
-    });
-    return { all, shadowTruncated: budget.truncated, totalNodes: budget.nodes };
+    // Numbers follow the order the page reads in, not the order the three passes ran.
+    const places = new Map(all.map((el) => [el, placeOf(el)]));
+    all.sort((a, b) => inReadingOrder(places.get(a), places.get(b)));
+    return { all, shadowTruncated: budget.truncated };
+  }
+
+  // Where `el` stands in the flat tree, the outermost first: for each shadow tree and
+  // slot around it, the node that holds it in the tree outside, and then `el` itself.
+  // Nodes of two trees have no order to ask for: `compareDocumentPosition` answers with
+  // one that changes from call to call.
+  function placeOf(el) {
+    const place = [el];
+    for (let node = el, parent; (parent = flatTreeParent(node)); node = parent) {
+      if (parent.getRootNode() !== node.getRootNode()) place.unshift(parent);
+    }
+    return place;
+  }
+
+  function inReadingOrder(a, b) {
+    const apart = a.findIndex((node, i) => node !== b[i]);
+    if (apart < 0) return -1;
+    if (apart === b.length) return 1;
+    return a[apart].compareDocumentPosition(b[apart]) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
   }
 
   // The element directly above `node` in the FLAT tree: a slotted node's
@@ -292,65 +309,6 @@
     if (node.assignedSlot) return node.assignedSlot;
     const root = node.getRootNode();
     return node.parentElement || (root instanceof ShadowRoot ? root.host : null);
-  }
-
-  // `--include text` source. `document.body.innerText` is rendering-aware
-  // (visibility, block newlines, slotted content) and fast, but it stops at open
-  // shadow boundaries — so a web component's own labels/prose are silently
-  // dropped, while the DOM snapshot (which pierces shadow) shows them. Keep
-  // `innerText` as the well-formatted base for the light tree and append the
-  // text OWNED by each open shadow root. A `<slot>`'s projected content already
-  // lives in the light tree (counted in the base), so the shadow walk skips
-  // slots — no double counting, and the light-only common case is unchanged.
-  function bodyTextWithShadow() {
-    const base = document.body?.innerText || "";
-    if (!document.body) return base;
-    const extra = [];
-    for (const el of document.body.querySelectorAll("*")) {
-      if (el.shadowRoot?.mode === "open" && el.checkVisibility?.()) {
-        const t = shadowOwnText(el.shadowRoot);
-        if (t) extra.push(t);
-      }
-    }
-    return extra.length ? `${base}\n${extra.join("\n")}` : base;
-  }
-
-  // Visible text owned by a shadow root: its own nodes' text, descending nested
-  // open shadow roots, but SKIPPING an ASSIGNED `<slot>` — it renders
-  // light-tree content the base `innerText` already carries. An UNASSIGNED
-  // slot renders its own FALLBACK children (shadow-side text the base never
-  // sees), so those are descended like any shadow node. A shadow host's own
-  // light children are unrendered unless slotted (and slotted ones surface via
-  // the base), so a host is descended through its shadow root, never its light
-  // kids.
-  function shadowOwnText(root) {
-    let out = "";
-    for (const child of root.childNodes) {
-      if (child.nodeType === Node.TEXT_NODE) {
-        out += `${child.textContent} `;
-      } else if (child.nodeType === Node.ELEMENT_NODE) {
-        if (child.localName === "slot") {
-          // Assigned → light content the base innerText already carries.
-          if (child.assignedNodes().length > 0) continue;
-          // Unassigned → its FALLBACK children render shadow-side. The slot
-          // itself is display:contents (no box — checkVisibility() is false
-          // by nature, not by hiding), so gate only on an author's explicit
-          // display:none and descend; each fallback child still runs its own
-          // visibility check below.
-          try {
-            if (getComputedStyle(child).display === "none") continue;
-          } catch {}
-          out += `${shadowOwnText(child)} `;
-          continue;
-        }
-        if (child.checkVisibility && !child.checkVisibility()) continue;
-        out +=
-          child.shadowRoot?.mode === "open"
-            ? `${shadowOwnText(child.shadowRoot)} `
-            : `${shadowOwnText(child)} `;
-      }
-    }
-    return out.replace(/\s+/g, " ").trim();
   }
 
   // Whether `el` has a box that is not hidden. `checkVisibility()` is called
@@ -419,25 +377,26 @@
     }
     const snap = state.snapshot;
     if (!snap) return { error: staleSnapshot(index) };
-    if (index < 1 || index > snap.length) {
-      return { error: elementNotFound(index, snap.length) };
-    }
-    const el = snap[index - 1];
+    const el = snap[index - state.firstIndex];
+    if (!el) return { error: elementNotFound(index, state.firstIndex + snap.length - 1) };
     // `requireActionable` is relaxed ONLY for the upload sink: a file input is
-    // uploadable over CDP while unpainted (the common upload UX hides it — see
-    // `extractDom`), so it resolves on identity + liveness alone. Every other
-    // action keeps the gate: a click/type/drag on a now-hidden element is a
-    // `StaleSnapshot`, never a blind act.
+    // uploadable over CDP while unpainted, and pages hide it (`readPage`), so it
+    // resolves on identity + liveness alone. Every other action keeps the gate: a
+    // click/type/drag on a now-hidden element is a `StaleSnapshot`, never a blind act.
     if (!el.isConnected || (requireActionable && !isActionable(el))) {
       return { error: staleSnapshot(index) };
     }
-    const observed = state.snapshotSemantics?.[index - 1];
-    if (observed && (observed.role !== semanticRole(el) ||
-        observed.name !== accessibleName(el) || observed.href !== linkDestination(el) ||
-        observed.inputType !== (el.tagName === "INPUT" ? el.type : null))) {
+    const observed = state.observed.get(el);
+    if (observed && JSON.stringify(observed) !== JSON.stringify(identityOf(el))) {
       return { error: staleSnapshot(index) };
     }
     return { el };
+  }
+
+  // What makes `el` the control the agent was shown, beyond being the same node: a
+  // page can turn one button into another in place.
+  function identityOf(el) {
+    return { role: semanticRole(el), name: accessibleName(el), href: linkDestination(el), type: el.type };
   }
 
   // Roles that hold other controls. Listed for an affordance of its own, such an
@@ -451,6 +410,16 @@
 
   function linkDestination(el) {
     return typeof el.href === "string" ? el.href : el.getAttribute("href");
+  }
+
+  // Where a link leads, for an agent to read: from the root of the site when it stays
+  // there. An empty one leads to the page itself and stays empty.
+  function shortDestination(el) {
+    const written = el.getAttribute("href");
+    if (!written || written.startsWith("#")) return written;
+    const url = URL.parse(el.href, location.href);
+    if (!url) return written;
+    return url.origin === location.origin ? url.href.slice(url.origin.length) : url.href;
   }
 
   function accessibleName(el) {
@@ -469,46 +438,36 @@
     return WebPilotSemantics.getRole(el);
   }
 
+  // The text of the elements an ARIA attribute names. An IDREF is scoped to the
+  // element's own tree, so a control in a shadow root is described in that root.
+  function referencedText(el, attribute) {
+    const ids = el.getAttribute(attribute)?.trim();
+    if (!ids) return "";
+    const scope = el.getRootNode();
+    if (typeof scope.getElementById !== "function") return "";
+    return oneLine(ids.split(/\s+/).map((id) => scope.getElementById(id)?.textContent ?? "").join(" "));
+  }
+
+  // What a `<label>` says, without what the fields inside it hold: a `<select>` would
+  // add every option.
+  function labelText(label) {
+    const read = (node) => {
+      if (node.nodeType === Node.TEXT_NODE) return node.data;
+      if (["SELECT", "TEXTAREA", "BUTTON", "STYLE", "SCRIPT"].includes(node.tagName)) return " ";
+      return [...node.childNodes].map(read).join("");
+    };
+    return oneLine(read(label));
+  }
+
+  // The label of `el`, in the order ARIA ranks its sources.
   function resolveLabel(el) {
-    const labelledBy = el.getAttribute("aria-labelledby");
-    if (labelledBy) {
-      // An `aria-labelledby` IDREF is scoped to the element's own tree, so for a
-      // control inside a shadow root the label element lives in that SAME shadow
-      // root — `document.getElementById` returns null, the name comes back empty,
-      // and `find --label` can't match the component. Resolve through the
-      // element's root (the ShadowRoot or the document); both expose
-      // getElementById, and an IDREF never crosses the shadow boundary anyway.
-      const root = el.getRootNode();
-      const scope = typeof root.getElementById === "function" ? root : document;
-      const parts = labelledBy
-        .split(/\s+/)
-        .map((id) => scope.getElementById(id)?.textContent?.trim())
-        .filter(Boolean);
-      if (parts.length > 0) return clip(parts.join(" "), 80);
-    }
-    // aria-label is an explicit label for the field, ranked by ARIA right after
-    // aria-labelledby and above a native <label>. Without it, `find --label`
-    // can't match inputs labelled only with aria-label.
-    const ariaLabel = el.getAttribute("aria-label")?.trim();
-    if (ariaLabel) return clip(ariaLabel, 80);
-    if (el.labels && el.labels.length > 0) {
-      return clip(el.labels[0].textContent.trim(), 80) || null;
-    }
-    if (el.id) {
-      // A `label[for]` IDREF is tree-scoped, so a control inside a shadow root
-      // pairs with a label in that SAME root — query the element's root, not
-      // `document` (which would miss it), mirroring aria-labelledby/describedby.
-      // `el.labels` already covers standard labelable controls; this reaches a
-      // custom labelable element a shadow root can hold.
-      const label = el.getRootNode().querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (label) return clip(label.textContent.trim(), 80) || null;
-    }
-    const parent = el.closest("label");
-    if (parent) {
-      const text = clip(parent.textContent.trim().replace(/\s+/g, " "), 80);
-      if (text && text !== el.value) return text;
-    }
-    return null;
+    const label = referencedText(el, "aria-labelledby") || el.getAttribute("aria-label")?.trim();
+    if (label) return shorten(label, 80);
+    // `labels` covers the elements HTML lets a label name; a custom one is found by
+    // the label's `for`, in its own tree, or by the label around it.
+    const element = el.labels?.[0] ?? (el.id && el.getRootNode().querySelector(`label[for="${CSS.escape(el.id)}"]`)) ?? null;
+    const text = labelText(element || el.closest("label") || document.createElement("label"));
+    return text ? shorten(text, 80) : null;
   }
 
   // Report the canonical ARIA LANDMARK ROLE, mapping both the semantic tag and
@@ -659,230 +618,456 @@
   }
 
 
-  function extractDom(options) {
-    try {
-      const start = performance.now();
-      // New-element baseline by node identity: the previous snapshot holds the
-      // exact elements the agent last saw, so "new" means absent from it.
-      // Identity is collision-free (no two elements share it) and survives
-      // re-renders that keep the node. With no baseline — the first capture in
-      // this document — nothing is flagged (`prevNodes = null`): a full
-      // navigation gets a fresh isolated-world state (`snapshot: null`), so a new
-      // page is never "all new". A same-document change (`pushState`, a hash)
-      // keeps the baseline, so the elements it actually adds are correctly `*`-ed.
-      const prevNodes = state.snapshot ? new Set(state.snapshot) : null;
-      const { all, shadowTruncated, totalNodes } = collectInteractiveElements();
-      if (shadowTruncated) {
-        console.warn("[WebPilot] shadow-DOM traversal hit its host budget; some controls may be omitted");
-      }
-      const elements = [];
-      const picked = [];
-      let idx = 1;
-      const includeBounds = options.bounds || false;
-      // Resolved once for the whole snapshot: `document.activeElement` names only
-      // the outermost shadow HOST, so a focused control inside an open shadow
-      // root would otherwise report `focused: false`. `deepActiveElement` pierces
-      // shadow roots, matching the focus handling the key-press path already uses.
-      const active = deepActiveElement();
+  // ── Reading the page ─────────────────────────────────────────────────────
 
-      for (const el of all) {
-        // A file input is the one control actionable while UNPAINTED: the common
-        // upload UX hides the `<input type=file>` (display:none / opacity:0)
-        // behind a styled trigger, and `action upload` sets its file over CDP
-        // regardless of paint — clicking the visible trigger only opens an OS
-        // file dialog no automation can drive. So a file input is always captured
-        // (and `resolveIndex` resolves it for the upload sink without the gate).
-        const isFileInput = el.tagName === "INPUT" && el.type === "file";
-        if (!isFileInput && !isActionable(el)) continue;
-        const pressed = pressTarget(el);
-        const rect = pressed.getBoundingClientRect();
+  // Elements with nothing to read inside. A form control is read as the control it
+  // is, and a picture as what its author says it shows.
+  const UNREAD_TAGS = new Set([
+    "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SELECT", "TEXTAREA", "INPUT", "DATALIST",
+    "OBJECT", "EMBED", "AUDIO", "PROGRESS", "METER",
+  ]);
 
-        const tag = el.tagName.toLowerCase();
-        const innerText = (el.innerText || el.textContent || "")
-          .trim()
-          .replace(/\s+/g, " ");
-        // An input's VISIBLE LABEL lives in a different field per type: a
-        // button-type carries it in `value` (`<input type=submit value="Search">`
-        // reads "Search"), an image button in `alt`, while a text field's `text`
-        // is its placeholder hint. Emitting the right one as `text` makes the
-        // control findable by its label (`find --text "Search"`) and shows it in
-        // the snapshot, instead of an empty `text` next to a `value`/`alt`
-        // `find --text` never searches.
-        const inputText = (e) => {
-          if (["submit", "button", "reset"].includes(e.type)) return clip(String(e.value || ""), 300);
-          if (e.type === "image") return clip(e.getAttribute("alt") || "", 300);
-          return clip(e.placeholder || e.getAttribute("aria-label") || "", 300);
-        };
-        const role = semanticRole(el);
-        const text =
-          tag === "input"
-            ? inputText(el)
-            : tag === "textarea"
-              ? clip(el.placeholder || el.getAttribute("aria-label") || "", 300)
-              : tag === "select" || CONTAINER_ROLES.has(role)
-                ? ""
-                : clip(innerText, 300);
+  // How many lines a table cell may have for its row to read as one.
+  const CELL_LINES = 3;
 
-        // Display-only identifier — the actionable handle is the snapshot
-        // index, never this. Emit any non-empty id (codepoint-clipped); modern
-        // frameworks mint ids like ":r1:" (React useId) that a character
-        // allowlist would wrongly drop, and it is never used to build a
-        // selector here.
-        const elemId = el.id ? clip(el.id, 50) : undefined;
+  // How much of a control's own text goes into its description. One that says more is
+  // read as the text it is.
+  const TEXT_LIMIT = 300;
 
-        const optionData = extractOptions(el, tag);
-        const entry = {
-          index: idx++,
-          tag,
-          id: elemId,
-          role: role || undefined,
-          text,
-          name: accessibleName(el) || undefined,
-          value: (el.type !== "password" && el.value != null && el.value !== "")
-            ? clip(String(el.value), 100)
-            : undefined,
-          placeholder: el.placeholder ? clip(el.placeholder, 80) : undefined,
-          // `hasAttribute`, not `?? undefined`: `href=""` is a real link to the
-          // current page (focusable, ARIA role `link`) — collapsing the empty
-          // string would strip its implicit role and `find --role link` would
-          // miss it. Clipped (256) like every other display field, so a page of
-          // giant `data:` URLs can't balloon the snapshot past the transport cap
-          // into a failed capture; the agent acts by index, never the href
-          // string, and the text render caps it tighter (50) anyway.
-          href: el.hasAttribute("href") ? clip(el.getAttribute("href"), 256) : undefined,
-          input_type: tag === "input" ? (el.type || undefined) : undefined,
-          disabled: isDisabled(el),
-          focused: active === el,
-          checked: (el.type === "checkbox" || el.type === "radio") ? el.checked : undefined,
-          expanded:
-            el.getAttribute("aria-expanded") === "true" ? true :
-            el.getAttribute("aria-expanded") === "false" ? false : undefined,
-          // The same tri-state as checked/expanded: `aria-selected="false"`
-          // (a selectable-but-unselected tab) is distinct from "not a
-          // selectable widget" and survives the wire as `false`.
-          selected:
-            el.getAttribute("aria-selected") === "true" ? true :
-            el.getAttribute("aria-selected") === "false" ? false :
-            el.selected === true ? true : undefined,
-          required: el.required || undefined,
-          readonly: el.readOnly || undefined,
-          label: resolveLabel(el),
-          options: optionData?.list,
-          options_truncated: optionData?.truncated || undefined,
-          landmark: findLandmark(el),
-          in_viewport:
-            rect.top < innerHeight &&
-            rect.bottom > 0 &&
-            rect.left < innerWidth &&
-            rect.right > 0,
-          autocomplete: clip(el.getAttribute("autocomplete") || "", 32) || undefined,
-        };
-
-        const form = el.closest("form");
-        entry.form_id = form?.id ? clip(form.id, 50) : undefined;
-
-        const describedBy = el.getAttribute("aria-describedby");
-        if (describedBy) {
-          // An `aria-describedby` IDREF is scoped to the element's own tree, so a
-          // control inside a shadow root references a description element in that
-          // SAME shadow root — `document.getElementById` would miss it and the
-          // agent would lose the field's help/constraint/error text. Resolve
-          // through the element's root, exactly as `aria-labelledby` does.
-          const root = el.getRootNode();
-          const scope = typeof root.getElementById === "function" ? root : document;
-          const parts = describedBy
-            .split(/\s+/)
-            .map((id) => scope.getElementById(id)?.textContent?.trim())
-            .filter(Boolean);
-          entry.description = clip(parts.join(" "), 120) || undefined;
-        }
-
-        if (options.occlusion) {
-          entry.occluded = isOccluded(pressed, rect);
-        }
-
-        if (includeBounds) {
-          entry.bounds = {
-            x: Math.round(rect.x),
-            y: Math.round(rect.y),
-            w: Math.round(rect.width),
-            h: Math.round(rect.height),
-          };
-        }
-
-        entry.transparent = isTransparent(el) && !paintedLabel(el);
-        entry.is_new = prevNodes ? !prevNodes.has(el) : false;
-
-        // Strip absent (undefined) fields, and `false` only where it is the
-        // mere absence of a property. `checked` and `expanded` are genuine
-        // tri-states — `false` means "unchecked checkbox" / "collapsed
-        // disclosure", distinct from "not a checkbox" / "not expandable" — so
-        // they survive alongside `disabled`/`focused`. `in_viewport` is the
-        // same: `false` is the signal ("[offscreen]" in the rendered DOM, and
-        // the annotation overlay skips it), not an absence — stripping it
-        // would erase the offscreen marker entirely.
-        for (const k of Object.keys(entry)) {
-          if (entry[k] === undefined ||
-              (entry[k] === false &&
-                k !== "disabled" && k !== "focused" &&
-                k !== "checked" && k !== "expanded" &&
-                k !== "selected" && k !== "in_viewport")) {
-            delete entry[k];
-          }
-        }
-        elements.push(entry);
-        picked.push(el);
-      }
-
-      tellTwinsApart(elements, picked);
-
-      state.snapshot = picked;
-      state.snapshotId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
-      state.snapshotSemantics = picked.map((el, i) => ({
-        role: elements[i].role ?? null,
-        name: elements[i].name ?? "",
-        href: linkDestination(el),
-        inputType: el.tagName === "INPUT" ? el.type : null,
-      }));
-
-      const sh = document.documentElement.scrollHeight;
-      const vh = innerHeight;
-      const sy = scrollY;
-
-      return {
-        elements,
-        snapshot_id: state.snapshotId,
-        total_nodes: totalNodes,
-        // Clip the two snapshot-level page strings at the SOURCE, like every
-        // per-element field: `location.href` can be a multi-MB `data:`/`blob:`
-        // URL and `document.title` is page-settable to any length, and otherwise
-        // the full value crosses CDP / native messaging raw — the exact balloon
-        // the per-element `href` clip guards against, but for the whole snapshot.
-        // 2048 keeps real URLs intact while bounding a pathological one; 200
-        // matches the render cap, so nothing visible changes.
-        page_url: clip(location.href, 2048),
-        page_title: clip(document.title, 200),
-        scroll: {
-          scroll_x: scrollX,
-          scroll_y: sy,
-          scroll_width: document.documentElement.scrollWidth,
-          scroll_height: sh,
-          viewport_width: innerWidth,
-          viewport_height: vh,
-        },
-        scroll_percent: sh > vh ? Math.round((sy / (sh - vh)) * 100) : 0,
-        extraction_ms: Math.round(performance.now() - start),
-        // Surface the shadow-host budget clip to the agent — a page-console
-        // warn alone is invisible to it, and a silently short index leads to
-        // index actions that can't resolve a control that was never emitted.
-        shadow_truncated: shadowTruncated,
-      };
-    } catch (e) {
-      // A genuine extraction failure must surface as a typed error, not a
-      // fabricated empty snapshot — an agent that reads "0 interactive
-      // elements" on a populated page makes catastrophically wrong decisions.
-      return err("Other", `DOM extraction failed: ${e.message}`);
+  function flatTreeChildren(node) {
+    if (node.shadowRoot) return node.shadowRoot.childNodes;
+    if (node.localName === "slot") {
+      const assigned = node.assignedNodes();
+      if (assigned.length > 0) return assigned;
     }
+    return node.childNodes;
+  }
+
+  // What stands in the text for an element that shows something other than text.
+  function pictureText(el) {
+    const tag = el.tagName;
+    if (tag === "CANVAS" || tag === "VIDEO") {
+      const { width, height } = el.getBoundingClientRect();
+      return `(${tag.toLowerCase()} ${Math.round(width)}x${Math.round(height)})`;
+    }
+    const label = el.getAttribute("aria-label") ?? (tag === "IMG" ? el.alt : el.querySelector("title")?.textContent);
+    return label?.trim() ? `(image: ${clip(label.trim().replace(/\s+/g, " "), 120)})` : "";
+  }
+
+  // The page as it reads, top to bottom, in lines of `{ parts, heading, iframe }`. A
+  // part is text, or the number `numbers` gives a control, at the place it stands.
+  // What sits side by side shares a line, which is what makes a table row, a toolbar
+  // or a label and its field read as one. With `area`, a rectangle of the viewport,
+  // only what shows in it is read: what an element scrolls out of its box does not.
+  function readLines({ area, numbers = new Map(), columnGap }) {
+    const range = document.createRange();
+    const within = (r, region) =>
+      !region || (r.top < region.bottom && r.bottom > region.top && r.left < region.right && r.right > region.left);
+    const reading = { lines: [], listed: [] };
+
+    // Controls that hold what follows them, such as a clickable card with buttons
+    // of its own, and the element each unpainted one (a hidden file input, a
+    // checkbox only its label draws) is listed in.
+    const holders = new Set();
+    const unpainted = new Map();
+    for (const el of numbers.keys()) {
+      for (let p = flatTreeParent(el); p && !holders.has(p); p = flatTreeParent(p)) holders.add(p);
+      if (el.getClientRects().length > 0) continue;
+      let host = paintedLabel(el) ?? flatTreeParent(el);
+      while (host && host.getClientRects().length === 0) host = flatTreeParent(host);
+      if (host) unpainted.set(host, [...(unpainted.get(host) ?? []), el]);
+    }
+
+    const row = (parts, rects, extra) => ({ parts, first: rects[0], last: rects.at(-1), wrapped: rects.length > 2, ...extra });
+
+    // Put `next` on the end of `line`, `gap` apart, or else by a space where the
+    // page leaves room between them.
+    const join = (line, next, gap) => {
+      const apart = line.last && next.first && next.first.left - line.last.right > 2;
+      const control = typeof line.parts.at(-1) === "number" || typeof next.parts[0] === "number";
+      line.parts.push(gap ?? (apart || control ? " " : ""), ...next.parts);
+      line.first ??= next.first;
+      line.last = next.last ?? line.last;
+      line.wrapped ||= next.wrapped;
+      line.heading ??= next.heading;
+      line.preserved ||= next.preserved;
+    };
+
+    const beside = (a, b) => {
+      if (!a.last || !b.first || a.wrapped || b.wrapped || a.iframe || b.iframe) return false;
+      const overlap = Math.min(a.last.bottom, b.first.bottom) - Math.max(a.last.top, b.first.top);
+      return overlap * 2 > Math.min(a.last.height, b.first.height) &&
+        (b.first.left >= a.last.right - 2 || b.first.right <= a.last.left + 2);
+    };
+
+    // Lay the lines of several neighbours out after one another. `run` is the line
+    // inline content goes on to, `alone` the one a neighbour may still sit beside.
+    const layOut = () => {
+      const lines = [];
+      let run = null;
+      let alone = null;
+      return {
+        lines,
+        add(next, inline) {
+          if (next.length === 0) return;
+          if (inline && run) {
+            join(run, next[0]);
+            lines.push(...next.slice(1));
+            run = lines.at(-1);
+            if (next.length > 1) alone = null;
+            return;
+          }
+          if (next.length === 1 && alone && beside(alone, next[0])) {
+            const text = typeof alone.parts.at(-1) === "string" && typeof next[0].parts[0] === "string";
+            join(alone, next[0], text ? columnGap : " ");
+          } else {
+            lines.push(...next);
+            alone = next.length === 1 ? next[0] : null;
+          }
+          run = inline ? lines.at(-1) : null;
+        },
+        space() {
+          run?.parts.push(" ");
+        },
+      };
+    };
+
+    // The lines of preformatted text from the first to the last one in the region.
+    const preservedRows = (node, region) => {
+      const starts = [0];
+      for (let at = node.data.indexOf("\n"); at >= 0; at = node.data.indexOf("\n", at + 1)) starts.push(at + 1);
+      const rectOf = (i) => {
+        range.setStart(node, starts[i]);
+        range.setEnd(node, Math.max(starts[i], (starts[i + 1] ?? node.length + 1) - 1));
+        return range.getBoundingClientRect();
+      };
+      const firstWhere = (holds) => {
+        let low = 0;
+        let high = starts.length;
+        while (low < high) {
+          const middle = (low + high) >> 1;
+          if (holds(rectOf(middle))) high = middle;
+          else low = middle + 1;
+        }
+        return low;
+      };
+      const from = region ? firstWhere((r) => r.bottom > region.top) : 0;
+      const to = region ? firstWhere((r) => r.top >= region.bottom) : starts.length;
+      const rows = [];
+      for (let i = from; i < to; i++) {
+        const text = node.data.slice(starts[i], (starts[i + 1] ?? node.length + 1) - 1).trimEnd();
+        rows.push({ parts: [text], preserved: true });
+      }
+      return rows;
+    };
+
+    const textRows = (node, { style, region }) => {
+      range.selectNodeContents(node);
+      const rects = [...range.getClientRects()];
+      if (!rects.some((r) => within(r, region))) return [];
+      if (node.data.includes("\n") && !/^(normal|nowrap)$/.test(style.whiteSpace)) return preservedRows(node, region);
+      return [row([node.data.replace(/\s+/g, " ")], rects)];
+    };
+
+    const controlRow = (el, holds = false) => {
+      reading.listed.push({ el, holds });
+      return row([numbers.get(el)], [pressTarget(el).getBoundingClientRect()]);
+    };
+
+    const pageClips = getComputedStyle(document.documentElement).overflow !== "visible";
+
+    // The part of `region` that shows in `el`, whose box may scroll or cut off what it
+    // holds. The body leaves that to the viewport while the root does not clip.
+    const shownIn = (el, style, box, region) => {
+      if (!region || style.display === "inline" || style.display === "contents" || (el === document.body && !pageClips)) return region;
+      const [x, y] = [style.overflowX !== "visible", style.overflowY !== "visible"];
+      return {
+        left: x ? Math.max(region.left, box.left) : region.left,
+        right: x ? Math.min(region.right, box.right) : region.right,
+        top: y ? Math.max(region.top, box.top) : region.top,
+        bottom: y ? Math.min(region.bottom, box.bottom) : region.bottom,
+      };
+    };
+
+    // `seen` says whether text shows here, and `region` the part of the area that does.
+    // `clipped` is set inside a box that clips its content away, such as a collapsed
+    // section, which only a box positioned against something outside it escapes:
+    // "static" until one it contains could be. `anchored` is the region of such a box.
+    const readElement = (el, style, { seen, clipped, region, anchored }) => {
+      if (style.display === "none" || (UNREAD_TAGS.has(el.tagName) && !numbers.has(el))) return [];
+      if (style.display !== "contents" && !el.checkVisibility()) return [];
+      if (el.tagName === "BR") return [{ parts: [] }, { parts: [] }];
+      if (parseFloat(style.opacity) <= 0) seen = false;
+      const positioned = style.position !== "static";
+      if (style.position === "fixed" || (style.position === "absolute" && clipped === "static")) clipped = null;
+      else if (clipped && positioned) clipped = "positioned";
+      if (style.position === "fixed") region = area;
+      else if (style.position === "absolute") region = anchored;
+      const inArea = (r) => within(r, region);
+      const box = el.getBoundingClientRect();
+      if (!clipped && style.display !== "inline" && style.overflow !== "visible" && (box.width <= 1 || box.height <= 1)) {
+        clipped = positioned ? "positioned" : "static";
+      }
+      const shows = seen && !clipped && style.visibility === "visible";
+
+      if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+        return shows && box.width >= 5 && box.height >= 5 && inArea(box) ? [{ parts: [], iframe: iframeView(el, box, region) }] : [];
+      }
+      if (numbers.has(el)) {
+        const holds = holders.has(el) || CONTAINER_ROLES.has(semanticRole(el)) || paintedText(el).length > TEXT_LIMIT;
+        if (!holds) return inArea(pressTarget(el).getBoundingClientRect()) ? [controlRow(el)] : [];
+      } else if (["IMG", "CANVAS", "VIDEO", "svg"].includes(el.tagName) || el.getAttribute("role") === "img") {
+        const text = shows && inArea(box) ? pictureText(el) : "";
+        return text ? [row([text], [box])] : [];
+      }
+
+      const own = layOut();
+      if (numbers.has(el) && inArea(box)) own.add([controlRow(el, true)], false);
+      // A label a field already goes by is not read again beside it.
+      const named = el.tagName === "LABEL" && numbers.has(el.control) && inArea(pressTarget(el.control).getBoundingClientRect()) &&
+        accessibleName(el.control).includes(labelText(el));
+      const inner = shownIn(el, style, box, region);
+      const context = { seen: seen && !named, clipped, style, region: inner, anchored: positioned ? inner : anchored };
+      if (style.display === "table-row") own.add(tableRow(el, context), false);
+      else readChildren(el, context, own);
+      for (const control of unpainted.get(el) ?? []) {
+        if (inArea(box)) own.add([controlRow(control)], true);
+      }
+      const level = /^H[1-6]$/.test(el.tagName) ? Number(el.tagName[1])
+        : el.getAttribute("role") === "heading" ? Number(el.getAttribute("aria-level")) || 2 : 0;
+      if (level) for (const line of own.lines) line.heading ??= Math.min(level, 6);
+      return own.lines;
+    };
+
+    const readChildren = (el, context, into) => {
+      const { seen, clipped, style } = context;
+      for (const child of flatTreeChildren(el)) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          if (!seen || clipped || style.visibility !== "visible") continue;
+          if (!child.data.trim() && !(child.data.includes("\n") && style.whiteSpace.startsWith("pre"))) into.space();
+          else into.add(textRows(child, context), true);
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+          const childStyle = getComputedStyle(child);
+          const { display } = childStyle;
+          const lines = readElement(child, childStyle, context);
+          const inline = display === "contents" || display === "inline" || (display.startsWith("inline") && lines.length === 1);
+          into.add(lines, inline && !lines.some((line) => line.iframe));
+        }
+      }
+    };
+
+    // A table row is one line, as long as its cells are short: a page laid out with
+    // a table has whole sections in them.
+    const tableRow = (el, context) => {
+      const cells = [...flatTreeChildren(el)].filter((c) => c.nodeType === Node.ELEMENT_NODE).map((c) => readElement(c, getComputedStyle(c), context));
+      if (cells.some((c) => c.length > CELL_LINES || c.some((line) => line.iframe || line.preserved))) return cells.flat();
+      while (cells.length > 0 && cells.at(-1).length === 0) cells.pop();
+      if (cells.length === 0) return [];
+      const line = { parts: [] };
+      cells.forEach((cell, i) => {
+        if (i > 0) line.parts.push(columnGap);
+        cell.forEach((part, j) => join(line, part, j > 0 ? " " : ""));
+      });
+      return [line];
+    };
+
+    const all = document.body ? readElement(document.body, getComputedStyle(document.body), { seen: true, clipped: null, region: area, anchored: area }) : [];
+    for (const { parts, heading, iframe, preserved } of all) {
+      const merged = [];
+      for (const part of parts) {
+        if (typeof part === "string" && typeof merged.at(-1) === "string") merged[merged.length - 1] += part;
+        else merged.push(part);
+      }
+      const tidy = preserved ? merged : merged.map((part, i) => {
+        if (typeof part !== "string") return part;
+        let text = part.replace(/[^\S\t]+/g, " ").replace(/ ?\t ?/g, "\t");
+        if (i === 0) text = text.trimStart();
+        if (i === merged.length - 1) text = text.trimEnd();
+        return text;
+      });
+      const kept = tidy.filter((part) => part !== "");
+      if (kept.length > 0 || iframe) reading.lines.push({ parts: kept, heading, iframe });
+    }
+    return reading;
+  }
+
+  // The frame inside an `<iframe>`, for the transport to read on with: its position
+  // among the frames of this window, which the frame finds itself at too, where its
+  // viewport starts in this one, and the part of it that `area` shows.
+  function iframeView(el, box, area) {
+    const style = getComputedStyle(el);
+    const scaleX = box.width / el.offsetWidth;
+    const scaleY = box.height / el.offsetHeight;
+    const x = box.left + (el.clientLeft + parseFloat(style.paddingLeft)) * scaleX;
+    const y = box.top + (el.clientTop + parseFloat(style.paddingTop)) * scaleY;
+    return {
+      url: clip(el.src || "", 2048),
+      title: clip(accessibleName(el), 120),
+      position: framePosition(window, el.contentWindow),
+      x,
+      y,
+      scale_x: scaleX,
+      scale_y: scaleY,
+      area: area && {
+        left: (area.left - x) / scaleX,
+        top: (area.top - y) / scaleY,
+        right: (area.right - x) / scaleX,
+        bottom: (area.bottom - y) / scaleY,
+      },
+    };
+  }
+
+  // Where `frame` is among the frames of `holder`, or -1: a window does not list the
+  // frames in its shadow trees.
+  function framePosition(holder, frame) {
+    for (let i = 0; i < holder.length; i++) if (holder[i] === frame) return i;
+    return -1;
+  }
+
+  // What a field holds. A password stays out of what an agent reads.
+  function fieldValue(el) {
+    if (el.isContentEditable) return el.innerText.trim().replace(/\s+/g, " ");
+    if (el.type === "file") return [...el.files].map((file) => file.name).join(", ");
+    if (!["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) return "";
+    return ["password", "checkbox", "radio", "submit", "button", "reset", "image"].includes(el.type) ? "" : el.value;
+  }
+
+  // What `el` paints to be read as, its value aside.
+  function paintedText(el, role = semanticRole(el)) {
+    if (el.tagName === "INPUT") {
+      if (["submit", "button", "reset"].includes(el.type)) return el.value;
+      return el.type === "image" ? el.alt : "";
+    }
+    if (el.isContentEditable || ["TEXTAREA", "SELECT"].includes(el.tagName) || CONTAINER_ROLES.has(role)) return "";
+    return el.innerText || el.textContent || "";
+  }
+
+  // Everything the agent is told about control `el`, which it knows by `index`. Absent
+  // facts are left out; of the two-sided ones, such as `checked`, `false` is a fact.
+  function describeControl(el, index, { bounds, occlusion, holds, focused, added }) {
+    const tag = el.tagName.toLowerCase();
+    const role = semanticRole(el);
+    const pressed = pressTarget(el);
+    const rect = pressed.getBoundingClientRect();
+    const options = extractOptions(el, tag);
+    const twoSided = (name) => ({ true: true, false: false })[el.getAttribute(name)];
+    const present = (text) => text || undefined;
+    return Object.fromEntries(Object.entries({
+      index,
+      tag,
+      // Shown, never used to find the element again, so any id will do.
+      id: present(clip(el.id, 50)),
+      role: present(role),
+      text: shorten(oneLine(paintedText(el, role)), TEXT_LIMIT),
+      name: present(accessibleName(el)),
+      container: holds || undefined,
+      value: present(shorten(fieldValue(el), TEXT_LIMIT)),
+      placeholder: present(shorten(el.placeholder, 80)),
+      href: el.hasAttribute("href") ? clip(shortDestination(el), 256) : undefined,
+      input_type: tag === "input" ? el.type : undefined,
+      disabled: isDisabled(el),
+      focused,
+      checked: el.type === "checkbox" || el.type === "radio" ? el.checked : twoSided("aria-checked"),
+      expanded: twoSided("aria-expanded"),
+      selected: twoSided("aria-selected"),
+      required: el.required || undefined,
+      readonly: el.readOnly || undefined,
+      label: present(resolveLabel(el)),
+      options: options?.list,
+      options_truncated: options?.truncated || undefined,
+      landmark: present(findLandmark(el)),
+      in_viewport: rect.top < innerHeight && rect.bottom > 0 && rect.left < innerWidth && rect.right > 0,
+      autocomplete: present(clip(el.getAttribute("autocomplete"), 32)),
+      form_id: present(clip(el.closest("form")?.id, 50)),
+      description: present(shorten(referencedText(el, "aria-describedby"), 120)),
+      occluded: (occlusion && isOccluded(pressed, rect)) || undefined,
+      bounds: bounds
+        ? { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) }
+        : undefined,
+      transparent: (isTransparent(el) && !paintedLabel(el)) || undefined,
+      is_new: added || undefined,
+    }).filter(([, value]) => value !== undefined));
+  }
+
+  // How much text of a page is read, in characters.
+  const PAGE_TEXT_LIMIT = 50000;
+  function withinTextLimit(lines) {
+    let left = PAGE_TEXT_LIMIT;
+    const kept = [];
+    for (const line of lines) {
+      if (left <= 0) return { lines: kept, cut: true };
+      const parts = [];
+      for (const part of line.parts) {
+        if (left <= 0) break;
+        parts.push(typeof part === "string" ? clip(part, left) : part);
+        left -= part.length ?? 0;
+      }
+      kept.push({ ...line, parts });
+    }
+    return { lines: kept, cut: left < 0 };
+  }
+
+  const describePage = () => ({ page_url: clip(location.href, 2048), page_title: clip(document.title, 200) });
+
+  // All the text of the page, whether in view or not.
+  const readAllText = () => readLines({ columnGap: "\t" }).lines;
+
+  function readText() {
+    const { lines, cut } = withinTextLimit(readAllText());
+    return { ...describePage(), lines, truncated: cut };
+  }
+
+  // `crypto.randomUUID` is there in a secure context only.
+  const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+  // Number what can be pressed or filled, and read it with the text around it: in the
+  // viewport or, with `full_page`, everywhere. A frame that is read as part of the
+  // page around it gets the `area` of it that shows there, and goes on with that
+  // page's `snapshot`: its ID, and the number after its last one.
+  function readPage({ full_page, bounds, occlusion, area, snapshot }) {
+    const view = area ?? { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+    const { all, shadowTruncated } = collectInteractiveElements();
+    // A file input is set without a press, and pages hide it behind a button of their
+    // own, which opens a dialog nothing can drive: so it is listed unpainted.
+    const found = all.filter((el) => (el.tagName === "INPUT" && el.type === "file") || isActionable(el));
+    const first = snapshot?.first_index ?? 1;
+    const numbers = new Map(found.map((el, i) => [el, first + i]));
+    const reading = readLines({ area: full_page ? null : view, numbers, columnGap: " | " });
+    // By identity: no two elements share it, and a re-render that keeps the node keeps
+    // it. The first look at a document has nothing to compare with.
+    const before = state.snapshot && new Set(state.snapshot);
+    const added = (el) => before !== null && !before.has(el);
+    const active = deepActiveElement();
+    const shown = reading.listed.map(({ el }) => el);
+    const listed = new Set(shown);
+    const elements = reading.listed.map(({ el, holds }) =>
+      describeControl(el, numbers.get(el), { bounds, occlusion, holds, focused: active === el, added: added(el) }));
+    tellTwinsApart(elements, shown);
+    const outside = found.filter((el) => !listed.has(el));
+    state.snapshot = found;
+    state.snapshotId = snapshot?.id ?? newId();
+    state.firstIndex = first;
+    state.observed = new Map(shown.map((el) => [el, identityOf(el)]));
+    state.frames = [];
+    const { lines, cut } = withinTextLimit(reading.lines);
+    return {
+      ...describePage(),
+      snapshot_id: state.snapshotId,
+      next_index: first + found.length,
+      lines,
+      elements,
+      outside_view: full_page ? undefined : { controls: outside.length, added: outside.filter(added).length },
+      truncated: cut,
+      shadow_truncated: shadowTruncated,
+      scroll: {
+        scroll_x: scrollX,
+        scroll_y: scrollY,
+        scroll_width: document.documentElement.scrollWidth,
+        scroll_height: document.documentElement.scrollHeight,
+        viewport_width: innerWidth,
+        viewport_height: innerHeight,
+      },
+    };
   }
 
   // Give each of several elements that read the same, such as the "Refund" button
@@ -897,7 +1082,7 @@
       if (same.length < 2) continue;
       for (const i of same) {
         const row = nodes[i].closest('tr, li, article, [role~="row"], [role~="listitem"], [role~="article"]');
-        if (row && row !== nodes[i]) elements[i].row = clip(row.innerText.trim().replace(/\s+/g, " "), 80) || undefined;
+        if (row && row !== nodes[i]) elements[i].row = shorten(oneLine(row.innerText), 80) || undefined;
       }
     }
   }
@@ -1494,152 +1679,70 @@
 
   // ── Wait ─────────────────────────────────────────────────────────────────
 
+  // How long the page must stay unchanged to be idle.
+  const IDLE_MS = 500;
+
+  // Resolve once `msg.condition` holds. The condition is looked at again and again
+  // rather than on each mutation: a stylesheet can show or hide text, and a script
+  // can set `checked`, without one. A look that takes long is taken less often.
   function handleWait(msg, resolve) {
-    const timeout = msg.timeout_ms ?? 10000;
-    const cond = msg.condition || { until: "idle" };
-    let resolved = false;
+    const { condition, timeout_ms: timeout } = msg;
+    const described = condition.value == null
+      ? `wait ${condition.until}`
+      : `wait ${condition.until} ${JSON.stringify(condition.value)}`;
+    const began = performance.now();
+    let holds;
     let observer = null;
-    let idleTimer = null;
-    let pollTimer = null;
+    let timer = null;
 
     const finish = (result) => {
-      if (resolved) return;
-      resolved = true;
-      if (observer) observer.disconnect();
-      if (idleTimer) clearTimeout(idleTimer);
-      if (pollTimer) clearInterval(pollTimer);
       clearTimeout(timer);
-      if (msg.request_id != null) state.waits.delete(msg.request_id);
+      observer?.disconnect();
+      state.waits.delete(msg.request_id);
       resolve(result);
     };
-
-    // Name the CONDITION in the timeout, not a bare "wait": the error must be
-    // self-contained in an agent transcript — "wait timed out" with no hint of
-    // what was waited for forces a re-read of the issuing call. JSON.stringify
-    // quotes and escapes the agent-supplied value, keeping the message one line.
-    const condDesc = cond.value != null
-      ? `wait ${cond.until} ${JSON.stringify(String(cond.value))}`
-      : `wait ${cond.until}`;
-    const timer = setTimeout(() => {
-      finish(err("Timeout", `${condDesc} timed out`, { kind: condDesc, elapsed_ms: timeout }));
-    }, timeout);
-
     if (msg.request_id != null) state.waits.set(msg.request_id, () => finish(err("Other", "Wait cancelled")));
-    const root = document.body || document.documentElement;
 
-    switch (cond.until) {
+    switch (condition.until) {
       case "selector": {
-        // Validate the selector once: an invalid one throws a SyntaxError, which
-        // must be a typed InvalidArgument, not a wait that runs to its full
-        // timeout. Past this guard the selector is known-valid, so the observer's
-        // re-query cannot throw.
-        let initial;
         try {
-          initial = document.querySelector(cond.value);
+          document.createElement("p").matches(condition.value);
         } catch {
-          // `finish` resolves the wait with this value as-is — the Rust side
-          // reads it like the `Timeout` branch does (`finish(err(...))`), a bare
-          // error object, NOT wrapped in `{ error }`. Wrapping it made the
-          // unrecognized shape parse as success, so an invalid selector reported
-          // the wait satisfied instead of a typed InvalidArgument.
-          return finish(err("InvalidArgument", `Invalid CSS selector: ${JSON.stringify(cond.value)}`));
+          return finish(err("InvalidArgument", `Invalid CSS selector: ${JSON.stringify(condition.value)}`));
         }
-        // Shadow-PIERCING, like the `--include text` capture, `find`, and `wait
-        // text`: a selector for an element inside an open shadow root must
-        // satisfy the wait, not time out on an element the agent's capture
-        // already indexed. The light-DOM query runs first (the common case, and
-        // the selector is known-valid past the guard above); the shadow walk
-        // runs only on a miss, so a shadow-free page pays nothing extra.
-        const matchesDeep = () =>
-          !!document.querySelector(cond.value) ||
-          queryAllDeepMulti([cond.value], document, { hosts: SHADOW_HOST_BUDGET }).some(
-            (m) => m.length,
-          );
-        if (initial || matchesDeep()) return finish({ success: true });
-        observer = new MutationObserver(() => {
-          if (matchesDeep()) finish({ success: true });
-        });
-        // `attributes: true` as well as `childList`: a selector can start
-        // matching not only when a node is inserted but when an existing node
-        // gains a class/attribute (`.active`, `[aria-expanded=true]`, …) — an
-        // attribute mutation the childList-only observer would never see, timing
-        // the wait out even though the element now matches.
-        observer.observe(root, { childList: true, subtree: true, attributes: true });
-        // A MutationObserver cannot see a property/state change — `el.checked =
-        // true`, `el.disabled = false`, a `.value` edit — because those fire no
-        // mutation, so a state pseudo-class (`:checked`, `:disabled`, `:valid`,
-        // `:focus`) would run to the full timeout though it already matches; and
-        // the observer watches only the light tree, so a match appearing inside
-        // an open shadow root is invisible to it as well. Poll alongside to
-        // catch both within one interval (`matchesDeep` pierces shadow); the
-        // observer still gives instant response to light-DOM structural and
-        // attribute changes.
-        pollTimer = setInterval(() => {
-          if (matchesDeep()) finish({ success: true });
-        }, 100);
+        const budget = () => ({ hosts: SHADOW_HOST_BUDGET });
+        holds = () => !!document.querySelector(condition.value) ||
+          queryAllDeepMulti([condition.value], document, budget())[0].length > 0;
         break;
       }
       case "text": {
-        // Match like `find --text` and the `--include text` capture:
-        // case-INSENSITIVE and shadow-PIERCING, so `wait text submit` matches a
-        // "Submit" button and text that lives only inside an open shadow root
-        // unblocks the wait. Raw `innerText` alone is case-sensitive and stops at
-        // the shadow boundary, diverging from how the agent's other text matching
-        // behaves. The fast light-DOM check runs first (the common case); the
-        // shadow-aware walk runs only when it misses, so a page without
-        // shadow-only text pays nothing extra.
-        // Collapse whitespace too, like the DOM snapshot's element text that
-        // `find --text` matches (`(el.innerText||…).replace(/\s+/g," ")`): a
-        // `<button>Pay<br>now</button>` whose innerText is "Pay\nnow" must match
-        // `wait text "pay now"`, exactly as `find --text "pay now"` already does.
-        const needle = cond.value.toLowerCase();
-        const collapse = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
-        const hasText = () =>
-          collapse(document.body?.innerText || "").includes(needle) ||
-          collapse(bodyTextWithShadow()).includes(needle);
-        if (hasText()) {
-          return finish({ success: true });
-        }
-        observer = new MutationObserver(() => {
-          if (hasText()) finish({ success: true });
-        });
-        // `attributes` too: `innerText` gains the text when an element stops being
-        // `display:none` via a style/class change — an attribute mutation, not a
-        // childList/characterData one. The poll alongside catches visibility driven
-        // by a stylesheet rule, which fires no mutation at all — the same
-        // belt-and-suspenders the selector wait uses for state it can't observe.
-        observer.observe(root, {
-          childList: true,
-          subtree: true,
-          characterData: true,
-          attributes: true,
-        });
-        pollTimer = setInterval(() => {
-          if (hasText()) finish({ success: true });
-        }, 100);
+        const needle = oneLine(condition.value).toLowerCase();
+        // `innerText` is the cheaper reading and misses shadow trees.
+        holds = () => oneLine(document.body?.innerText ?? "").toLowerCase().includes(needle) ||
+          readAllText().some((line) => oneLine(line.parts.join("")).toLowerCase().includes(needle));
         break;
       }
-      // No `navigation` case: both modes settle a navigation wait OUTSIDE the
-      // bridge (headless `do_wait`, the SW's `handleWait`) and never send it
-      // here, so the bridge serves only selector / text / idle.
-      case "idle":
-      default:
-        observer = new MutationObserver(() => {
-          if (idleTimer) clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => finish({ success: true }), 500);
-        });
-        // Watch attributes and character data as well as node insertion: a page
-        // still mutating only class/attribute (a spinner toggling `aria-busy`) or
-        // text (a live counter) is NOT idle, and a childList-only observer would
-        // declare it settled after the first 500ms quiet window.
-        observer.observe(root, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          characterData: true,
-        });
-        idleTimer = setTimeout(() => finish({ success: true }), 500);
+      // A page that still changes a class or a counter is not idle, so attributes and
+      // text count as well as nodes. `navigation` never reaches the bridge: it ends
+      // with the document that holds this one.
+      default: {
+        let changed = performance.now();
+        observer = new MutationObserver(() => { changed = performance.now(); });
+        observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true });
+        holds = () => performance.now() - changed >= IDLE_MS;
+      }
     }
+
+    const look = () => {
+      const from = performance.now();
+      if (holds()) return finish({ success: true });
+      const now = performance.now();
+      if (now - began >= timeout) {
+        return finish(err("Timeout", `${described} timed out`, { kind: described, elapsed_ms: timeout }));
+      }
+      timer = setTimeout(look, Math.min(Math.max(100, 4 * (now - from)), timeout - (now - began)));
+    };
+    look();
   }
 
   // ── DOM property helpers ─────────────────────────────────────────────────
@@ -1930,22 +2033,17 @@
       return staleSnapshot(msg.action?.index ?? msg.index ?? msg.source ?? 0);
     }
     switch (msg.type) {
-      case "extractDom":
-        return extractDom(msg.options || {});
-      case "extractText": {
-        // Capped here, in the one place both modes share, so a giant page
-        // costs the same bounded tokens everywhere (codepoint-safe). `truncated`
-        // tells the agent the page has more text than shown — without it a clip
-        // is silent and the visible prefix reads as the whole page.
-        const full = bodyTextWithShadow();
-        const text = clip(full, 50000);
-        return {
-          text,
-          truncated: text !== full,
-          url: location.href,
-          title: document.title,
-        };
-      }
+      case "readPage":
+        return readPage(msg);
+      case "readText":
+        return readText();
+      case "framePosition":
+        return { position: framePosition(window.parent, window), loading: document.readyState === "loading" };
+      case "placeFrames":
+        state.frames = msg.frames;
+        return { success: true };
+      case "frameOf":
+        return { frame: state.frames.find(({ first, next }) => msg.index >= first && msg.index < next)?.frame ?? null };
       case "prepareClick":
         return prepareClick(msg);
       case "finishClick":

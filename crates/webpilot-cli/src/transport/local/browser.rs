@@ -423,12 +423,8 @@ impl LocalTransport {
 
         let forest = self.frame_forest().await?;
 
-        // Only HTTP(S) subframes are switch targets — the same scheme filter
-        // browser mode applies and the same one `count_http_subframes` uses to
-        // surface "N iframe(s) not shown". So the set an agent can switch into
-        // matches the set it is told about, and headless and browser agree:
-        // a named `about:blank` / `srcdoc` / `data:` / `file:` iframe is not a
-        // frame-switch target in either mode.
+        // Only HTTP(S) subframes are switch targets, in browser mode too: a named
+        // `about:blank` / `srcdoc` / `data:` / `file:` iframe is none.
         let subframes = || {
             forest
                 .iter()

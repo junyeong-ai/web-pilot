@@ -15,7 +15,7 @@ mod common;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use common::{HOLD_FOREVER, code, spawn_server, stdout, wait_for};
+use common::{HOLD_FOREVER, code, iframes_read, spawn_server, stdout, wait_for};
 
 const BIN: &str = env!("CARGO_BIN_EXE_webpilot");
 
@@ -162,7 +162,7 @@ fn headless_behavioral_flow() {
 
     // 1. Capture the page: button + input are indexed, the iframe is surfaced
     //    as an out-of-scope subframe (capture is main-frame scoped).
-    let cap = fx.run(&["capture", "--include", "dom", "--url", &base]);
+    let cap = fx.run(&["capture", "--full-page", "--url", &base]);
     assert_eq!(code(&cap), 0, "capture failed: {}", stdout(&cap));
     let dom = stdout(&cap);
     let snapshot: serde_json::Value = serde_json::from_str(&dom).expect("capture json");
@@ -176,8 +176,9 @@ fn headless_behavioral_flow() {
         "input must be indexed: {dom}"
     );
     assert_eq!(
-        snapshot["subframes"], 2,
-        "from the main frame, subframes counts every nested http iframe — the /frame iframe and the /nested iframe inside it: {dom}"
+        iframes_read(&cap),
+        [format!("{base}/frame"), format!("{base}/nested")],
+        "an iframe is read as part of the page, and so is the one inside it: {dom}"
     );
     // A cursor:pointer wrapper carrying no semantic tag/role/marker is a click
     // target only on the INNERMOST such element — but a hidden (`display:none`)
@@ -258,8 +259,7 @@ fn headless_behavioral_flow() {
         );
     }
     // `in_viewport:false` must SURVIVE the wire (the bridge's false-strip
-    // keep-list): it is the offscreen signal — `[offscreen]` in the rendered
-    // DOM, and the annotation overlay skips it — not a mere property absence.
+    // keep-list): the annotation overlay skips what is out of view.
     // `#deepbtn` sits below a 3000px spacer, so the fresh capture must carry
     // the flag explicitly false.
     let deep = elements
@@ -493,7 +493,7 @@ fn headless_behavioral_flow() {
     //   chosen option, so an agent could never pick more than one. Choose two
     //   options in turn; both must remain selected, and the capture must render
     //   both (the multi-select renderer shows every selected option).
-    let cap_ms = fx.run(&["capture", "--include", "dom"]);
+    let cap_ms = fx.run(&["capture", "--full-page"]);
     let ms_idx = index_of(&cap_ms, "multisel");
     assert_eq!(
         code(&fx.run(&["action", "select", &ms_idx, "mb"])),
@@ -688,7 +688,7 @@ fn headless_behavioral_flow() {
         "eval must complete past the alert: {}",
         stdout(&alerted)
     );
-    let cap_dlg = fx.run(&["capture", "--include", "dom"]);
+    let cap_dlg = fx.run(&["capture", "--full-page"]);
     let dlg_index = index_of(&cap_dlg, "dlg");
     let dismissed = fx.run(&["action", "click", &dlg_index]);
     assert_eq!(code(&dismissed), 0, "clicking the dialog button failed");
@@ -742,7 +742,7 @@ fn headless_behavioral_flow() {
     // which tree-scoped contains() would call a blocker — the deep hit-test
     // descends into the shadow root instead. #shadowbtn is uncovered, so it
     // must not read occluded.
-    let occ = fx.run(&["capture", "--include", "dom", "--occlusion"]);
+    let occ = fx.run(&["capture", "--full-page", "--occlusion"]);
     assert_eq!(code(&occ), 0, "occlusion capture failed: {}", stdout(&occ));
     let occ_json: serde_json::Value = serde_json::from_str(&stdout(&occ)).expect("occ json");
     let sb = occ_json["elements"]
@@ -873,7 +873,7 @@ fn headless_behavioral_flow() {
          window.__ce2Inputs = 0; \
          document.getElementById('ce2').addEventListener('input', (e) => { window.__ce2Inputs++; e.stopImmediatePropagation(); }, { capture: true }); 'armed'",
     ]);
-    let ce2_cap = fx.run(&["capture", "--include", "dom"]);
+    let ce2_cap = fx.run(&["capture", "--full-page"]);
     let ce2_index = index_of(&ce2_cap, "ce2");
     assert_eq!(
         code(&fx.run(&["action", "type", &ce2_index, "x"])),
@@ -897,7 +897,7 @@ fn headless_behavioral_flow() {
     //      the maps, so a capture right after must resolve, never hang.
     let reloaded = fx.run(&["action", "reload"]);
     assert_eq!(code(&reloaded), 0, "reload failed: {}", stdout(&reloaded));
-    let after_reload = fx.run(&["capture", "--include", "dom"]);
+    let after_reload = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&after_reload),
         0,
@@ -974,7 +974,7 @@ fn headless_behavioral_flow() {
         "eval",
         "document.body.insertAdjacentHTML('beforeend', '<button id=modbtn onmousedown=\"this.dataset.mods=[event.ctrlKey,event.shiftKey,event.altKey,event.metaKey].join()\">mod</button>'); 'ok'",
     ]);
-    let mod_cap = fx.run(&["capture", "--include", "dom"]);
+    let mod_cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&mod_cap), 0, "modbtn capture failed");
     let modbtn = index_of(&mod_cap, "modbtn");
     assert_eq!(
@@ -1001,7 +1001,7 @@ fn headless_behavioral_flow() {
     //     focus elsewhere. Navigate fresh, click the empty text input, and it
     //     must become document.activeElement.
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
-    let cap_cf = fx.run(&["capture", "--include", "dom"]);
+    let cap_cf = fx.run(&["capture", "--full-page"]);
     let q_click_idx = index_of(&cap_cf, "q");
     assert_eq!(
         code(&fx.run(&["action", "click", &q_click_idx])),
@@ -1179,7 +1179,7 @@ fn headless_behavioral_flow() {
     //     live document-order re-query a page could redirect. Prove the file
     //     landed on #file; uploading onto a non-file element is a typed
     //     InvalidArgument (exit 7), caught at the bridge before any CDP sink.
-    let cap_up = fx.run(&["capture", "--include", "dom"]);
+    let cap_up = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap_up), 0);
     let file_index = index_of(&cap_up, "file");
     let upload_src = home.join("upload-src.txt");
@@ -1282,14 +1282,14 @@ fn headless_behavioral_flow() {
     //     root and reading it back naively reports `focused:false`. Focus the
     //     shadow button by index, re-capture, and confirm the snapshot marks it
     //     focused — proving per-element `focused` resolves via deepActiveElement.
-    let cap_sf = fx.run(&["capture", "--include", "dom"]);
+    let cap_sf = fx.run(&["capture", "--full-page"]);
     let sf_btn = index_of(&cap_sf, "shadowbtn");
     assert_eq!(
         code(&fx.run(&["action", "focus", &sf_btn])),
         0,
         "focusing a shadow-root control must succeed"
     );
-    let cap_sf_after = fx.run(&["capture", "--include", "dom"]);
+    let cap_sf_after = fx.run(&["capture", "--full-page"]);
     let sf_json: serde_json::Value =
         serde_json::from_str(&stdout(&cap_sf_after)).expect("capture json");
     let sf_focused = sf_json["elements"]
@@ -1383,7 +1383,7 @@ fn headless_behavioral_flow() {
     // Q5: a CSS-hidden `<option>` (`display:none`, the common dynamic-filter
     // pattern) must NOT be selectable — `action select` rejects it typed, like a
     // disabled one, not a silent assignment a real user could never make.
-    let hidopt_cap = fx.run(&["capture", "--include", "dom"]);
+    let hidopt_cap = fx.run(&["capture", "--full-page"]);
     let hidopt_idx = index_of(&hidopt_cap, "hidopt");
     let hid_sel = fx.run(&["action", "select", &hidopt_idx, "hid"]);
     assert_eq!(
@@ -1527,7 +1527,7 @@ fn headless_behavioral_flow() {
         "the MAIN-world tamper must actually apply, else isolation is untested: {}",
         stdout(&tamper)
     );
-    let cap_t = fx.run(&["capture", "--include", "dom"]);
+    let cap_t = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&cap_t),
         0,
@@ -1569,22 +1569,17 @@ fn headless_behavioral_flow() {
         "switch into child iframe failed: {}",
         stdout(&sw_frame)
     );
-    let frame_cap = fx.run(&["capture", "--include", "dom"]);
+    let frame_cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&frame_cap),
         0,
         "capture inside iframe failed: {}",
         stdout(&frame_cap)
     );
-    // The subframe count is scoped to the ACTIVE frame: switched into /frame, it
-    // must report the one http iframe nested inside it (/nested), not 0 — a nested
-    // iframe inside a switched frame must stay discoverable.
-    let frame_snap: serde_json::Value =
-        serde_json::from_str(&stdout(&frame_cap)).expect("frame capture json");
     assert_eq!(
-        frame_snap["subframes"],
-        1,
-        "a switched frame's capture must count its OWN nested http iframes: {}",
+        iframes_read(&frame_cap),
+        [format!("{base}/nested")],
+        "a capture starts from the frame the agent switched to: {}",
         stdout(&frame_cap)
     );
     // The accessibility tree must follow the active frame, like DOM/screenshot do:
@@ -1713,7 +1708,7 @@ fn headless_behavioral_flow() {
     //         success with no `url_changed` and waited the wrong frame. The click
     //         must land the TOP on /second. It also destroys the frame the command
     //         is scoped to, and a frame that is gone must not be waited for.
-    let top_cap = fx.run(&["capture", "--include", "dom"]);
+    let top_cap = fx.run(&["capture", "--full-page"]);
     let topnav_idx = index_of(&top_cap, "topnav");
     let started = std::time::Instant::now();
     let topnav_click = fx.run(&["action", "click", &topnav_idx]);
@@ -1741,7 +1736,7 @@ fn headless_behavioral_flow() {
     // Restore: the _top nav left the top on /second with no iframe — return to base
     // and re-enter /frame so the iframe-internal nav test below runs in context.
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
-    let _ = fx.run(&["capture", "--include", "dom"]);
+    let _ = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&fx.run(&["frame", "url", "/frame"])),
         0,
@@ -1753,7 +1748,7 @@ fn headless_behavioral_flow() {
     //     lands on the iframe's new document, never the pre-click one. The top
     //     URL never moves, so the main-frame settle can't see this — it is the
     //     `frame_navigates` + active-frame-context wait that catches it.
-    let frame_cap2 = fx.run(&["capture", "--include", "dom"]);
+    let frame_cap2 = fx.run(&["capture", "--full-page"]);
     let framenav_idx = index_of(&frame_cap2, "framenav");
     let framenav_click = fx.run(&["action", "click", &framenav_idx, "--capture"]);
     assert_eq!(
@@ -1776,13 +1771,13 @@ fn headless_behavioral_flow() {
     //     hint, not classify it as a popup (which would skip the settle and
     //     capture the pre-click document).
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
-    let _ = fx.run(&["capture", "--include", "dom"]);
+    let _ = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&fx.run(&["frame", "url", "/frame"])),
         0,
         "re-enter /frame for the named-target nav"
     );
-    let cap_name = fx.run(&["capture", "--include", "dom"]);
+    let cap_name = fx.run(&["capture", "--full-page"]);
     let selftarget_idx = index_of(&cap_name, "selftarget");
     let selftarget_click = fx.run(&["action", "click", &selftarget_idx, "--capture"]);
     assert_eq!(
@@ -1808,7 +1803,7 @@ fn headless_behavioral_flow() {
     //     not run in main and return a value. `frame list` is the recovery path: it
     //     resets the stale scope and reports `active_frame_id: null`.
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
-    let _ = fx.run(&["capture", "--include", "dom"]);
+    let _ = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&fx.run(&["frame", "url", "/frame"])),
         0,
@@ -1885,10 +1880,9 @@ fn headless_behavioral_flow() {
     // so the selector genuinely matches two. The capture confirms it — and the
     // frame set is immutable between these separate processes, so the following
     // `frame url` resolves against the same two frames.
-    let pre = fx.run(&["capture", "--include", "dom"]);
-    let pre_json: serde_json::Value = serde_json::from_str(&stdout(&pre)).expect("capture json");
+    let pre = fx.run(&["capture", "--full-page"]);
     assert_eq!(
-        pre_json["subframes"],
+        iframes_read(&pre).len(),
         2,
         "/twoframes must expose two http subframes before the ambiguity check: {}",
         stdout(&pre)
@@ -1914,7 +1908,7 @@ fn headless_behavioral_flow() {
     //    though every step here is a separate process.
     let started = fx.run(&["console", "start"]);
     assert_eq!(code(&started), 0, "console start: {}", stdout(&started));
-    let cap = fx.run(&["capture", "--include", "dom"]);
+    let cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap), 0);
     let nav_index = index_of(&cap, "nav");
     let navd = fx.run(&["action", "click", &nav_index, "--capture"]);
@@ -1952,7 +1946,7 @@ fn headless_behavioral_flow() {
     // click the submit button, and the auto-capture must land on the submitted
     // document (/second), not the pre-submit page.
     let _ = fx.run(&["action", "navigate", &base]);
-    let form_cap = fx.run(&["capture", "--include", "dom"]);
+    let form_cap = fx.run(&["capture", "--full-page"]);
     let submit_index = index_of(&form_cap, "formsubmit");
     let submitted = fx.run(&["action", "click", &submit_index, "--capture"]);
     assert_eq!(
@@ -1977,7 +1971,7 @@ fn headless_behavioral_flow() {
     // a following capture races the submitted page. Focus the input, press Enter,
     // and the submit must report url_changed=/second.
     let _ = fx.run(&["action", "navigate", &base]);
-    let enter_cap = fx.run(&["capture", "--include", "dom"]);
+    let enter_cap = fx.run(&["capture", "--full-page"]);
     let forminput_idx = index_of(&enter_cap, "forminput");
     let _ = fx.run(&["action", "focus", &forminput_idx]);
     let entered = fx.run(&["action", "key-press", "Enter"]);
@@ -2002,7 +1996,7 @@ fn headless_behavioral_flow() {
     // catch the queued nav like browser mode does (pinned by the browser e2e), or
     // url_changed is dropped and --capture races the slow target.
     let _ = fx.run(&["action", "navigate", &base]);
-    let slow_cap = fx.run(&["capture", "--include", "dom"]);
+    let slow_cap = fx.run(&["capture", "--full-page"]);
     let slownav_idx = index_of(&slow_cap, "slownav");
     let slownav = fx.run(&["action", "click", &slownav_idx]);
     assert_eq!(
@@ -2566,7 +2560,7 @@ fn headless_behavioral_flow() {
     // 4-close. A click can close its own tab, as an OAuth popup's "Allow" does.
     //     The page is gone, so nothing is left to settle, and the tab that
     //     survives is not where the click led.
-    let cap = fx.run(&["capture", "--include", "dom"]);
+    let cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&fx.run(&["action", "click", &index_of(&cap, "pop")])),
         0
@@ -2578,7 +2572,7 @@ fn headless_behavioral_flow() {
         ])),
         0
     );
-    let cap = fx.run(&["capture", "--include", "dom"]);
+    let cap = fx.run(&["capture", "--full-page"]);
     let started = std::time::Instant::now();
     let closed = fx.run(&["action", "click", &index_of(&cap, "selfclose")]);
     let closed_elapsed = started.elapsed();
@@ -2603,7 +2597,7 @@ fn headless_behavioral_flow() {
     // 4. A click-opened tab (`rel=noopener`, so correlation cannot rely on
     //    `window.opener`) is reported as `new_tab` and becomes the active tab —
     //    the pin follows the agent's working tab.
-    let cap = fx.run(&["capture", "--include", "dom"]);
+    let cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap), 0);
     let pop_index = index_of(&cap, "pop");
     let popped = fx.run(&["action", "click", &pop_index]);
@@ -2633,7 +2627,7 @@ fn headless_behavioral_flow() {
     //    capture must STILL resolve — the snapshot binds to node identity, not
     //    URL, so invalidating here would be a false positive (a regression if
     //    anyone "fixes" staleness by comparing URLs).
-    let cap = fx.run(&["capture", "--include", "dom"]);
+    let cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap), 0);
     let go_index = index_of(&cap, "go");
     let pushed = fx.run(&[
@@ -2664,7 +2658,7 @@ fn headless_behavioral_flow() {
     // 6. Stale-snapshot guard: remove the button from the DOM (out of band, via
     //    eval — which never touches the bridge snapshot), then click its old
     //    index. It must fail typed, not silently click a different element.
-    let recap = fx.run(&["capture", "--include", "dom"]);
+    let recap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&recap), 0);
     let go_index = index_of(&recap, "go");
     let _ = fx.run(&["eval", "document.getElementById('go').remove()"]);
@@ -2688,7 +2682,7 @@ fn headless_behavioral_flow() {
     //     bridge context is looked up by main frame id, which differs per tab.
     let newtab = fx.run(&["tab", "new", &base]);
     assert_eq!(code(&newtab), 0, "tab new failed: {}", stdout(&newtab));
-    let nt_cap = fx.run(&["capture", "--include", "dom"]);
+    let nt_cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&nt_cap),
         0,
@@ -2739,7 +2733,7 @@ fn headless_behavioral_flow() {
     // 7. Policy: a deny rule is enforced at the transport boundary before the
     //    page is touched, in this (headless) mode. Re-capture first so the
     //    index is otherwise valid — proving policy, not staleness, blocks it.
-    let recap = fx.run(&["capture", "--include", "dom"]);
+    let recap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&recap), 0);
     let set = fx.run(&["policy", "set", "--operation", "click", "--verdict", "deny"]);
     assert_eq!(code(&set), 0, "policy set failed: {}", stdout(&set));
@@ -2837,7 +2831,7 @@ fn headless_behavioral_flow() {
     //     the TOP page out-of-band (the pin is deliberately KEPT on an
     //     out-of-band nav), then ask for the AX tree.
     assert_eq!(
-        code(&fx.run(&["capture", "--include", "dom", "--url", &base])),
+        code(&fx.run(&["capture", "--full-page", "--url", &base])),
         0,
         "navigate for the dead-pin AX test failed"
     );
@@ -2948,7 +2942,7 @@ fn headless_behavioral_flow() {
     );
 
     // 7e. Wait + drag on a clean page.
-    let cap_w = fx.run(&["capture", "--include", "dom", "--url", &base]);
+    let cap_w = fx.run(&["capture", "--full-page", "--url", &base]);
     assert_eq!(
         code(&cap_w),
         0,
@@ -3359,7 +3353,7 @@ fn headless_behavioral_flow() {
     // same-document `pushState`/hash change keeps the baseline — so an element it
     // inserts IS flagged new. Capture a baseline, then push a new URL state and
     // add a button, and the next capture must mark that button `is_new`.
-    let star_base = fx.run(&["capture", "--include", "dom", "--url", &base]);
+    let star_base = fx.run(&["capture", "--full-page", "--url", &base]);
     assert_eq!(
         code(&star_base),
         0,
@@ -3371,7 +3365,7 @@ fn headless_behavioral_flow() {
         "history.pushState({}, '', '#section'); \
          document.body.insertAdjacentHTML('beforeend', '<button id=\"freshbtn\">fresh</button>'); 'ok'",
     ]);
-    let star_cap = fx.run(&["capture", "--include", "dom"]);
+    let star_cap = fx.run(&["capture", "--full-page"]);
     let star_json: serde_json::Value =
         serde_json::from_str(&stdout(&star_cap)).expect("star capture json");
     let freshbtn = star_json["elements"]
@@ -3457,7 +3451,7 @@ fn headless_behavioral_flow() {
         "drag-fixture inject failed: {}",
         stdout(&inject)
     );
-    let cap_d = fx.run(&["capture", "--include", "dom"]);
+    let cap_d = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap_d), 0, "drag capture failed: {}", stdout(&cap_d));
     let dsrc = index_of(&cap_d, "dsrc");
     let dtgt = index_of(&cap_d, "dtgt");
@@ -3481,8 +3475,7 @@ fn headless_behavioral_flow() {
         "--context",
         "ctx-a",
         "capture",
-        "--include",
-        "dom",
+        "--full-page",
         "--url",
         &a_url,
     ]);
@@ -3514,8 +3507,7 @@ fn headless_behavioral_flow() {
         "--context",
         "ctx-b",
         "capture",
-        "--include",
-        "dom",
+        "--full-page",
         "--url",
         &a_url,
     ]);
@@ -3609,10 +3601,8 @@ fn headless_behavioral_flow() {
     // 8d. History traversal settles on the MAIN frame, not whichever frame
     //     fires first. The top fixture embeds an iframe, so going `back` to it
     //     reloads a subframe too; the wait must settle on the top document we
-    //     navigated FROM (its `cardwrap`), never end early on the embedded
-    //     frame's own load and leave the readyState probe reading the page we
-    //     just left (`inner link` lives only on /frame's main document; once we
-    //     are back on the top page it sits in an unshown subframe). Browser
+    //     navigated FROM, never end early on the embedded frame's own load and
+    //     leave the readyState probe reading the page we just left. Browser
     //     mode asserts the mirror at its navigation section. The subframe-vs-
     //     main ordering is a few-ms race verified by review (like the other
     //     navigation-settle races); this pins the deterministic real-back path
@@ -3627,7 +3617,7 @@ fn headless_behavioral_flow() {
         0,
         "navigate to /frame failed"
     );
-    let on_frame = fx.run(&["capture", "--include", "dom"]);
+    let on_frame = fx.run(&["capture", "--full-page"]);
     assert!(
         stdout(&on_frame).contains("inner link"),
         "must be on /frame's main document before going back: {}",
@@ -3635,9 +3625,9 @@ fn headless_behavioral_flow() {
     );
     let back = fx.run(&["action", "back"]);
     assert_eq!(code(&back), 0, "action back failed: {}", stdout(&back));
-    let after_back = fx.run(&["capture", "--include", "dom"]);
+    let after_back = fx.run(&["capture", "--full-page"]);
     assert!(
-        stdout(&after_back).contains("cardwrap") && !stdout(&after_back).contains("inner link"),
+        common::snapshot(&after_back).page_url.trim_end_matches('/') == base,
         "back must settle on the top document we navigated from (main-frame \
          wait), not the embedded frame's load that would leave the capture on \
          /frame: {}",
@@ -3653,8 +3643,7 @@ fn headless_behavioral_flow() {
     //     real DOM (the fixture page; `#section` is just a fragment).
     let frag_cap = fx.run(&[
         "capture",
-        "--include",
-        "dom",
+        "--full-page",
         "--url",
         &format!("{base}/#section"),
     ]);
@@ -3682,7 +3671,7 @@ fn headless_behavioral_flow() {
         "navigate to a 204 stay-put response must succeed, not NavigationFailed/hang: {}",
         stdout(&nav204)
     );
-    let after204 = fx.run(&["capture", "--include", "dom"]);
+    let after204 = fx.run(&["capture", "--full-page"]);
     assert!(
         stdout(&after204).contains("cardwrap"),
         "after a 204 the previous document must stay live and capturable: {}",
@@ -3901,7 +3890,7 @@ fn headless_behavioral_flow() {
         0,
         "tab new (iframe wait-vanish setup) failed"
     );
-    let _ = fx.run(&["capture", "--include", "dom"]);
+    let _ = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&fx.run(&["frame", "url", "/frame"])),
         0,
@@ -4250,7 +4239,7 @@ fn headless_behavioral_flow() {
         "navigate must recover the session after the last tab closed"
     );
     assert!(
-        stdout(&fx.run(&["capture", "--include", "dom"])).contains("cardwrap"),
+        stdout(&fx.run(&["capture", "--full-page"])).contains("cardwrap"),
         "the recovered session must capture the navigated page"
     );
     // The recovery PINNED the page it created, so the session is settled on it:
@@ -4277,13 +4266,7 @@ fn headless_behavioral_flow() {
     //     new-context download watch (a fixed 2s, which is what the bound below
     //     separates). A link naming a frame's stale `<iframe name>` attribute
     //     resolves to nothing and opens a context after all.
-    let cap_named = fx.run(&[
-        "capture",
-        "--include",
-        "dom",
-        "--url",
-        &format!("{base}/named"),
-    ]);
+    let cap_named = fx.run(&["capture", "--full-page", "--url", &format!("{base}/named")]);
     // Both verdicts hinge on the child having renamed ITSELF, and a capture
     // settles on the main document — `interactive` does not wait for subframes.
     // Wait for the live name to exist, or the click races the frame's own script
@@ -4320,13 +4303,7 @@ fn headless_behavioral_flow() {
     }
     fx.run(&["frame", "main"]);
 
-    let cap_stale = fx.run(&[
-        "capture",
-        "--include",
-        "dom",
-        "--url",
-        &format!("{base}/named"),
-    ]);
+    let cap_stale = fx.run(&["capture", "--full-page", "--url", &format!("{base}/named")]);
     await_frame_named(&fx, "livename");
     let stale = fx.run(&["action", "click", &index_of(&cap_stale, "staletarget")]);
     let stale_json: serde_json::Value = serde_json::from_str(&stdout(&stale)).expect("json");
@@ -4341,13 +4318,7 @@ fn headless_behavioral_flow() {
     // navigates the named frame for it exactly as it does without the attribute,
     // so reading the attribute as decisive would put this click back on the
     // new-context wait it has no reason to pay.
-    let cap_disowned = fx.run(&[
-        "capture",
-        "--include",
-        "dom",
-        "--url",
-        &format!("{base}/named"),
-    ]);
+    let cap_disowned = fx.run(&["capture", "--full-page", "--url", &format!("{base}/named")]);
     await_frame_named(&fx, "livename");
     let started = std::time::Instant::now();
     let disowned = fx.run(&[
@@ -4371,7 +4342,7 @@ fn headless_behavioral_flow() {
     // command cannot see settle. A click that loads nothing must pay for none of
     // them — twice now a bound meant for one shape has been charged to every
     // click, and only latency could have caught it.
-    let cap_inert = fx.run(&["capture", "--include", "dom", "--url", &base]);
+    let cap_inert = fx.run(&["capture", "--full-page", "--url", &base]);
     let started = std::time::Instant::now();
     fx.run(&["action", "click", &index_of(&cap_inert, "deepbtn")]);
     let inert_elapsed = started.elapsed();
@@ -4387,18 +4358,12 @@ fn headless_behavioral_flow() {
     //     the cap is still addressable and `find` still matches it. A cap that
     //     also hid those elements from `find` would make an agent conclude a
     //     control does not exist.
-    let many = fx.run(&[
-        "capture",
-        "--include",
-        "dom",
-        "--url",
-        &format!("{base}/many"),
-    ]);
+    let many = fx.run(&["capture", "--full-page", "--url", &format!("{base}/many")]);
     let many_json: serde_json::Value = serde_json::from_str(&stdout(&many)).expect("json");
     let listed = many_json["elements"].as_array().expect("elements").len();
     assert_eq!(listed, 1000, "the rendered index must be capped: {listed}");
     assert_eq!(
-        many_json["elements_truncated"],
+        many_json["truncated"],
         true,
         "a shortened index must say so: {}",
         stdout(&many)
@@ -4447,8 +4412,7 @@ fn headless_behavioral_flow() {
     let dl_dir = fx.home.join("artifacts/downloads/default");
     let dl_nav = fx.run(&[
         "capture",
-        "--include",
-        "dom",
+        "--full-page",
         "--url",
         &format!("{base}/attachment"),
     ]);
@@ -4481,7 +4445,7 @@ fn headless_behavioral_flow() {
     //     `Page.navigate`, so it is announced only as a browser event — and the
     //     announcement stream is browser-wide, so what lands here also proves the
     //     report is scoped to the page the click happened on.
-    let cap_dl = fx.run(&["capture", "--include", "dom", "--url", &base]);
+    let cap_dl = fx.run(&["capture", "--full-page", "--url", &base]);
     let click_dl = fx.run(&["action", "click", &index_of(&cap_dl, "dlnav")]);
     let click_json: serde_json::Value = serde_json::from_str(&stdout(&click_dl)).expect("json");
     assert_eq!(
@@ -4506,7 +4470,7 @@ fn headless_behavioral_flow() {
     //     one. Measured before the hint: 0/20 for `<a download>`, 2/20 for the
     //     export button.
     for id in ["dldirect", "dlblob"] {
-        let cap = fx.run(&["capture", "--include", "dom", "--url", &base]);
+        let cap = fx.run(&["capture", "--full-page", "--url", &base]);
         let clicked = fx.run(&["action", "click", &index_of(&cap, id)]);
         let json: serde_json::Value = serde_json::from_str(&stdout(&clicked)).expect("json");
         assert_eq!(
@@ -4520,7 +4484,7 @@ fn headless_behavioral_flow() {
     // 8e-dl-pair. One click, two files: each download is followed by the guid
     //     Chrome gave it, so a second transfer cannot be folded into the first's
     //     record — and neither can be dropped for having no record of its own.
-    let cap_pair = fx.run(&["capture", "--include", "dom", "--url", &base]);
+    let cap_pair = fx.run(&["capture", "--full-page", "--url", &base]);
     let pair = fx.run(&["action", "click", &index_of(&cap_pair, "dlpair")]);
     let pair_json: serde_json::Value = serde_json::from_str(&stdout(&pair)).expect("json");
     let names: Vec<&str> = pair_json["downloads"]
@@ -4543,8 +4507,7 @@ fn headless_behavioral_flow() {
     //     The window belongs to the command, so both are reported.
     let cap_deferred = fx.run(&[
         "capture",
-        "--include",
-        "dom",
+        "--full-page",
         "--url",
         &format!("{base}/dldeferred"),
     ]);
@@ -4587,7 +4550,7 @@ fn headless_behavioral_flow() {
     // 8e-dl-slow. The outcome is Chrome's, not WebPilot's configuration: a
     //     transfer still running when the command returns must say so, or the
     //     agent reads the prefix of a file the response called Downloaded.
-    let cap_slow = fx.run(&["capture", "--include", "dom", "--url", &base]);
+    let cap_slow = fx.run(&["capture", "--full-page", "--url", &base]);
     let slow = fx.run(&["action", "click", &index_of(&cap_slow, "dlslow")]);
     let slow_json: serde_json::Value = serde_json::from_str(&stdout(&slow)).expect("json");
     assert_eq!(
@@ -4619,7 +4582,7 @@ fn headless_behavioral_flow() {
     //     popup's frame, which is not in the opener's tree the credit filter is
     //     resolved against — so the filter has to widen to the tab that was
     //     adopted.
-    let cap_pop = fx.run(&["capture", "--include", "dom", "--url", &base]);
+    let cap_pop = fx.run(&["capture", "--full-page", "--url", &base]);
     let popup = fx.run(&["action", "click", &index_of(&cap_pop, "dlpopup")]);
     let popup_json: serde_json::Value = serde_json::from_str(&stdout(&popup)).expect("json");
     assert_eq!(
@@ -4655,7 +4618,7 @@ fn headless_behavioral_flow() {
         "--verdict",
         "deny",
     ]);
-    let cap_deny = fx.run(&["capture", "--include", "dom", "--url", &base]);
+    let cap_deny = fx.run(&["capture", "--full-page", "--url", &base]);
     let denied = fx.run(&["action", "click", &index_of(&cap_deny, "dlnav")]);
     let denied_json: serde_json::Value = serde_json::from_str(&stdout(&denied)).expect("json");
     assert_eq!(
@@ -4683,7 +4646,7 @@ fn headless_behavioral_flow() {
     //     closed the message port and stalled the command for the full send
     //     timeout). Runs LAST — it navigates away from the fixture page.
     let tt_url = "data:text/html,<meta http-equiv=\"Content-Security-Policy\" content=\"require-trusted-types-for 'script'\"><div id=ttx>orig</div>";
-    let _ = fx.run(&["capture", "--include", "dom", "--url", tt_url]);
+    let _ = fx.run(&["capture", "--full-page", "--url", tt_url]);
     let tt_set = fx.run(&["dom", "set-html", "#ttx", "<b>x</b>"]);
     assert_eq!(
         code(&tt_set),
@@ -4697,6 +4660,7 @@ fn headless_behavioral_flow() {
         stdout(&tt_set)
     );
 
+    common::assert_page_view_contract(|args| fx.run(args), &base);
     common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_pointer_contract(|args| fx.run(args), &base);
 
@@ -4811,7 +4775,7 @@ fn headless_behavioral_flow() {
         0
     );
     std::thread::sleep(std::time::Duration::from_millis(800));
-    let after_alert = fx.run(&["capture", "--include", "dom"]);
+    let after_alert = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&after_alert), 0, "{}", stdout(&after_alert));
     let after_alert: serde_json::Value = serde_json::from_str(&stdout(&after_alert)).unwrap();
     assert_eq!(
@@ -4825,8 +4789,7 @@ fn headless_behavioral_flow() {
     // page stays usable afterwards; `--accept-dialogs` leaves it.
     let unsaved = fx.run(&[
         "capture",
-        "--include",
-        "dom",
+        "--full-page",
         "--url",
         &format!("{base}/unsaved"),
     ]);
@@ -4862,18 +4825,16 @@ fn headless_behavioral_flow() {
     // capture reach its document.
     let cross = fx.run(&[
         "capture",
-        "--include",
-        "dom",
+        "--full-page",
         "--url",
         &format!("{base}/crossparent"),
     ]);
-    let cross: serde_json::Value = serde_json::from_str(&stdout(&cross)).unwrap();
-    assert_eq!(cross["subframes"], 1, "{cross}");
+    assert_eq!(iframes_read(&cross).len(), 1, "{}", stdout(&cross));
     let listed = stdout(&fx.run(&["frame"]));
     assert!(listed.contains("/crosschild"), "{listed}");
     let entered = fx.run(&["frame", "url", "/crosschild"]);
     assert_eq!(code(&entered), 0, "{}", stdout(&entered));
-    let inner = fx.run(&["capture", "--include", "dom"]);
+    let inner = fx.run(&["capture", "--full-page"]);
     let pay = index_of(&inner, "pay");
     let card = index_of(&inner, "card");
     let paid = fx.run(&["action", "click", &pay]);
@@ -4900,10 +4861,14 @@ fn headless_behavioral_flow() {
     let beside = fx.run(&["eval", "location.pathname"]);
     assert!(stdout(&beside).contains("/framed2"), "{}", stdout(&beside));
     assert_eq!(code(&fx.run(&["frame", "main"])), 0);
-    let page = fx.run(&["capture", "--include", "dom"]);
+    let page = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&page), 0, "{}", stdout(&page));
-    let page: serde_json::Value = serde_json::from_str(&stdout(&page)).unwrap();
-    assert_eq!(page["subframes"], 2, "{page}");
+    assert_eq!(
+        iframes_read(&page),
+        [format!("{sibling}/framed2")],
+        "a held iframe is listed as unread, and the one beside it is read: {}",
+        stdout(&page)
+    );
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
 
     // A dialog raised in a document built while no command was attached holds
