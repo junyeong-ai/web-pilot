@@ -91,9 +91,10 @@ webpilot capture --tab ID --browser
 | 하려는 일 | 명령 |
 |---|---|
 | 페이지 읽기 | `capture`는 화면에 보이는 부분, `--full-page`는 전체. `--include text` · `screenshot` · `pdf` · `accessibility` |
-| 화면 일부나 전체를 저장 | `capture --include screenshot`에 `--selector CSS` · `--full-page` · `--annotate`, 저장 위치는 `--output 경로` |
-| 찾아서 바로 동작 | `find --label` · `--text` · `--role` · `--placeholder` · `--tag`에 `--click` · `--fill 값` · `--select 옵션` · `--hover` |
-| 번호로 동작 | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |
+| 화면 일부나 전체를 저장 | `capture --include screenshot`에 `--selector CSS` · `--full-page` · `--annotate`. `--output 경로`에는 원래 크기로 저장 |
+| 찾아서 바로 동작 | `find --label` · `--text` · `--role` · `--placeholder` · `--tag` · `--row`(그 줄에 있는 것)에 `--click` · `--fill 값` · `--select 옵션` · `--hover` |
+| 번호로 동작 | `action click`(`--double` · `--right`) · `type` · `select` · `hover` · `focus` · `drag` · `scroll-to` |
+| 파일 첨부 | `action upload 경로...`, 첨부 버튼으로 넣을 때는 `--to 번호` |
 | 번호가 없는 곳(캔버스, 지도)에 동작 | `action click X,Y` · `hover` · `drag` · `scroll --over X,Y`, 입력은 `action type focus 글자` |
 | 키 입력, 스크롤, 이동 | `action key-press` · `scroll` · `navigate` · `back` · `forward` · `reload` |
 | 기다리기 | `wait text` · `selector`(사라질 때까지는 `--gone`) · `change` · `navigation` · `idle` |

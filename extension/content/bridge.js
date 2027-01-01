@@ -674,7 +674,7 @@
       const { width, height } = el.getBoundingClientRect();
       return `(${tag.toLowerCase()} ${Math.round(width)}x${Math.round(height)})`;
     }
-    const label = el.getAttribute("aria-label") ?? (tag === "IMG" ? el.alt : el.querySelector("title")?.textContent);
+    const label = (el.getAttribute("aria-label") ?? (tag === "IMG" ? el.alt : el.querySelector("title")?.textContent)) || el.title;
     return label?.trim() ? `(image: ${clip(label.trim().replace(/\s+/g, " "), 120)})` : "";
   }
 
@@ -861,6 +861,8 @@
       const level = /^H[1-6]$/.test(el.tagName) ? Number(el.tagName[1])
         : el.getAttribute("role") === "heading" ? Number(el.getAttribute("aria-level")) || 2 : 0;
       if (level) for (const line of own.lines) line.heading ??= Math.min(level, 6);
+      // A mark without text, such as a status icon, tells its meaning in its tooltip.
+      if (own.lines.length === 0 && el.title && shows && inArea(box) && !el.textContent.trim()) return [row([pictureText(el)], [box])];
       return own.lines;
     };
 
@@ -1966,16 +1968,35 @@
 
   // ── Element screenshot ───────────────────────────────────────────────────
 
+  // Wait, for up to `limit_ms`, until the pictures in view have loaded, or with `root`
+  // all those inside it. Chrome puts a lazy one off until it is near the view.
+  async function loadPictures({ root, limit_ms }) {
+    const inView = (el) => {
+      const r = el.getBoundingClientRect();
+      return r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+    };
+    const [pictures] = queryAllDeepMulti(["img"], root ?? document, { hosts: SHADOW_HOST_BUDGET });
+    const missing = pictures.filter((el) => !el.complete && (root || inView(el)));
+    for (const el of missing) el.loading = "eager";
+    const loaded = missing.map((el) => new Promise((done) => {
+      el.addEventListener("load", done, { once: true });
+      el.addEventListener("error", done, { once: true });
+    }));
+    await Promise.race([Promise.all(loaded), new Promise((done) => setTimeout(done, limit_ms))]);
+    return { success: true };
+  }
+
   // Scroll the element into view, through every container that scrolls, and
   // return its box in the document coordinates a screenshot is clipped in.
   // `restoreScroll` puts the page back afterwards.
-  function revealElement(msg) {
+  async function revealElement(msg) {
     const r = querySelectorOrErr(msg.selector);
     if (r.error) return r.error;
     state.scrolled = [];
     for (let p = flatTreeParent(r.el); p; p = flatTreeParent(p)) {
       state.scrolled.push({ el: p, left: p.scrollLeft, top: p.scrollTop });
     }
+    await loadPictures({ root: r.el, limit_ms: msg.limit_ms });
     r.el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const rect = r.el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) {
@@ -2259,6 +2280,8 @@
       case "removeAnnotations":
         document.getElementById("__webpilot_annotations")?.remove();
         return { success: true };
+      case "loadPictures":
+        return loadPictures({ root: msg.full_page ? document : null, limit_ms: msg.limit_ms });
       case "revealElement":
         return revealElement(msg);
       case "restoreScroll":

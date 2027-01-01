@@ -91,9 +91,10 @@ webpilot capture --tab ID --browser
 | To do this | Use |
 |---|---|
 | Read a page | `capture` for what is in view, `--full-page` for all of it. `--include text` · `screenshot` · `pdf` · `accessibility` |
-| Save part or all of the screen | `capture --include screenshot` with `--selector CSS` · `--full-page` · `--annotate`, to `--output PATH` |
-| Find and act | `find --label` · `--text` · `--role` · `--placeholder` · `--tag` with `--click` · `--fill VALUE` · `--select OPTION` · `--hover` |
-| Act by number | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |
+| Save part or all of the screen | `capture --include screenshot` with `--selector CSS` · `--full-page` · `--annotate`. `--output PATH` keeps its full size |
+| Find and act | `find --label` · `--text` · `--role` · `--placeholder` · `--tag` · `--row` (what stands in that row) with `--click` · `--fill VALUE` · `--select OPTION` · `--hover` |
+| Act by number | `action click` (`--double` · `--right`) · `type` · `select` · `hover` · `focus` · `drag` · `scroll-to` |
+| Attach files | `action upload PATH...`, with `--to NUMBER` through the page's own button |
 | Act where there is no number (a canvas, a map) | `action click X,Y` · `hover` · `drag` · `scroll --over X,Y`, and `action type focus TEXT` |
 | Press keys, scroll, navigate | `action key-press` · `scroll` · `navigate` · `back` · `forward` · `reload` |
 | Wait | `wait text` · `selector` (`--gone` until it goes) · `change` · `navigation` · `idle` |

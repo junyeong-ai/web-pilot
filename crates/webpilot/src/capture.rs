@@ -49,6 +49,12 @@ pub struct CaptureOpts {
     #[serde(default)]
     pub annotate: bool,
 
+    /// Save the screenshot as large as it was taken, which is for a person, instead of as
+    /// large as a model takes it in.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_size: bool,
+
     /// Give every element the whole text of the row it stands in, which `find --row`
     /// looks in.
     #[arg(skip)]

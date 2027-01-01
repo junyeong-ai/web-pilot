@@ -121,6 +121,7 @@ A command acts in the tab `--tab ID` names, or else in the one pinned tab that e
   in a `Downloading …` line before you read it.
 - An empty `network`: it records only after `start`, per document, never images and scripts, and the page can forge it.
   `console read` needs no `start`: Chrome keeps what happened since the page loaded, files that failed to load included.
+- A picture of the whole page leaves another site's iframes blank. Read them with `capture`, or scroll to them.
 - Captured files, downloads and exports in WebPilot's own directory are deleted after seven days. `capture --output
   PATH` puts one where it stays.
 
