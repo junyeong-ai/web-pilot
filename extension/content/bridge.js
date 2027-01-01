@@ -621,6 +621,26 @@
     return tested > 0 && blocked * 2 > tested;
   }
 
+  // The open dialog in front, when nothing else in view takes a press: what has to be
+  // dealt with first. A press decides, not the markup, which pages put on panels that
+  // block nothing and leave off dialogs that do.
+  function blockingDialog(controls) {
+    const inView = (el) => {
+      const r = el.getBoundingClientRect();
+      const box = { left: Math.max(r.left, 0), top: Math.max(r.top, 0), right: Math.min(r.right, innerWidth), bottom: Math.min(r.bottom, innerHeight) };
+      return box.right > box.left && box.bottom > box.top ? box : null;
+    };
+    const inFront = (el) => {
+      const box = isRendered(el) && inView(el);
+      const hit = box && deepElementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2);
+      return !!hit && composedContains(el, hit);
+    };
+    const [open] = queryAllDeepMulti(['dialog[open], [role~="dialog"], [role~="alertdialog"], [aria-modal="true"]'], document, { hosts: SHADOW_HOST_BUDGET });
+    const dialog = open.findLast(inFront);
+    if (!dialog) return null;
+    const around = controls.filter((el) => !composedContains(dialog, el)).map(pressTarget).filter(inView);
+    return around.length > 0 && around.every((el) => isOccluded(el, el.getBoundingClientRect())) ? dialog : null;
+  }
 
   // ── Reading the page ─────────────────────────────────────────────────────
 
@@ -660,10 +680,11 @@
 
   // The page as it reads, top to bottom, in lines of `{ parts, heading, iframe }`. A
   // part is text, or the number `numbers` gives a control, at the place it stands.
+  // `root` is the element to read, the body when there is none.
   // What sits side by side shares a line, which is what makes a table row, a toolbar
   // or a label and its field read as one. With `area`, a rectangle of the viewport,
   // only what shows in it is read: what an element scrolls out of its box does not.
-  function readLines({ area, numbers = new Map(), columnGap }) {
+  function readLines({ root, area, numbers = new Map(), columnGap }) {
     const range = document.createRange();
     const within = (r, region) =>
       !region || (r.top < region.bottom && r.bottom > region.top && r.left < region.right && r.right > region.left);
@@ -875,7 +896,8 @@
       return [line];
     };
 
-    const all = document.body ? readElement(document.body, getComputedStyle(document.body), { seen: true, clipped: null, region: area, anchored: area }) : [];
+    const top = root ?? document.body;
+    const all = top ? readElement(top, getComputedStyle(top), { seen: true, clipped: null, region: area, anchored: area }) : [];
     for (const { parts, heading, iframe, preserved } of all) {
       const merged = [];
       for (const part of parts) {
@@ -958,7 +980,7 @@
 
   // Everything the agent is told about control `el`, which it knows by `index`. Absent
   // facts are left out; of the two-sided ones, such as `checked`, `false` is a fact.
-  function describeControl(el, index, { bounds, occlusion, holds, focused, added }) {
+  function describeControl(el, index, { bounds, occlusion, holds, focused, added, behind }) {
     const tag = el.tagName.toLowerCase();
     const role = semanticRole(el);
     const pressed = pressTarget(el);
@@ -999,6 +1021,7 @@
         ? { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) }
         : undefined,
       transparent: (isTransparent(el) && !paintedLabel(el)) || undefined,
+      behind_dialog: behind || undefined,
       is_new: added || undefined,
     }).filter(([, value]) => value !== undefined));
   }
@@ -1077,7 +1100,7 @@
   // viewport or, with `full_page`, everywhere. A frame that is read as part of the
   // page around it gets the `area` of it that shows there, and goes on with that
   // page's `snapshot`: its ID, and the number after its last one.
-  function readPage({ full_page, bounds, occlusion, area, snapshot, since }) {
+  function readPage({ full_page, bounds, occlusion, rows, area, snapshot, since }) {
     const { lastTextAt } = state;
     rememberText();
     const view = area ?? { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
@@ -1087,7 +1110,10 @@
     const found = all.filter((el) => (el.tagName === "INPUT" && el.type === "file") || isActionable(el));
     const first = snapshot?.first_index ?? 1;
     const numbers = new Map(found.map((el, i) => [el, first + i]));
-    const reading = readLines({ area: full_page ? null : view, numbers, columnGap: " | " });
+    // An iframe is read for what it shows in the page around it, dialog or not.
+    const dialog = snapshot ? null : blockingDialog(found);
+    const behind = (el) => !!dialog && !composedContains(dialog, el);
+    const reading = readLines({ root: full_page ? null : dialog, area: full_page ? null : view, numbers, columnGap: " | " });
     // By identity: no two elements share it, and a re-render that keeps the node keeps
     // it. The first look at a document has nothing to compare with, unless the page
     // around it has had one without it.
@@ -1097,9 +1123,9 @@
     const shown = reading.listed.map(({ el }) => el);
     const listed = new Set(shown);
     const elements = reading.listed.map(({ el, holds }) =>
-      describeControl(el, numbers.get(el), { bounds, occlusion, holds, focused: active === el, added: added(el) }));
-    tellTwinsApart(elements, shown);
-    const outside = found.filter((el) => !listed.has(el));
+      describeControl(el, numbers.get(el), { bounds, occlusion, holds, focused: active === el, added: added(el), behind: behind(el) }));
+    nameRows(elements, shown, rows);
+    const outside = found.filter((el) => !listed.has(el) && !behind(el));
     state.snapshot = found;
     state.snapshotId = snapshot?.id ?? newId();
     state.firstIndex = first;
@@ -1113,6 +1139,7 @@
       next_index: first + found.length,
       lines,
       elements,
+      dialog: (!full_page && !!dialog) || undefined,
       outside_view: full_page ? undefined : { controls: outside.length, added: outside.filter(added).length },
       truncated: cut,
       shadow_truncated: shadowTruncated,
@@ -1127,19 +1154,33 @@
     };
   }
 
-  // Give each of several elements that read the same, such as the "Refund" button
-  // of every order, the text of the row it sits in.
-  function tellTwinsApart(elements, nodes) {
+  // Give controls the text of the row they stand in, such as an order in a table or a
+  // product in a grid: each of several that read the same, or with `all` every one.
+  // Markup names a row where it does. Otherwise it is the widest element around a
+  // control that holds none of its twins, so one without a twin has no such row.
+  function nameRows(elements, nodes, all) {
+    const ROW = 'tr, li, article, [role~="row"], [role~="listitem"], [role~="article"]';
     const twins = new Map();
     elements.forEach((e, i) => {
-      const key = JSON.stringify([e.role, e.text, e.name, e.label, e.href]);
+      const key = JSON.stringify([e.role, e.text || e.name, e.label]);
       twins.set(key, [...(twins.get(key) ?? []), i]);
     });
+    const texts = new Map();
+    const textOf = (row) => {
+      if (!texts.has(row)) texts.set(row, oneLine(row.innerText ?? ""));
+      return texts.get(row);
+    };
     for (const same of twins.values()) {
-      if (same.length < 2) continue;
+      if (same.length < 2 && !all) continue;
+      const holds = new Map();
+      for (const i of same) for (let p = flatTreeParent(nodes[i]); p; p = flatTreeParent(p)) holds.set(p, (holds.get(p) ?? 0) + 1);
       for (const i of same) {
-        const row = nodes[i].closest('tr, li, article, [role~="row"], [role~="listitem"], [role~="article"]');
-        if (row && row !== nodes[i]) elements[i].row = shorten(oneLine(row.innerText), 80) || undefined;
+        let row = nodes[i].parentElement?.closest(ROW);
+        if (same.length > 1 && (!row || holds.get(row) === same.length)) {
+          row = null;
+          for (let p = flatTreeParent(nodes[i]); p && holds.get(p) === 1; p = flatTreeParent(p)) row = p;
+        }
+        if (row) elements[i].row = shorten(textOf(row), all ? 2000 : 80) || undefined;
       }
     }
   }

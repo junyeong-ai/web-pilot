@@ -30,6 +30,9 @@ pub struct DomSnapshot {
     /// The controls `lines` refers to.
     #[serde(default)]
     pub elements: Vec<InteractiveElement>,
+    /// Only the open dialog in front was read: nothing behind it takes a press.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dialog: bool,
     /// What lies outside the view. Absent when the whole page was captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside_view: Option<OutsideView>,
@@ -194,8 +197,8 @@ pub struct ElementSemantics {
     pub autocomplete: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub form_id: Option<String>,
-    /// The text of the table row, list item or article around an element that
-    /// reads the same as another one.
+    /// The text of the row, such as an order in a table, an element stands in when
+    /// another one reads the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row: Option<String>,
 }
@@ -241,6 +244,9 @@ pub struct ElementSpatial {
     pub transparent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub landmark: Option<String>,
+    /// An open dialog in front of it takes the press.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub behind_dialog: bool,
     /// It was not on the page at the previous capture.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_new: bool,
@@ -283,13 +289,14 @@ fn is_false(b: &bool) -> bool {
 
 // ── Element search filter ────────────────────────────────────────────────────
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ElementFilter {
     pub role: Option<String>,
     pub text: Option<String>,
     pub label: Option<String>,
     pub placeholder: Option<String>,
     pub tag: Option<String>,
+    pub row: Option<String>,
 }
 
 impl InteractiveElement {
@@ -321,6 +328,7 @@ impl InteractiveElement {
             && contains(&filter.text, &[Some(&self.text), semantics.name.as_deref()])
             && contains(&filter.label, &[semantics.label.as_deref()])
             && contains(&filter.placeholder, &[semantics.placeholder.as_deref()])
+            && contains(&filter.row, &[semantics.row.as_deref()])
     }
 
     /// The element as an agent reads it: `[14 button "Refund" disabled]`.
@@ -340,7 +348,7 @@ impl InteractiveElement {
     pub fn to_row(&self) -> String {
         let mut row = self.marker(self.shown_text());
         if let Some(text) = &self.semantics.row {
-            row.push_str(&format!(" row={}", quoted(text)));
+            row.push_str(&format!(" row={}", quoted(&line_safe_clip(text, 80))));
         }
         if let Some(landmark) = &self.spatial.landmark {
             row.push_str(&format!(" @{}", line_safe(landmark)));
@@ -422,6 +430,7 @@ impl InteractiveElement {
             (state.disabled, "disabled"),
             (state.focused, "focused"),
             (spatial.occluded == Some(true), "occluded"),
+            (spatial.behind_dialog, "behind-dialog"),
             (spatial.transparent, "transparent"),
         ] {
             if holds {
@@ -555,6 +564,17 @@ impl DomSnapshot {
 
     /// How much of the page the listing covers.
     fn view_line(&self) -> Option<String> {
+        if self.dialog {
+            let more = match self.outside_view {
+                Some(outside) if outside.controls > 0 => {
+                    format!(", {} controls of it outside the view", outside.controls)
+                }
+                _ => String::new(),
+            };
+            return Some(format!(
+                "View: the open dialog{more}. Nothing behind it takes a press until it closes"
+            ));
+        }
         let scroll = self.scroll.as_ref()?;
         let screen = scroll.viewport_height.max(1.0);
         let above = scroll.scroll_y / screen;

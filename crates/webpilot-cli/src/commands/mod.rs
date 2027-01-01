@@ -56,7 +56,7 @@ pub enum Command {
     Fetch(fetch::FetchArgs),
     /// Compare DOM snapshots or screenshots
     Diff(diff::DiffArgs),
-    /// Find elements by role, text, label, placeholder, or tag
+    /// Find elements by role, text, label, placeholder, tag, or the row they are in
     Find(find::FindArgs),
     /// Monitor network requests (fetch/XHR)
     Network(network::NetworkArgs),

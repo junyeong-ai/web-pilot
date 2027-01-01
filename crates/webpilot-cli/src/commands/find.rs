@@ -1,10 +1,13 @@
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use clap::Args;
 use webpilot::capture::{CaptureField, CaptureOpts};
 use webpilot::protocol::{Command, ResponseData};
-use webpilot::snapshot::{ElementFilter, InteractiveElement};
+use webpilot::snapshot::{DomSnapshot, ElementFilter, InteractiveElement};
 use webpilot::types::line_safe;
-use webpilot::{Action, Target, TextTarget};
+use webpilot::wait::WaitCondition;
+use webpilot::{Action, Target, TextTarget, WebPilotError};
 
 use super::action::Effect;
 use crate::output::CommandOutput;
@@ -37,6 +40,11 @@ pub struct FindArgs {
     #[arg(long)]
     #[serde(default)]
     pub tag: Option<String>,
+    /// Substring of the text of the row it stands in, such as an order in a table or a
+    /// product in a grid.
+    #[arg(long, allow_hyphen_values = true)]
+    #[serde(default)]
+    pub row: Option<String>,
     /// Click the match.
     #[arg(long, group = "act")]
     #[serde(default)]
@@ -104,6 +112,9 @@ impl Act {
     /// element meant, so a button that reads like a field does not make it ambiguous.
     fn takes(&self, el: &InteractiveElement) -> bool {
         let input_type = el.semantics.input_type.as_deref();
+        if el.spatial.behind_dialog {
+            return false;
+        }
         match self {
             Self::Click | Self::Hover => true,
             Self::Select(_) => el.tag == "select",
@@ -139,7 +150,7 @@ impl Act {
 }
 
 fn invalid(detail: impl Into<String>) -> anyhow::Error {
-    webpilot::WebPilotError::InvalidArgument {
+    WebPilotError::InvalidArgument {
         detail: detail.into(),
     }
     .into()
@@ -147,16 +158,17 @@ fn invalid(detail: impl Into<String>) -> anyhow::Error {
 
 pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<CommandOutput> {
     let act = Act::of(&args)?;
-    let named: [(&str, &Option<String>); 5] = [
+    let named: [(&str, &Option<String>); 6] = [
         ("role", &args.role),
         ("text", &args.text),
         ("label", &args.label),
         ("placeholder", &args.placeholder),
         ("tag", &args.tag),
+        ("row", &args.row),
     ];
     if named.iter().all(|(_, f)| f.is_none()) {
         return Err(invalid(
-            "at least one filter required: role, text, label, placeholder or tag",
+            "at least one filter required: role, text, label, placeholder, tag or row",
         ));
     }
     // An empty filter, such as one built from a variable that held nothing, would
@@ -168,48 +180,15 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
         return Err(invalid(format!("{name} was given an empty value")));
     }
 
-    let result = transport
-        .send(Command::Capture {
-            include: vec![CaptureField::Dom],
-            opts: CaptureOpts {
-                full_page: true,
-                ..CaptureOpts::default()
-            },
-            url: None,
-            accept_dialogs: false,
-            timeout_ms: None,
-        })
-        .await?;
-
-    let snapshot = match result {
-        ResponseData::Capture { dom: Some(s), .. } => s,
-        ResponseData::Capture { dom: None, .. } => {
-            return Err(webpilot::WebPilotError::NoPage.into());
-        }
-        ResponseData::Error { error } => return Err(error.into()),
-        _ => anyhow::bail!("Unexpected response shape"),
-    };
-
     let filter = ElementFilter {
         role: args.role,
         text: args.text,
         label: args.label,
         placeholder: args.placeholder,
         tag: args.tag,
+        row: args.row,
     };
-
-    let matches: Vec<&InteractiveElement> = snapshot
-        .elements
-        .iter()
-        .filter(|el| el.matches(&filter) && act.as_ref().is_none_or(|act| act.takes(el)))
-        .collect();
-
-    if matches.is_empty() {
-        return Err(webpilot::WebPilotError::NoMatch {
-            filter: render_filter(&filter, act.as_ref()),
-        }
-        .into());
-    }
+    let (snapshot, matches) = look(transport, &filter, act.as_ref()).await?;
 
     // `find` renders only what it matched, which is what lets it reach an
     // element the capture's own listing left out — but a filter broad enough to
@@ -220,7 +199,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
     let total = matches.len();
     let listed = &matches[..total.min(webpilot::settings::get().capture.max_elements)];
 
-    let mut human_lines: Vec<String> = listed.iter().map(|el| el.to_row()).collect();
+    let mut human_lines: Vec<String> = listed.iter().map(InteractiveElement::to_row).collect();
     let summary = if listed.len() < total {
         format!(
             "({total} matches, {} shown — narrow the filter)",
@@ -248,7 +227,11 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
     if let Some(act) = act {
         // Acting on the first of several would be a guess that nothing reports.
         if matches.len() > 1 {
-            let listed: Vec<String> = matches.iter().take(5).map(|el| el.to_row()).collect();
+            let listed: Vec<String> = matches
+                .iter()
+                .take(5)
+                .map(InteractiveElement::to_row)
+                .collect();
             return Err(invalid(format!(
                 "{} elements match the filter; narrow it or act on one by index: {}{}",
                 matches.len(),
@@ -292,6 +275,99 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
     })
 }
 
+/// How long the page is left to change before it is looked at again all the same: a
+/// field comes without any text.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+/// The page and what of it `filter` matches, looked for until something does: an earlier
+/// step, or the page itself, may still be bringing it.
+async fn look<T: Transport>(
+    transport: &mut T,
+    filter: &ElementFilter,
+    act: Option<&Act>,
+) -> Result<(DomSnapshot, Vec<InteractiveElement>)> {
+    let deadline = Instant::now() + webpilot::settings::timeouts().settle;
+    loop {
+        let capture = Command::Capture {
+            include: vec![CaptureField::Dom],
+            opts: CaptureOpts {
+                full_page: true,
+                rows: filter.row.is_some(),
+                ..CaptureOpts::default()
+            },
+            url: None,
+            accept_dialogs: false,
+            timeout_ms: None,
+        };
+        let snapshot = match transport.send(capture).await? {
+            ResponseData::Capture { dom: Some(s), .. } => s,
+            ResponseData::Capture { dom: None, .. } => {
+                return Err(WebPilotError::NoPage.into());
+            }
+            ResponseData::Error { error } => return Err(error.into()),
+            _ => anyhow::bail!("Unexpected response shape"),
+        };
+        let found: Vec<InteractiveElement> = snapshot
+            .elements
+            .iter()
+            .filter(|el| el.matches(filter) && act.is_none_or(|act| act.takes(el)))
+            .cloned()
+            .collect();
+        if !found.is_empty() {
+            return Ok((snapshot, found));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(WebPilotError::NoMatch {
+                filter: render_filter(filter, act),
+                hint: near_miss(&snapshot, filter, act),
+            }
+            .into());
+        }
+        let change = Command::Wait {
+            condition: WaitCondition::Change,
+            timeout_ms: left.min(LOOK_AGAIN).as_millis() as u64,
+            request_id: None,
+        };
+        match transport.send(change).await {
+            Ok(ResponseData::Error { error }) => return Err(error.into()),
+            Ok(ResponseData::Wait {
+                error: Some(error), ..
+            }) if !matches!(error, WebPilotError::Timeout { .. }) => return Err(error.into()),
+            Ok(_) => {}
+            Err(e) => match crate::into_webpilot_error(e) {
+                WebPilotError::Timeout { .. } => {}
+                e => return Err(e.into()),
+            },
+        }
+    }
+}
+
+/// What kept an element that fits otherwise from matching.
+fn near_miss(snapshot: &DomSnapshot, filter: &ElementFilter, act: Option<&Act>) -> Option<String> {
+    let anywhere = ElementFilter {
+        row: None,
+        ..filter.clone()
+    };
+    let close = |el: &&InteractiveElement| el.matches(&anywhere);
+    let close: Vec<_> = snapshot.elements.iter().filter(close).collect();
+    let in_row = |el: &&&InteractiveElement| el.matches(filter);
+    if act.is_some()
+        && close
+            .iter()
+            .filter(in_row)
+            .any(|el| el.spatial.behind_dialog)
+    {
+        return Some("One is behind the open dialog, which has to close first".into());
+    }
+    (filter.row.is_some() && !close.is_empty()).then(|| {
+        format!(
+            "{} match when the row is left out, none in a row that reads so",
+            close.len()
+        )
+    })
+}
+
 /// What was looked for, as the error names it when nothing matches.
 fn render_filter(filter: &ElementFilter, act: Option<&Act>) -> String {
     let kind = match act {
@@ -305,6 +381,7 @@ fn render_filter(filter: &ElementFilter, act: Option<&Act>) -> String {
         ("label", &filter.label),
         ("placeholder", &filter.placeholder),
         ("tag", &filter.tag),
+        ("row", &filter.row),
     ];
     let filters = named
         .into_iter()
@@ -345,6 +422,29 @@ mod tests {
         assert!(fill.takes(&el("input", Some("email"))) && fill.takes(&el("div", None)));
         assert!(!fill.takes(&el("button", None)) && !fill.takes(&el("input", Some("checkbox"))));
         assert!(!Act::Select(String::new()).takes(&el("input", Some("text"))));
+    }
+
+    #[test]
+    fn what_is_not_found_says_what_came_close() {
+        let elements = json!([
+            { "index": 1, "tag": "button", "text": "Refund", "row": "#1042 Refund" },
+            { "index": 2, "tag": "button", "text": "Close", "behind_dialog": true },
+        ]);
+        let snapshot = DomSnapshot {
+            elements: serde_json::from_value(elements).unwrap(),
+            ..DomSnapshot::default()
+        };
+        let hint = |text: &str, row: Option<&str>| {
+            let filter = ElementFilter {
+                text: Some(text.into()),
+                row: row.map(str::to_owned),
+                ..ElementFilter::default()
+            };
+            near_miss(&snapshot, &filter, Some(&Act::Click)).unwrap_or_default()
+        };
+        assert!(hint("Refund", Some("#1099")).contains("when the row is left out"));
+        assert!(hint("Close", None).contains("behind the open dialog"));
+        assert_eq!(hint("Cancel", None), "");
     }
 
     #[test]

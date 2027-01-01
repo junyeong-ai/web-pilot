@@ -73,6 +73,7 @@ impl LocalTransport {
                 full_page: opts.full_page,
                 bounds,
                 occlusion: opts.occlusion,
+                rows: opts.rows,
             };
             snapshot = Some(self.read_page(read).await?);
         }

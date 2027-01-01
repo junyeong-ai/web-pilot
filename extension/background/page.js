@@ -34,8 +34,8 @@ function onPage(origin, { x, y, w, h }) {
 
 // Number the controls of the page and read the text around them, in view or
 // everywhere.
-async function readPage(tabId, { full_page = false, bounds = false, occlusion = false } = {}) {
-  const { lines, frames, held } = await readFrames(tabId, { type: "readPage", full_page, bounds, occlusion });
+async function readPage(tabId, { full_page = false, bounds = false, occlusion = false, rows = false } = {}) {
+  const { lines, frames, held } = await readFrames(tabId, { type: "readPage", full_page, bounds, occlusion, rows });
   if (held.length > 0) await sendToContent(tabId, { type: "placeFrames", frames: held }, activeFrameId);
   const [{ page }] = frames;
   const inner = frames.slice(1);
