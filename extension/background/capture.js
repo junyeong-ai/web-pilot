@@ -205,6 +205,8 @@ async function captureTab(tabId, include, opts) {
         const r = await cdpSend(tid, "Page.captureScreenshot", params);
         return r.data;
       });
+      // The host saves the image, and has to know how many of its pixels one of the page is.
+      result.device_scale = (await sendToContent(tabId, { type: "viewport" }, 0)).scale;
     } catch (e) {
       // A screenshot that failed because the TAB CLOSED mid-command is tab-gone
       // truth, not a degradable capture error — reporting "success, no image" for

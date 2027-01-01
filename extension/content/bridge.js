@@ -1309,23 +1309,7 @@
       if (point) break;
     }
     if (!point) return err("InvalidArgument", inViewport ? unreachableClick(target, blocker) : "Click target is outside the viewport");
-    if (msg.watch) {
-      finishClick();
-      const effects = { event: null, navigates: false, frame_navigates: false, downloads: false };
-      effects.onClick = (event) => {
-        if (event.composedPath().includes(el)) effects.event = event;
-      };
-      effects.onNavigate = (event) => {
-        if (typeof event.downloadRequest === "string") effects.downloads = true;
-        else if (event.destination && !event.destination.sameDocument && ["http:", "https:", "file:"].includes(new URL(event.destination.url).protocol)) {
-          if (window === window.top) effects.navigates = true;
-          else effects.frame_navigates = true;
-        }
-      };
-      window.addEventListener("click", effects.onClick, true);
-      window.navigation?.addEventListener("navigate", effects.onNavigate);
-      state.pointerEffects = effects;
-    }
+    if (msg.watch) watchClick(el);
     const dest = navTarget(el, true);
     return {
       success: true,
@@ -1338,31 +1322,68 @@
     };
   }
 
+  // Record what the next click does, for `finishClick`: one that passes through `el`,
+  // or without it, as at a point of the page, whichever comes.
+  function watchClick(el = null) {
+    finishClick();
+    const effects = { event: null, dest: NO_NAV, navigates: false, frame_navigates: false, downloads: false };
+    effects.onClick = (event) => {
+      const path = event.composedPath();
+      if (el && !path.includes(el)) return;
+      effects.event = event;
+      if (!el && path[0] instanceof Element) effects.dest = navTarget(path[0], true);
+    };
+    effects.onNavigate = (event) => {
+      if (typeof event.downloadRequest === "string") effects.downloads = true;
+      else if (event.destination && !event.destination.sameDocument && ["http:", "https:", "file:"].includes(new URL(event.destination.url).protocol)) {
+        if (window === window.top) effects.navigates = true;
+        else effects.frame_navigates = true;
+      }
+    };
+    window.addEventListener("click", effects.onClick, true);
+    window.navigation?.addEventListener("navigate", effects.onNavigate);
+    state.pointerEffects = effects;
+  }
+
   function finishClick() {
     const effects = state.pointerEffects;
     if (!effects) return {};
     if (effects.result) return effects.result;
     window.removeEventListener("click", effects.onClick, true);
     window.navigation?.removeEventListener("navigate", effects.onNavigate);
+    const { event, navigates, frame_navigates, downloads } = effects;
+    const click_cancelled = event?.defaultPrevented === true;
+    const { target, name } = click_cancelled ? NO_NAV : effects.dest;
     effects.result = {
-      click_cancelled: effects.event?.defaultPrevented === true,
-      navigates: effects.navigates,
-      frame_navigates: effects.frame_navigates,
-      downloads: effects.downloads,
+      click_cancelled,
+      navigates: navigates || clickNavigates(target),
+      frame_navigates: frame_navigates || frameNavigates(target),
+      opens_context: target === NEW_CONTEXT,
+      target_name: name,
+      downloads,
     };
     return effects.result;
   }
 
+  // Whether typing without naming an element has somewhere to go. With nothing focused,
+  // each letter would be a shortcut of the page.
+  function focusTakesText() {
+    const active = document.activeElement;
+    return active && active !== document.body && active !== document.documentElement
+      ? { success: true }
+      : err("InvalidArgument", "Nothing on the page has the focus: click where the text goes first, or name an element");
+  }
+
   // `type`'s first half: resolve and vet the target, then ready it for the text
   // (`readyForText`). The transport sends the returned `insert` as native input.
-  function prepareType(action) {
-    const r = resolveTarget(action);
-    if (r.error) return r.error;
-    if (!isTextEditable(r.target)) {
+  function prepareType({ index, text, clear }) {
+    const { el, error } = resolveIndex(index);
+    if (error) return error;
+    if (!isTextEditable(el)) {
       return err(
         "InvalidArgument",
-        `Cannot type into <${r.target.tagName.toLowerCase()}${
-          r.target.tagName === "INPUT" ? ` type=${r.target.type}` : ""
+        `Cannot type into <${el.tagName.toLowerCase()}${
+          el.tagName === "INPUT" ? ` type=${el.type}` : ""
         }>: not a text field — use action click for buttons/links, action select for dropdowns`,
       );
     }
@@ -1370,19 +1391,19 @@
     // the page then never submits a disabled value, and resets or ignores a
     // read-only one. Reject loudly rather than report a success the page won't
     // honor.
-    if (isDisabled(r.target)) {
+    if (isDisabled(el)) {
       return err(
         "InvalidArgument",
         "Cannot type into a disabled field — its value is never submitted",
       );
     }
-    if (r.target.readOnly) {
+    if (el.readOnly) {
       return err(
         "InvalidArgument",
         "Cannot type into a read-only field — the page rejects edits to it",
       );
     }
-    const ready = readyForText(r.target, action.text, action.clear);
+    const ready = readyForText(el, text, clear);
     if (ready.success === false) return ready;
     return { success: true, ...ready };
   }
@@ -1545,6 +1566,51 @@
     return el;
   }
 
+  // Scroll the nearest thing around `el` that has room that way, or the page. Without
+  // `el` the page comes first, and then what lies in the middle of it: an application
+  // keeps the page itself still and scrolls a pane.
+  function scrollFrom(el, direction, amount) {
+    const [left, top] = { up: [0, -amount], down: [0, amount], left: [-amount, 0], right: [amount, 0] }[direction];
+    const overflow = (box) => getComputedStyle(box)[top ? "overflowY" : "overflowX"];
+    const moves = (box) => {
+      const { scrollLeft, scrollTop } = box;
+      // Instant, or a page with smooth scrolling would be captured on the way.
+      box.scrollBy({ left, top, behavior: "instant" });
+      return box.scrollLeft !== scrollLeft || box.scrollTop !== scrollTop;
+    };
+    const root = document.documentElement;
+    const page = document.scrollingElement ?? root;
+    // The viewport takes the overflow of the root, or of the body while the root has none
+    // of its own. A page that hides it does not scroll for its user either.
+    const own = overflow(root);
+    const locked = /hidden|clip/.test(own === "visible" && document.body ? overflow(document.body) : own);
+    const pageMoves = () => !locked && moves(page);
+    if (!el && pageMoves()) return;
+    for (let box = el ?? deepElementFromPoint(innerWidth / 2, innerHeight / 2); box && box !== page; box = flatTreeParent(box)) {
+      if (/auto|scroll/.test(overflow(box)) && moves(box)) return;
+    }
+    if (el) pageMoves();
+  }
+
+  // Resolve once what a wheel event set in motion has stopped.
+  function scrollSettled() {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(quiet);
+        clearTimeout(limit);
+        window.removeEventListener("scroll", onScroll, true);
+        resolve({ success: true });
+      };
+      const onScroll = () => {
+        clearTimeout(quiet);
+        quiet = setTimeout(done, 120);
+      };
+      let quiet = setTimeout(done, 120);
+      const limit = setTimeout(done, 1500);
+      window.addEventListener("scroll", onScroll, true);
+    });
+  }
+
   function executeAction(action) {
     try {
       switch (action.kind) {
@@ -1559,13 +1625,9 @@
           if (action.amount === 0) {
             return err("InvalidArgument", "scroll amount must be at least 1 pixel");
           }
-          const amt = action.amount ?? 600;
-          const dy = action.direction === "up" ? -amt : amt;
-          // `behavior: "instant"` (not the bare positional form, which inherits the
-          // page's `scroll-behavior: smooth`): a CSS-animated scroll returns before
-          // it finishes, so the auto-capture would report a mid-animation scroll_y
-          // that doesn't match where the page lands. `scroll_to` already forces it.
-          window.scrollBy({ top: dy, left: 0, behavior: "instant" });
+          const r = action.over == null ? {} : resolveIndex(action.over);
+          if (r.error) return r.error;
+          scrollFrom(r.el ?? null, action.direction, action.amount ?? 600);
           return { success: true };
         }
 
@@ -2017,48 +2079,28 @@
       : { error: err("InvalidArgument", `There are ${inputs.length} file inputs here, not one: capture, and name the one you mean by its number`) };
   }
 
-  // ── Element coords (drag) ────────────────────────────────────────────────
+  // ── Where a pointer goes ─────────────────────────────────────────────────
 
-  function getElementCoords(msg) {
-    const src = resolveIndex(msg.source);
-    if (src.error) return src.error;
-    const tgt = resolveIndex(msg.target);
-    if (tgt.error) return tgt.error;
-    // Bring BOTH endpoints into view — scrolling only the source would leave a
-    // far-down or differently-scrolled target off-screen, and the CDP release
-    // would then land in empty space while the command still "succeeded".
-    // Scroll the target last (it's where the drop must register), then read
-    // both rects in the final scroll position.
-    src.el.scrollIntoView({ block: "center", behavior: "instant" });
-    tgt.el.scrollIntoView({ block: "center", behavior: "instant" });
-    const sr = src.el.getBoundingClientRect();
-    const tr = tgt.el.getBoundingClientRect();
-    const sx = sr.left + sr.width / 2;
-    const sy = sr.top + sr.height / 2;
-    const tx = tr.left + tr.width / 2;
-    const ty = tr.top + tr.height / 2;
-    // If the two centres can't share the viewport (different scroll containers,
-    // or too far apart for one gesture), a coordinate drag would miss. Fail
-    // loud instead of reporting a success that did nothing.
-    // Half-open bounds: the viewport spans pixels [0, innerWidth) × [0,
-    // innerHeight), so a centre exactly on `innerWidth`/`innerHeight` (an element
-    // straddling the right/bottom edge) is OUTSIDE the hit-test region — CDP would
-    // dispatch the drag onto nothing. Reject it here rather than miss silently.
-    const inView = (x, y) => x >= 0 && y >= 0 && x < innerWidth && y < innerHeight;
-    if (!inView(sx, sy) || !inView(tx, ty)) {
-      return err(
-        "InvalidArgument",
-        "drag source and target can't share the viewport — they are in different scroll containers or too far apart to drag in one gesture",
-      );
+  // The centre of element `index`, which has to be in this frame's viewport: an event
+  // sent outside it lands on nothing and reports no failure.
+  function elementPoint({ index, reveal }) {
+    const { el, error } = resolveIndex(index);
+    if (error) return error;
+    if (reveal) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const rect = el.getBoundingClientRect();
+    const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    const { width, height } = viewportSize();
+    if (point.x < 0 || point.y < 0 || point.x >= width || point.y >= height) {
+      return err("InvalidArgument", `Element [${index}] is not in view`);
     }
-    return { source: { x: sx, y: sy }, target: { x: tx, y: ty }, viewport: viewportSize() };
+    return { success: true, point, viewport: viewportSize() };
   }
 
   // ── Dispatcher ───────────────────────────────────────────────────────────
 
   function handle(msg) {
     if (msg.snapshot_id != null && msg.snapshot_id !== state.snapshotId) {
-      return staleSnapshot(msg.action?.index ?? msg.index ?? msg.source ?? 0);
+      return staleSnapshot(msg.index ?? msg.action?.index ?? msg.action?.over ?? 0);
     }
     switch (msg.type) {
       case "readPage":
@@ -2086,7 +2128,9 @@
       case "executeAction":
         return executeAction(msg.action);
       case "prepareType":
-        return prepareType(msg.action);
+        return prepareType(msg);
+      case "focusTakesText":
+        return focusTakesText();
       case "cancelWait":
         state.waits.get(msg.request_id)?.();
         return { success: true };
@@ -2189,8 +2233,15 @@
         return revealElement(msg);
       case "restoreScroll":
         return restoreScroll();
-      case "getElementCoords":
-        return getElementCoords(msg);
+      case "elementPoint":
+        return elementPoint(msg);
+      case "viewport":
+        return { ...viewportSize(), scale: devicePixelRatio };
+      case "watchClick":
+        watchClick();
+        return { success: true };
+      case "scrollSettled":
+        return scrollSettled();
       case "ping":
         return { ok: true, url: location.href, title: document.title };
       default:

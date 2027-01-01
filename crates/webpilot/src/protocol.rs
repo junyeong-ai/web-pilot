@@ -246,7 +246,7 @@ impl Command {
             ..
         } = self
         {
-            action.validate_snapshot(snapshot_id.as_deref())?;
+            action.validate(snapshot_id.as_deref())?;
         }
         Ok(())
     }
@@ -410,11 +410,8 @@ pub enum ResponseData {
         tab_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         screenshot_path: Option<String>,
-        /// Saved image's pixel dimensions, and the downscale ratio applied
-        /// when the capture exceeded the long-edge cap (`scale` present only
-        /// then). Pixel coordinates measured on the saved image map back to
-        /// page pixels via `coord / scale` — withholding the scale would make
-        /// any coordinate math on a downscaled full-page shot silently wrong.
+        /// The size of the saved image, and its pixels per CSS pixel of the page when
+        /// that is not one: a position in the image divided by it is a point of the page.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         screenshot_width: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2,7 +2,7 @@
 //! and deserialize without loss. These tests guard the CLI parser, the IPC
 //! envelope, and the bridge.js error contract from drifting apart.
 
-use webpilot::action::{Action, Modifiers, ScrollDir};
+use webpilot::action::{Action, Modifiers, ScrollDir, Target, TextTarget};
 use webpilot::capture::{CaptureField, CaptureOpts};
 use webpilot::error::{WebPilotError, WireError};
 use webpilot::protocol::{Command, DomProperty, FrameSelector, Request, Response, ResponseData};
@@ -20,14 +20,20 @@ where
 #[test]
 fn action_click_round_trips() {
     let a = Action::Click {
-        index: 7,
+        target: Target::Element(7),
         modifiers: Default::default(),
     };
     let v = serde_json::to_value(&a).unwrap();
     assert_eq!(v["kind"], "click");
-    assert_eq!(v["index"], 7);
+    assert_eq!(v["target"], 7);
     let back: Action = serde_json::from_value(v).unwrap();
-    assert!(matches!(back, Action::Click { index: 7, .. }));
+    assert!(matches!(
+        back,
+        Action::Click {
+            target: Target::Element(7),
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -35,6 +41,7 @@ fn action_scroll_uses_typed_direction() {
     let a = Action::Scroll {
         direction: ScrollDir::Up,
         amount: 400,
+        over: None,
     };
     let v = serde_json::to_value(&a).unwrap();
     assert_eq!(v["kind"], "scroll");
@@ -152,7 +159,7 @@ fn command_policy_key_gates_by_effect() {
         Command::Action {
             snapshot_id: None,
             action: Action::Click {
-                index: 1,
+                target: Target::Element(1),
                 modifiers: Default::default()
             },
             capture: false,
@@ -316,19 +323,19 @@ fn command_policy_key_gates_by_effect() {
 /// Security invariant the NM host's policy enforcement depends on: a gated
 /// command with a type-mismatched field must FAIL to deserialize into `Command`.
 /// The host rejects anything it cannot parse, so this is what stops a
-/// `{"index": "1"}` (string) payload — which the loose JS bridge would coerce
-/// and execute — from slipping past a deny rule. If `Action.index` ever gained
+/// `{"target": "1"}` (string) payload — which the loose JS bridge would coerce
+/// and execute — from slipping past a deny rule. If a target ever gained
 /// string coercion, this test fails and flags the reopened bypass.
 #[test]
 fn type_mismatched_gated_command_is_rejected_by_deserialization() {
     // Well-formed: parses, and is a gated click.
-    let ok = serde_json::json!({"type": "Action", "action": {"kind": "click", "index": 1}});
+    let ok = serde_json::json!({"type": "Action", "action": {"kind": "click", "target": 1}});
     let parsed: Command = serde_json::from_value(ok).expect("valid click parses");
     assert!(parsed.policy_key().is_some());
 
     // Index as a string: Rust `u32` rejects it, so the host rejects the payload
     // instead of forwarding it unenforced.
-    let bad = serde_json::json!({"type": "Action", "action": {"kind": "click", "index": "1"}});
+    let bad = serde_json::json!({"type": "Action", "action": {"kind": "click", "target": "1"}});
     assert!(
         serde_json::from_value::<Command>(bad).is_err(),
         "string index must not deserialize — else it bypasses policy host-side"
@@ -362,7 +369,7 @@ fn every_command_round_trips_with_a_stable_wire_shape_and_gate() {
         Command::Action {
             snapshot_id: None,
             action: Action::Click {
-                index: 1,
+                target: Target::Element(1),
                 modifiers: Modifiers::default(),
             },
             capture: false,
@@ -584,7 +591,7 @@ fn action_kind_matches_action_wire_tag() {
     let cases: Vec<(Action, ActionKind, &str)> = vec![
         (
             Action::Click {
-                index: 1,
+                target: Target::Element(1),
                 modifiers: Default::default(),
             },
             ActionKind::Click,
@@ -592,7 +599,7 @@ fn action_kind_matches_action_wire_tag() {
         ),
         (
             Action::Type {
-                index: 1,
+                target: TextTarget::Element(1),
                 text: "x".into(),
                 clear: false,
             },
@@ -616,6 +623,7 @@ fn action_kind_matches_action_wire_tag() {
             Action::Scroll {
                 direction: webpilot::ScrollDir::Down,
                 amount: 100,
+                over: None,
             },
             ActionKind::Scroll,
             "scroll",
@@ -628,7 +636,13 @@ fn action_kind_matches_action_wire_tag() {
         (Action::Back, ActionKind::Back, "back"),
         (Action::Forward, ActionKind::Forward, "forward"),
         (Action::Reload, ActionKind::Reload, "reload"),
-        (Action::Hover { index: 1 }, ActionKind::Hover, "hover"),
+        (
+            Action::Hover {
+                target: Target::Element(1),
+            },
+            ActionKind::Hover,
+            "hover",
+        ),
         (Action::Focus { index: 1 }, ActionKind::Focus, "focus"),
         (
             Action::Select {
@@ -648,8 +662,8 @@ fn action_kind_matches_action_wire_tag() {
         ),
         (
             Action::Drag {
-                source: 1,
-                target: 2,
+                source: Target::Element(1),
+                target: Target::Element(2),
                 steps: 5,
             },
             ActionKind::Drag,

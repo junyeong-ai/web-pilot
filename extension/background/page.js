@@ -69,19 +69,24 @@ async function textHolds(tabId, { until, value, gone }) {
   return text.includes(normal(value)) !== !!gone;
 }
 
-// Tell the page that an action begins, and act in the frame that holds control `index`
+// Tell the page that an action begins, and act in the frame that holds element `index`
 // of the snapshot until `leaveFrame`.
 async function beginAction(tabId, index, snapshot_id) {
-  const message = { type: "beginAction", index, snapshot_id };
   if (index == null) {
     // A key goes to whatever has the focus, also where no bridge runs.
-    await sendToContentOnce(tabId, message, activeFrameId).catch(() => {});
+    await sendToContentOnce(tabId, { type: "beginAction" }, activeFrameId).catch(() => {});
     return;
   }
+  enterFrame(await frameHolding(tabId, index, snapshot_id));
+}
+
+// The frame that holds element `index` of the snapshot taken in the frame commands
+// act in.
+async function frameHolding(tabId, index, snapshot_id) {
   await ensureBridge(tabId, activeFrameId);
-  const answer = await sendToContent(tabId, message, activeFrameId);
+  const answer = await sendToContent(tabId, { type: "beginAction", index, snapshot_id }, activeFrameId);
   if (answer.success === false) throw thrown(answer.error);
-  if (answer.frame != null) enterFrame(answer.frame);
+  return answer.frame ?? activeFrameId;
 }
 
 // Put `request` to the frame commands act in and, where an iframe stands in its
@@ -163,4 +168,4 @@ async function framePositions(tabId, holder, view) {
   }
 }
 
-export { beginAction, readPage, readText, textHolds };
+export { beginAction, frameHolding, readPage, readText, textHolds };

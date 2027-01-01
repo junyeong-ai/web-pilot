@@ -50,7 +50,7 @@ pub async fn run_cli() -> Result<()> {
 
     let mode = output::output_mode(cli.json);
     if let Cmd::Action(args) = &cli.command {
-        args.action.validate_snapshot(args.snapshot_id.as_deref())?;
+        args.action.validate(args.snapshot_id.as_deref())?;
     }
 
     if cli.browser && cli.context.is_some() {

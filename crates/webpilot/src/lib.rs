@@ -12,7 +12,7 @@ pub mod types;
 pub mod url_glob;
 pub mod wait;
 
-pub use action::{Action, ActionKind, ElementIndex, Modifiers, ScrollDir};
+pub use action::{Action, ActionKind, ElementIndex, Modifiers, ScrollDir, Target, TextTarget};
 pub use capture::{CaptureField, CaptureOpts};
 pub use error::{WebPilotError, WireError};
 pub use wait::WaitCondition;

@@ -1,7 +1,7 @@
 // Page-mutating actions: dispatch, native key/hover/drag/upload, popup and
 // navigation detection. Mirrors transport/local/action.rs.
 
-import { err, exceptionErr, noPageErr, otherErr } from "./errors.js";
+import { err, exceptionErr, noPageErr, otherErr, thrown } from "./errors.js";
 import { PROBE_MS, acceptDialogs, activeFrameId, inNamedTab, leaveFrame, pinTab, recordOpenedTab, resolveActiveTab, setActiveFrameId, sleep, navigationTimeoutMs, viewedTab } from "./session.js";
 import { cdpSend, cdpSendEffect, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, installDialogHandler, sendToContent } from "./content.js";
@@ -9,7 +9,7 @@ import { inject, tabFrames } from "./inject.js";
 import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl, waitActiveFrameSettled, waitHistoryTraversed, waitNavigationSettled, watchMainFrameCommit } from "./navigation.js";
 import { whileDrawing } from "./rendering.js";
 import { framePlacement, nodeAt, resolveFrameWorld } from "./query.js";
-import { beginAction, readPage } from "./page.js";
+import { beginAction, frameHolding, readPage } from "./page.js";
 import { rearmMonitors, takeDialogs } from "./state.js";
 
 // ── Action ─────────────────────────────────────────────────────────────────
@@ -51,7 +51,9 @@ async function runAction(command, tab) {
 
   if (!["navigate", "back", "forward", "reload"].includes(action.kind)) {
     try {
-      await beginAction(tab.id, action.index ?? action.source, command.snapshot_id);
+      // A drag between two elements may cross frames, so it enters neither's.
+      const elements = [action.index, action.source, action.target, action.over].filter(Number.isInteger);
+      await beginAction(tab.id, elements.length === 1 ? elements[0] : null, command.snapshot_id);
     } catch (e) {
       return { type: "Action", success: false, error: exceptionErr(e), tab_id: String(tab.id) };
     }
@@ -183,7 +185,9 @@ async function runAction(command, tab) {
       break;
 
     default:
-      result = await dispatchActionToPage(tab, action, command.snapshot_id);
+      result = action.kind === "scroll" && isPoint(action.over)
+        ? await handleWheel(tab.id, action)
+        : await dispatchActionToPage(tab, action, command.snapshot_id);
   }
 
   // Report the dialogs the action's page answered, and put the tab back on the
@@ -277,8 +281,8 @@ function printableKeyText(key) {
   return null;
 }
 
-// Dispatch a key as a native CDP input event through the tab's debugger.
-async function dispatchKeyPress(tabId, action) {
+// Dispatch a key as a native CDP input event through the tab's debugger, `tid`.
+async function pressKey(tid, action, operation = "key_press") {
   const descriptor = keyDescriptor(action.key);
   if (descriptor === null) {
     // Return the wrapped Action shape (`{success:false, error}`) the caller
@@ -294,104 +298,158 @@ async function dispatchKeyPress(tabId, action) {
       ),
     };
   }
-  return withCdp(tabId, async (tid) => {
-    const m = action.modifiers || {};
-    const modifiers = (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0) | (m.shift ? 8 : 0);
-    const { code, vk } = descriptor;
-    // A shifted ASCII letter is its uppercase form on every Latin layout, so
-    // honor it: Shift+a delivers "A" — both the inserted `text` and the event
-    // `key` — not "a" with only the shiftKey flag (which leaves a field
-    // lowercase and an `e.key === "A"` listener unmatched). Shifted
-    // digits/punctuation are layout-specific (US `1`→`!`, others differ), so
-    // those are left unchanged rather than assume a keyboard layout.
-    const shiftLetter = (s) => (m.shift && /^[a-zA-Z]$/.test(s) ? s.toUpperCase() : s);
-    const rawText = !m.ctrl && !m.alt && !m.meta ? printableKeyText(action.key) : null;
-    const text = rawText != null ? shiftLetter(rawText) : null;
-    // `nativeVirtualKeyCode` is omitted on purpose: it is platform-native
-    // (macOS != Windows), and sending the Windows code on macOS mis-maps the
-    // key to an unrelated browser accelerator. `windowsVirtualKeyCode` + key +
-    // code is the portable set Chrome resolves from everywhere.
-    // The bitmask alone does not PRESS the modifier: Chromium's built-in
-    // editing commands (Ctrl+A select-all, Shift+Arrow selection) key off real
-    // modifier key events, so a chord is bracketed like a physical keyboard —
-    // each held modifier goes down (rawKeyDown, accumulating the mask) before
-    // the main key and comes up in reverse after it (headless parity;
-    // empirically verified there). Bits mirror the mask: Alt=1 Ctrl=2 Meta=4
-    // Shift=8.
-    const held = [
-      m.ctrl && ["Control", "ControlLeft", 17, 2],
-      m.alt && ["Alt", "AltLeft", 18, 1],
-      m.shift && ["Shift", "ShiftLeft", 16, 8],
-      m.meta && ["Meta", "MetaLeft", 91, 4],
-    ].filter(Boolean);
-    // A modifier that went down MUST come back up even when a later send
-    // throws on a still-live connection (a transient failure): a latched
-    // Control would turn every subsequent click into a ctrl-click. `pressed`
-    // records what actually went down; the finally releases it in reverse
-    // before any error propagates. One failed release still tries the rest
-    // (maximal cleanup), and the first release error surfaces when the chord
-    // itself succeeded — a stuck key must never be silent. Headless parity.
-    const pressed = [];
-    let chordErr = null;
+  const m = action.modifiers || {};
+  const modifiers = modifierMask(m);
+  const { code, vk } = descriptor;
+  // A shifted ASCII letter is its uppercase form on every Latin layout, so
+  // honor it: Shift+a delivers "A" — both the inserted `text` and the event
+  // `key` — not "a" with only the shiftKey flag (which leaves a field
+  // lowercase and an `e.key === "A"` listener unmatched). Shifted
+  // digits/punctuation are layout-specific (US `1`→`!`, others differ), so
+  // those are left unchanged rather than assume a keyboard layout.
+  const shiftLetter = (s) => (m.shift && /^[a-zA-Z]$/.test(s) ? s.toUpperCase() : s);
+  const rawText = !m.ctrl && !m.alt && !m.meta ? printableKeyText(action.key) : null;
+  const text = rawText != null ? shiftLetter(rawText) : null;
+  // `nativeVirtualKeyCode` is omitted on purpose: it is platform-native
+  // (macOS != Windows), and sending the Windows code on macOS mis-maps the
+  // key to an unrelated browser accelerator. `windowsVirtualKeyCode` + key +
+  // code is the portable set Chrome resolves from everywhere.
+  // The bitmask alone does not PRESS the modifier: Chromium's built-in
+  // editing commands (Ctrl+A select-all, Shift+Arrow selection) key off real
+  // modifier key events, so a chord is bracketed like a physical keyboard —
+  // each held modifier goes down (rawKeyDown, accumulating the mask) before
+  // the main key and comes up in reverse after it (headless parity;
+  // empirically verified there). Bits mirror the mask: Alt=1 Ctrl=2 Meta=4
+  // Shift=8.
+  const held = [
+    m.ctrl && ["Control", "ControlLeft", 17, 2],
+    m.alt && ["Alt", "AltLeft", 18, 1],
+    m.shift && ["Shift", "ShiftLeft", 16, 8],
+    m.meta && ["Meta", "MetaLeft", 91, 4],
+  ].filter(Boolean);
+  // A modifier that went down MUST come back up even when a later send
+  // throws on a still-live connection (a transient failure): a latched
+  // Control would turn every subsequent click into a ctrl-click. `pressed`
+  // records what actually went down; the finally releases it in reverse
+  // before any error propagates. One failed release still tries the rest
+  // (maximal cleanup), and the first release error surfaces when the chord
+  // itself succeeded — a stuck key must never be silent. Headless parity.
+  const pressed = [];
+  let chordErr = null;
+  try {
+    let acc = 0;
+    for (const m of held) {
+      acc |= m[3];
+      pressed.push(m);
+      await cdpSendEffect(tid, "Input.dispatchKeyEvent", {
+        type: "rawKeyDown", modifiers: acc, key: m[0], code: m[1], windowsVirtualKeyCode: m[2],
+      }, operation);
+    }
+    // The spacebar's canonical DOM `key` is " ", not the "Space" token a caller
+    // may spell it as — Chrome rejects "Space" as a `key` value (it lands as an
+    // empty e.key), so an `e.key === " "` listener would miss the Space
+    // spelling. Normalize to the character it produces (headless parity).
+    const keyName = action.key === "Space" ? " " : action.key;
+    const base = { modifiers, key: shiftLetter(keyName), code, windowsVirtualKeyCode: vk };
+    let keyError = null;
     try {
-      let acc = 0;
-      for (const m of held) {
-        acc |= m[3];
-        pressed.push(m);
-        await cdpSendEffect(tid, "Input.dispatchKeyEvent", {
-          type: "rawKeyDown", modifiers: acc, key: m[0], code: m[1], windowsVirtualKeyCode: m[2],
-        }, "key_press");
-      }
-      // The spacebar's canonical DOM `key` is " ", not the "Space" token a caller
-      // may spell it as — Chrome rejects "Space" as a `key` value (it lands as an
-      // empty e.key), so an `e.key === " "` listener would miss the Space
-      // spelling. Normalize to the character it produces (headless parity).
-      const keyName = action.key === "Space" ? " " : action.key;
-      const base = { modifiers, key: shiftLetter(keyName), code, windowsVirtualKeyCode: vk };
-      let keyError = null;
-      try {
-        await cdpSendEffect(tid, "Input.dispatchKeyEvent", text != null
-          ? { ...base, type: "keyDown", text }
-          : { ...base, type: "keyDown" }, "key_press");
-      } catch (e) {
-        keyError = e;
-      }
-      try {
-        await cdpSendEffect(tid, "Input.dispatchKeyEvent", { ...base, type: "keyUp" }, "key_press");
-      } catch (e) {
-        keyError ??= e;
-      }
-      if (keyError) throw keyError;
+      await cdpSendEffect(tid, "Input.dispatchKeyEvent", text != null
+        ? { ...base, type: "keyDown", text }
+        : { ...base, type: "keyDown" }, operation);
     } catch (e) {
-      chordErr = e;
+      keyError = e;
     }
-    let racc = pressed.reduce((mask, [, , , bit]) => mask | bit, 0);
-    let releaseErr = null;
-    for (const [mkey, mcode, mvk, bit] of [...pressed].reverse()) {
-      racc &= ~bit;
-      try {
-        await cdpSendEffect(tid, "Input.dispatchKeyEvent", {
-          type: "keyUp", modifiers: racc, key: mkey, code: mcode, windowsVirtualKeyCode: mvk,
-        }, "key_press");
-      } catch (e) {
-        releaseErr = releaseErr ?? e;
-      }
+    try {
+      await cdpSendEffect(tid, "Input.dispatchKeyEvent", { ...base, type: "keyUp" }, operation);
+    } catch (e) {
+      keyError ??= e;
     }
-    // The chord's own error wins; else a release failure must surface rather
-    // than report a stuck key as success.
-    if (chordErr) throw chordErr;
-    if (releaseErr) throw releaseErr;
-    // Enter can submit a form, and that navigation is QUEUED — its commit may
-    // land after this response, so hint `navigates` for Enter (the only native
-    // key that loads a document) so `settledActionUrl` waits the PROBE for it
-    // instead of declaring "nothing navigated" and capturing the pre-submit page.
-    return { success: true, navigates: action.key === "Enter" };
+    if (keyError) throw keyError;
+  } catch (e) {
+    chordErr = e;
+  }
+  let racc = pressed.reduce((mask, [, , , bit]) => mask | bit, 0);
+  let releaseErr = null;
+  for (const [mkey, mcode, mvk, bit] of [...pressed].reverse()) {
+    racc &= ~bit;
+    try {
+      await cdpSendEffect(tid, "Input.dispatchKeyEvent", {
+        type: "keyUp", modifiers: racc, key: mkey, code: mcode, windowsVirtualKeyCode: mvk,
+      }, operation);
+    } catch (e) {
+      releaseErr = releaseErr ?? e;
+    }
+  }
+  // The chord's own error wins; else a release failure must surface rather
+  // than report a stuck key as success.
+  if (chordErr) throw chordErr;
+  if (releaseErr) throw releaseErr;
+  // Enter can submit a form, and that navigation is QUEUED — its commit may
+  // land after this response, so hint `navigates` for Enter (the only native
+  // key that loads a document) so `settledActionUrl` waits the PROBE for it
+  // instead of declaring "nothing navigated" and capturing the pre-submit page.
+  return { success: true, navigates: action.key === "Enter" };
+}
+
+// CDP modifier bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8).
+function modifierMask(m = {}) {
+  return (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0) | (m.shift ? 8 : 0);
+}
+
+const isPoint = (target) => target != null && !Number.isInteger(target);
+
+// The point of the page's viewport that a pointer goes to for `target`, an element or
+// a point already; an element is scrolled into view first when `reveal` says so.
+async function pagePoint(tid, tabId, target, { snapshot_id, reveal = false } = {}) {
+  let point = target;
+  if (!isPoint(target)) {
+    const frame = await frameHolding(tabId, target, snapshot_id);
+    const answer = await sendToContent(tabId, { type: "elementPoint", index: target, snapshot_id, reveal }, frame);
+    if (answer.success === false) throw thrown(answer.error);
+    point = (await framePlacement(tid, tabId, frame)).onPage(answer.point, answer.viewport);
+  }
+  const { width, height } = await sendToContent(tabId, { type: "viewport" }, 0);
+  const { x, y } = point;
+  if (x >= 0 && y >= 0 && x < width && y < height) return { x, y };
+  throw thrown(err("InvalidArgument", `(${x}, ${y}) is outside the ${width}x${height} viewport of the page`));
+}
+
+// Press and release the button at a point of the page. The release goes out also when
+// the press failed: a button left down would turn every later move into a drag.
+async function press(tid, { x, y }, modifiers) {
+  const params = { x, y, button: "left", clickCount: 1, modifiers };
+  let error = null;
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    try {
+      await cdpSend(tid, "Input.dispatchMouseEvent", { ...params, type });
+    } catch (e) {
+      error ??= e;
+    }
+  }
+  return error && err("OutcomeUnknown", "Click outcome is unknown; observe before retrying", { operation: "click", reason: String(error) });
+}
+
+// Click whatever the page has at a point. It names no element, so nothing says whether
+// the page still has there what the agent saw.
+async function clickPoint(tabId, action) {
+  return withCdp(tabId, async (tid) => {
+    const point = await pagePoint(tid, tabId, action.target);
+    const modifiers = modifierMask(action.modifiers);
+    try {
+      await sendToContent(tabId, { type: "watchClick" }, 0);
+      await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", ...point, modifiers });
+      const error = await press(tid, point, modifiers);
+      if (error) return { success: false, error };
+      const effects = await sendToContent(tabId, { type: "finishClick" }, 0).catch(() => null);
+      return { success: true, ...effects };
+    } finally {
+      await sendToContent(tabId, { type: "clearPointer" }, 0, 3000).catch(() => {});
+    }
   });
 }
 
-async function dispatchClick(tabId, action, snapshot_id) {
-  await ensureBridge(tabId, activeFrameId);
-  const prepare = (watch = false) => sendToContent(tabId, { type: "prepareClick", index: action.index, snapshot_id, watch }, activeFrameId);
+async function clickElement(tabId, action, snapshot_id) {
+  const prepare = (watch = false) => sendToContent(tabId, { type: "prepareClick", index: action.target, snapshot_id, watch }, activeFrameId);
   const samePoint = (a, b) => a.x === b.x && a.y === b.y;
   const moved = { success: false, error: err("InvalidArgument", "Click target moved while the pointer went to it; capture again") };
   try {
@@ -414,9 +472,7 @@ async function dispatchClick(tabId, action, snapshot_id) {
       const placement = await framePlacement(tid, tabId);
       const { x, y } = placement.inSession(prep.point, prep.viewport);
       const page = placement.onPage(prep.point, prep.viewport);
-      const m = action.modifiers || {};
-      const modifiers = (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0) | (m.shift ? 8 : 0);
-      const params = { ...page, button: "left", clickCount: 1, modifiers };
+      const modifiers = modifierMask(action.modifiers);
       await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", ...page, modifiers });
       // Arriving can itself move the target or cover it (a `:hover` rule, a menu
       // that opens), so the point is read again before the press.
@@ -434,18 +490,8 @@ async function dispatchClick(tabId, action, snapshot_id) {
         outerY += boundary.y;
         if ((await nodeAt(tid, boundary.sessionId, outerX, outerY)).backendNodeId !== boundary.owner) return covered;
       }
-      let pressError = null;
-      try {
-        await cdpSend(tid, "Input.dispatchMouseEvent", { ...params, type: "mousePressed" });
-      } catch (e) {
-        pressError = e;
-      }
-      try {
-        await cdpSend(tid, "Input.dispatchMouseEvent", { ...params, type: "mouseReleased" });
-      } catch (e) {
-        pressError ??= e;
-      }
-      if (pressError) return { success: false, error: err("OutcomeUnknown", "Click outcome is unknown; observe before retrying", { operation: "click", reason: String(pressError) }) };
+      const error = await press(tid, page, modifiers);
+      if (error) return { success: false, error };
       const effects = await sendToContent(tabId, { type:"finishClick" }, activeFrameId).catch(() => null);
       if (effects) {
         for (const key of ["navigates", "frame_navigates"]) prep[key] = (!effects.click_cancelled && prep[key]) || effects[key];
@@ -513,9 +559,12 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
     // because Enter can submit a form. Every other action runs in the page.
     let r;
     if (action.kind === "key_press") {
-      r = await dispatchKeyPress(tab.id, action);
+      r = await withCdp(tab.id, (tid) => pressKey(tid, action));
     } else if (action.kind === "click") {
-      r = await dispatchClick(tab.id, action, snapshot_id);
+      await ensureBridge(tab.id, activeFrameId);
+      r = isPoint(action.target)
+        ? await clickPoint(tab.id, action)
+        : await clickElement(tab.id, action, snapshot_id);
     } else {
       // The switched frame must still exist before a bridge action touches it: a
       // frame that vanished since the capture is FrameNotFound (exit 4 → recapture),
@@ -559,6 +608,7 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
     delete result.downloads;
     delete result.opens_context;
     delete result.target_name;
+    delete result.click_cancelled;
 
     // Report the settled destination of a same-tab navigation the action
     // triggered; a non-navigating action adds no url_changed and pays no wait.
@@ -645,10 +695,25 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
 // there — and any text it hands back goes in as native input, so the page sees
 // the trusted `beforeinput`/`input` of real typing.
 async function dispatchType(tabId, action, snapshot_id) {
-  const ready = await sendToContent(tabId, { type: "prepareType", action, snapshot_id }, activeFrameId);
+  const { target, text, clear } = action;
+  if (target === "focus") return typeIntoFocus(tabId, text);
+  const ready = await sendToContent(tabId, { type: "prepareType", index: target, text, clear, snapshot_id }, activeFrameId);
   if (ready?.success === false || typeof ready?.insert !== "string") return ready;
   await withCdp(tabId, (tid) => cdpSendEffect(tid, "Input.insertText", { text: ready.insert }, "type"));
   return { success: true };
+}
+
+// Type key by key into whatever has the focus: an application that draws its own
+// fields follows keys, not inserted text.
+async function typeIntoFocus(tabId, text) {
+  // The page knows what has the focus, also when that is inside an iframe.
+  const focus = await sendToContent(tabId, { type: "focusTakesText" }, 0);
+  if (focus.success === false) return focus;
+  const named = { "\n": "Enter", "\t": "Tab" };
+  await withCdp(tabId, async (tid) => {
+    for (const c of text) await pressKey(tid, { key: named[c] ?? c }, "type");
+  });
+  return { success: true, navigates: text.includes("\n") };
 }
 
 async function handleUpload(tabId, action, snapshot_id) {
@@ -707,26 +772,12 @@ async function handleUpload(tabId, action, snapshot_id) {
   }
 }
 
-async function handleHover(tabId, action, snapshot_id) {
+// Native input, which a synthetic event is not: only it makes the page match `:hover`.
+async function handleHover(tabId, { target }, snapshot_id) {
   try {
-    await ensureBridge(tabId, activeFrameId);
-    // Resolve the element centre through the bridge (it owns the index map),
-    // then move the real cursor there over CDP — a synthetic mouseover only
-    // fires JS listeners, never the browser's internal :hover state, so this
-    // mirrors headless `do_hover` for true CSS-hover fidelity.
-    const coords = await sendToContent(
-      tabId,
-      { type: "getElementCoords", snapshot_id, source: action.index, target: action.index },
-      activeFrameId,
-    );
-    if (!coords || coords.error) {
-      return { type: "Action", success: false, error: coords?.error || otherErr("hover: no coordinates") };
-    }
     await withCdp(tabId, async (tid) => {
-      const placement = await framePlacement(tid, tabId);
-      await cdpSend(tid, "Input.dispatchMouseEvent", {
-        type: "mouseMoved", ...placement.onPage(coords.source, coords.viewport),
-      });
+      const point = await pagePoint(tid, tabId, target, { snapshot_id, reveal: true });
+      await cdpSend(tid, "Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
     });
     return { type: "Action", success: true };
   } catch (e) {
@@ -734,21 +785,40 @@ async function handleHover(tabId, action, snapshot_id) {
   }
 }
 
+// Turn the wheel at a point of the page.
+async function handleWheel(tabId, { over, direction, amount = 600 }) {
+  const [deltaX, deltaY] = { up: [0, -amount], down: [0, amount], left: [-amount, 0], right: [amount, 0] }[direction];
+  try {
+    await withCdp(tabId, async (tid) => {
+      const point = await pagePoint(tid, tabId, over);
+      await cdpSendEffect(tid, "Input.dispatchMouseEvent", { type: "mouseWheel", ...point, deltaX, deltaY }, "scroll");
+    });
+    await sendToContent(tabId, { type: "scrollSettled" }, 0).catch(() => {});
+    return { type: "Action", success: true };
+  } catch (e) {
+    return { type: "Action", success: false, error: exceptionErr(e) };
+  }
+}
+
+// Both ends of a drag, which have to be in view at once: each is brought there before
+// either is measured, since the second may have taken the first out again.
+async function dragEnds(tid, tabId, { source, target }, snapshot_id) {
+  for (const end of [source, target]) {
+    if (!isPoint(end)) await pagePoint(tid, tabId, end, { snapshot_id, reveal: true });
+  }
+  try {
+    return [
+      await pagePoint(tid, tabId, source, { snapshot_id }),
+      await pagePoint(tid, tabId, target, { snapshot_id }),
+    ];
+  } catch (e) {
+    if (e.code === "InvalidArgument") e.message += ": the ends of a drag must be in view together";
+    throw e;
+  }
+}
+
 async function handleDrag(tabId, action, snapshot_id) {
   try {
-    await ensureBridge(tabId, activeFrameId);
-    // The bridge resolves both element centres in one call (it knows the index
-    // map); the service worker then drives the pointer over CDP exactly as the
-    // headless path does.
-    const coords = await sendToContent(
-      tabId,
-      { type: "getElementCoords", snapshot_id, source: action.source, target: action.target },
-      activeFrameId,
-    );
-    if (!coords || coords.error) {
-      return { type: "Action", success: false, error: coords?.error || otherErr("drag: no coordinates") };
-    }
-
     const steps = Math.max(action.steps || 1, 1);
     // `buttons` (held-button bitmask, 1 = left) must ride every event of the
     // gesture: CDP tracks the drag through it, and a move carrying buttons:0
@@ -756,9 +826,7 @@ async function handleDrag(tabId, action, snapshot_id) {
     // button — silently ignored, the page never sees mouseup (headless parity;
     // empirically verified there).
     await withCdp(tabId, async (tid) => {
-      const placement = await framePlacement(tid, tabId);
-      const { x: sx, y: sy } = placement.onPage(coords.source, coords.viewport);
-      const { x: tx, y: ty } = placement.onPage(coords.target, coords.viewport);
+      const [{ x: sx, y: sy }, { x: tx, y: ty }] = await dragEnds(tid, tabId, action, snapshot_id);
       let gestureError = null;
       try {
         await cdpSendEffect(tid, "Input.dispatchMouseEvent", {

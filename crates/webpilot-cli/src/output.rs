@@ -108,10 +108,6 @@ pub(crate) fn dom_extra_lines(extra: &serde_json::Map<String, serde_json::Value>
     if extra.get("wait_already") == Some(&serde_json::Value::Bool(true)) {
         lines.push(format!("Wait: {}", crate::commands::wait::ALREADY));
     }
-    // The screenshot's saved dimensions are numbers, so the string label table
-    // skips them — surface them with the downscale ratio when one was applied,
-    // so an agent reading the human/MCP render can map image pixels back to
-    // page pixels (`image px ÷ scale`) without dropping to the JSON.
     if let (Some(w), Some(h)) = (
         extra.get("screenshot_width").and_then(|v| v.as_u64()),
         extra.get("screenshot_height").and_then(|v| v.as_u64()),
@@ -119,7 +115,7 @@ pub(crate) fn dom_extra_lines(extra: &serde_json::Map<String, serde_json::Value>
         let scale = extra
             .get("screenshot_scale")
             .and_then(|v| v.as_f64())
-            .map(|s| format!(" (downscaled — page px = image px ÷ {s:.3})"))
+            .map(|s| format!("; divide a position in it by {s:.3} for a point of the page"))
             .unwrap_or_default();
         lines.push(format!("Screenshot size: {w}x{h}{scale}"));
     }

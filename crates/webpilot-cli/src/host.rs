@@ -309,8 +309,15 @@ fn process_nm_message(
         .pointer("/result/screenshot_b64")
         .and_then(|v| v.as_str())
         .map(str::to_string)
+        && let Some(device_scale) = msg
+            .pointer("/result/device_scale")
+            .and_then(serde_json::Value::as_f64)
     {
-        match webpilot::screenshot::process_and_save(&b64, &dirs::artifact_path("capture", "png")) {
+        match webpilot::screenshot::process_and_save(
+            &b64,
+            device_scale,
+            &dirs::artifact_path("capture", "png"),
+        ) {
             Ok(info) => {
                 tracing::info!(
                     "Screenshot: {} ({}x{}, {}KB, ~{} tokens)",
@@ -327,16 +334,13 @@ fn process_nm_message(
                         "screenshot_path".into(),
                         serde_json::json!(info.path.to_string_lossy()),
                     );
-                    // The saved dimensions — and the downscale ratio when one
-                    // was applied — ride along (headless parity): pixel
-                    // coordinates on the saved image map to page pixels via
-                    // `coord / scale`, and a silent resize breaks that math.
                     obj.insert("screenshot_width".into(), serde_json::json!(info.width));
                     obj.insert("screenshot_height".into(), serde_json::json!(info.height));
                     if info.scale != 1.0 {
                         obj.insert("screenshot_scale".into(), serde_json::json!(info.scale));
                     }
                     obj.remove("screenshot_b64");
+                    obj.remove("device_scale");
                 }
             }
             Err(e) => {

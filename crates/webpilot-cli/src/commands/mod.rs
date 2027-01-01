@@ -38,13 +38,13 @@ fn whole_ms(limit: Duration) -> u64 {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Capture page state (DOM, screenshot, text)
+    /// Read or picture the page
     Capture(capture::CaptureArgs),
     /// Execute a browser action
     Action(action::ActionArgs),
     /// Evaluate JavaScript in the page context
     Eval(eval::EvalArgs),
-    /// Wait for a condition (selector, text, idle, navigation)
+    /// Wait until something appears, goes, changes or loads
     Wait(wait::WaitArgs),
     /// List the tabs, or open, close or pin one
     Tab(tab::TabArgs),

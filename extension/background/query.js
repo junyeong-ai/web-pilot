@@ -151,18 +151,19 @@ async function iframeBox(tid, frameId, sessionId) {
   return { owner, content };
 }
 
-// Where the viewport of the active frame sits. The bridge measures points in its
-// own frame's viewport, while a session's hit tests take its document's and input
-// events the tab's: `inSession` and `onPage` turn the one into the others.
+// Where the viewport of `frame` sits, the one commands act in by default. The bridge
+// measures points in its own frame's viewport, while a session's hit tests take its
+// document's and input events the tab's: `inSession` and `onPage` turn the one into
+// the others.
 // `boundaries` are the `<iframe>`s between the frame's session and the tab,
 // innermost first: for each, the session of the document that holds it (undefined
 // for the tab's), its backendNodeId there, and the origin of its content box.
 // Headless `FramePlacement` is the twin.
-async function framePlacement(tid, tabId) {
-  const resolved = await resolveFrameWorld(tid, tabId, activeFrameId, "ISOLATED");
-  if (!resolved) throw thrown(err("FrameNotFound", "The frame is unavailable", { selector: String(activeFrameId) }));
+async function framePlacement(tid, tabId, frame = activeFrameId) {
+  const resolved = await resolveFrameWorld(tid, tabId, frame, "ISOLATED");
+  if (!resolved) throw thrown(err("FrameNotFound", "The frame is unavailable", { selector: String(frame) }));
   const { frameId, sessionId, sessions } = resolved;
-  const root = sessionId ? sessions.get(sessionId).frameId === frameId : activeFrameId === 0;
+  const root = sessionId ? sessions.get(sessionId).frameId === frameId : frame === 0;
   const quad = root ? null : (await iframeBox(tid, frameId, sessionId)).content;
   const boundaries = [];
   for (let at = sessionId; at; at = sessions.get(at).parent) {
@@ -388,14 +389,10 @@ async function waitIn(tab, command) {
   }
 
   // `selector` and `idle` are watched in the page; text is read here, across the
-  // iframes, as a capture reads it. A document navigation mid-poll tears the content script down and
-  // rejects the in-flight send — which does not invalidate the wait's intent:
-  // the condition may well be satisfied by the NEW document (a redirect landing
-  // on the page the agent is waiting for). Re-arm against it with the
-  // REMAINING budget (headless re-arms identically; Playwright's selector
-  // waits survive navigations the same way). Typed failures from the re-probe
-  // — TabNotFound / FrameNotFound / BridgeUnavailable — are root causes and
-  // surface immediately; only the untyped port-death class re-arms.
+  // iframes, as a capture reads it. A navigation tears the content script down and
+  // rejects the send, yet the new document may be the one the agent waits for, so the
+  // wait goes on there with what is left of its time (headless does the same). A typed
+  // failure, such as TabNotFound, is a root cause and ends it.
   const deadline = Date.now() + timeoutMs;
   const value = cond.value == null ? "" : ` ${JSON.stringify(cond.value)}`;
   const timedOut = timeoutErr(`wait ${cond.until}${value}${cond.gone ? " --gone" : ""}`, timeoutMs);

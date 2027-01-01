@@ -65,7 +65,7 @@ impl LocalTransport {
         // Captured in memory and committed to disk only at the very end, after
         // every fallible CDP step — so a capture that fails partway never leaves
         // an orphaned artifact file behind.
-        let mut screenshot_b64: Option<String> = None;
+        let mut screenshot: Option<(String, f64)> = None;
         let mut pdf_bytes: Option<Vec<u8>> = None;
 
         if want_dom {
@@ -157,6 +157,10 @@ impl LocalTransport {
                 None => ShotArea::Viewport,
             };
             let shot = self.screenshot(&area).await;
+            let shot = match shot {
+                Ok(b64) => self.page_viewport().await.map(|page| (b64, page.scale)),
+                Err(e) => Err(e),
+            };
             // The page goes back to how it was once the shot is taken, failed or
             // not: no overlay and no scroll outlives the capture that made it.
             let restore = match area {
@@ -170,7 +174,7 @@ impl LocalTransport {
             match shot {
                 // Hold the encoded image; it is written to disk only at the end,
                 // after every fallible CDP step, so a later failure can't orphan it.
-                Ok(b64) => screenshot_b64 = Some(b64),
+                Ok(image) => screenshot = Some(image),
                 Err(e) => {
                     // A screenshot that failed because the TAB closed mid-command
                     // is tab-gone truth, not a degradable capture error: the
@@ -293,15 +297,12 @@ impl LocalTransport {
             std::fs::write(&path, &bytes)?;
             pdf_path = Some(path.to_string_lossy().into_owned());
         }
-        if let Some(b64) = screenshot_b64 {
-            match save_screenshot(&b64) {
+        if let Some((b64, device_scale)) = screenshot {
+            match save_screenshot(&b64, device_scale) {
                 Ok(info) => {
                     screenshot_path = Some(info.path.to_string_lossy().into_owned());
                     screenshot_width = Some(info.width);
                     screenshot_height = Some(info.height);
-                    // Surface the downscale only when one happened — pixel
-                    // coordinates on the saved image map to page pixels via
-                    // `coord / scale`, and a silent resize breaks that math.
                     if info.scale != 1.0 {
                         screenshot_scale = Some(info.scale);
                     }
@@ -335,8 +336,9 @@ impl LocalTransport {
 /// MAX_LONG_EDGE), so headless and browser screenshots are tokenwise
 /// interchangeable. Returns the full result — the caller surfaces the saved
 /// dimensions (and any downscale ratio) to the agent, not just the path.
-fn save_screenshot(b64: &str) -> Result<webpilot::screenshot::ScreenshotResult> {
-    let info = webpilot::screenshot::process_and_save(b64, &dirs::artifact_path("capture", "png"))
+fn save_screenshot(b64: &str, device_scale: f64) -> Result<webpilot::screenshot::ScreenshotResult> {
+    let dest = dirs::artifact_path("capture", "png");
+    let info = webpilot::screenshot::process_and_save(b64, device_scale, &dest)
         .map_err(|e| anyhow::anyhow!("screenshot save failed: {e}"))?;
     tracing::debug!(
         path = %info.path.display(),
