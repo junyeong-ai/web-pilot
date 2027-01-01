@@ -513,6 +513,10 @@ pub struct ElementSemantics {
     pub autocomplete: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub form_id: Option<String>,
+    /// The text of the table row, list item or article around an element that
+    /// reads the same as another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -544,8 +548,7 @@ pub struct ElementState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<SelectOption>>,
     /// The option list hit the bridge's per-element cap, so `options` is a prefix
-    /// of a longer set. Rendered as `options(N+)` so the agent never reads the
-    /// shown slice as the whole list.
+    /// of a longer set.
     #[serde(default, skip_serializing_if = "is_false")]
     pub options_truncated: bool,
 }
@@ -558,6 +561,10 @@ pub struct ElementSpatial {
     pub in_viewport: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occluded: Option<bool>,
+    /// Painted fully transparent, yet taking the pointer: a control the page shows
+    /// on hover.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transparent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub landmark: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -996,15 +1003,29 @@ impl DomSnapshot {
                     .map(|o| o.text.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
+                // A long list, such as every country, is counted rather than spelled
+                // out; `+` says the count itself is of a prefix.
+                const SPELLED_OUT: usize = 12;
+                let choices = if opts.len() <= SPELLED_OUT {
+                    let labels: Vec<String> = opts
+                        .iter()
+                        .map(|o| format!("\"{}\"", line_safe(&o.text)))
+                        .collect();
+                    labels.join(", ")
+                } else {
+                    let more = if el.state.options_truncated { "+" } else { "" };
+                    format!("{}{more}", opts.len())
+                };
                 out.push_str(&format!(
-                    "options({}{}) selected=\"{}\" ",
-                    opts.len(),
-                    if el.state.options_truncated { "+" } else { "" },
+                    "options({choices}) selected=\"{}\" ",
                     line_safe(&selected)
                 ));
             }
             if el.spatial.occluded == Some(true) {
                 out.push_str("[occluded] ");
+            }
+            if el.spatial.transparent {
+                out.push_str("[transparent] ");
             }
             if el.spatial.in_viewport == Some(false) {
                 out.push_str("[offscreen] ");
@@ -1020,6 +1041,9 @@ impl DomSnapshot {
             }
             if let Some(ref form) = el.semantics.form_id {
                 out.push_str(&format!("form={} ", line_safe(form)));
+            }
+            if let Some(ref row) = el.semantics.row {
+                out.push_str(&format!("row=\"{}\" ", line_safe(row)));
             }
             if let Some(ref lm) = el.spatial.landmark {
                 out.push_str(&format!("@{} ", line_safe(lm)));
@@ -1454,8 +1478,8 @@ mod tests {
     }
 
     #[test]
-    fn to_text_flags_a_truncated_option_list() {
-        let make = |truncated: bool| {
+    fn to_text_spells_out_a_short_option_list_and_counts_a_long_one() {
+        let make = |count: usize, truncated: bool| {
             let el = InteractiveElement {
                 index: 1,
                 tag: "select".into(),
@@ -1464,11 +1488,14 @@ mod tests {
                 text: String::new(),
                 semantics: ElementSemantics::default(),
                 state: ElementState {
-                    options: Some(vec![SelectOption {
-                        value: "v".into(),
-                        text: "v".into(),
-                        selected: false,
-                    }]),
+                    options: Some(vec![
+                        SelectOption {
+                            value: "v".into(),
+                            text: "Team".into(),
+                            selected: false,
+                        };
+                        count
+                    ]),
                     options_truncated: truncated,
                     ..Default::default()
                 },
@@ -1494,11 +1521,10 @@ mod tests {
             }
             .to_text()
         };
-        // A capped list reads as a prefix (`50+`), never as the whole set; an
-        // uncapped one stays a bare count so the marker means something.
-        assert!(make(false).contains("options(1)"));
-        assert!(!make(false).contains("options(1+)"));
-        assert!(make(true).contains("options(1+)"));
+        assert!(make(2, false).contains(r#"options("Team", "Team")"#));
+        assert!(make(40, false).contains("options(40)"));
+        // A capped list reads as a prefix, never as the whole set.
+        assert!(make(50, true).contains("options(50+)"));
     }
 
     #[test]

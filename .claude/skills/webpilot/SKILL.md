@@ -95,6 +95,7 @@ webpilot find --label "Email" --fill "ada@example.com"
 webpilot find --role button --text "Sign in" --click
 webpilot action click N --capture --snapshot-id ID      # ID from the latest capture or find
 webpilot action type N "text" --clear --snapshot-id ID  # without --clear it appends
+webpilot action select N "Team" --snapshot-id ID        # an option's label or value
 webpilot action upload N "/abs/path/file.pdf" --snapshot-id ID
 webpilot wait selector ".results" --timeout 10          # seconds
 webpilot capture --include screenshot --selector "#chart"  # that element only, wherever it is
@@ -103,6 +104,9 @@ webpilot frame url "/checkout/"                         # then `frame main` to l
 
 - The listing holds interactive elements only. Read prose with `capture --include text` or
   `dom get-text SELECTOR`. `*` marks an element that is new since the previous capture.
+- `row="…"` tells elements that read the same apart by the row they are in. `[transparent]` marks a control the
+  page shows only on hover; act on it as on any other. One that the page adds on hover is listed after
+  `action hover` on its row or menu.
 - Every DOM capture and every `find` replaces the snapshot, so use only the newest ID.
 - Click with `find --click` or `action click`. A `.click()` in `eval` also works on a control that an overlay
   covers, so it does not show that a user could press it.

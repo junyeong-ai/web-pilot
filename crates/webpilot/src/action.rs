@@ -76,11 +76,11 @@ pub enum Action {
     /// Focus an element.
     Focus { index: ElementIndex },
 
-    /// Select an option from a `<select>` element.
+    /// Select an option of a `<select>` element, by its value or the label it shows.
     Select {
         index: ElementIndex,
         #[arg(allow_hyphen_values = true)]
-        value: String,
+        option: String,
     },
 
     /// Upload a file to an `<input type=file>` element.

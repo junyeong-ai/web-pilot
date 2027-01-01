@@ -78,9 +78,9 @@ target site is not. The runtime keeps these invariants:
   the authoritative mapping. These gates do not isolate a page's own effects:
   an allowed click can submit data or execute page code.
 - Indexed actions require the observed `snapshot_id` and revalidate stored
-  node identity, visibility, and selected semantic properties. This detects
-  stale observations; it does not authenticate the page or establish which
-  business record a control affects.
+  node identity, whether the element can still be acted on, and selected
+  semantic properties. This detects stale observations; it does not
+  authenticate the page or establish which business record a control affects.
 - The Native Messaging host rejects a command with `VersionMismatch`
   when the installed extension's reported version differs from the
   version bundled into the binary, within that host/extension pair. After a binary update, reload the

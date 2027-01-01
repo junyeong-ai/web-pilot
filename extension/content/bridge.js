@@ -197,7 +197,7 @@
       if (seen.has(el)) continue;
       if (STANDARD_TAGS.has(el.tagName.toLowerCase())) continue;
       if (isDegenerate(el.getBoundingClientRect())) continue;
-      if (!isVisible(el)) continue;
+      if (!isActionable(el)) continue;
       add(el);
     }
 
@@ -253,8 +253,12 @@
         // child, or a `display:none` input) is dropped from the snapshot. It
         // must never mark a genuinely-visible candidate redundant — that would
         // drop a real, clickable element along with the invisible `c`, leaving
-        // it unaddressable.
-        if ((el.contains(c) || c.contains(el)) && isVisible(c)) {
+        // it unaddressable. A transparent `c` does not count either: a card
+        // keeps its own click beside the buttons it shows on hover.
+        // A `<label>` is the third case: a press on it is a press on its
+        // control, and the control says more (role, checked state).
+        if (((el.contains(c) || c.contains(el)) && isVisible(c)) ||
+            (c.labels?.length && [...c.labels].some((l) => l.contains(el)) && isActionable(c))) {
           redundant = true;
           break;
         }
@@ -277,15 +281,6 @@
     return { all, shadowTruncated: budget.truncated, totalNodes: budget.nodes };
   }
 
-  // Single visibility predicate shared by extraction and action-time
-  // revalidation, so the two can never drift apart. `checkVisibility()` is
-  // called WITHOUT options: the option keys are newer than some installed
-  // Chromes and unknown dictionary keys are silently dropped, which would
-  // disable the very checks they name. The bare call covers display:none /
-  // display:contents ancestors and content-visibility:hidden; the explicit
-  // style reads cover visibility and the element's own opacity on every
-  // Chrome version. A zero-area box is never actionable, so real layout is
-  // still required.
   // The element directly above `node` in the FLAT tree: a slotted node's
   // parent is its <slot> (it RENDERS there — the a11y tree, landmarks, and
   // inherited rendering state like opacity all follow that projection); else
@@ -358,29 +353,67 @@
     return out.replace(/\s+/g, " ").trim();
   }
 
-  function isVisible(el) {
+  // Whether `el` has a box that is not hidden. `checkVisibility()` is called
+  // WITHOUT options: the option keys are newer than some installed Chromes and
+  // unknown dictionary keys are silently dropped, which would disable the very
+  // checks they name. The bare call covers display:none / display:contents
+  // ancestors and content-visibility:hidden. `visibility` is inherited, so the
+  // element's own computed value accounts for an ancestor's `hidden`/`collapse`.
+  function isRendered(el) {
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
     if (!el.checkVisibility()) return false;
-    const own = getComputedStyle(el);
-    // `visibility` is inherited, so the element's own computed value already
-    // accounts for an ancestor's `hidden`/`collapse`.
-    if (own.visibility === "hidden" || own.visibility === "collapse") return false;
-    // `opacity` is NOT inherited: an `opacity:0` ANCESTOR paints the whole
-    // subtree transparent without lowering the child's own opacity, so a bare
-    // own-opacity check would emit an invisible control as actionable. Walk up —
-    // across open shadow boundaries to the host, since extraction pierces shadow
-    // roots — and reject if any box is fully transparent. Done manually rather
-    // than via `checkVisibility`'s `opacityProperty` option, which is silently
-    // dropped on Chromes that predate it.
-    for (let node = el; node && node.nodeType === 1; ) {
-      if (parseFloat(getComputedStyle(node).opacity) <= 0) return false;
-      node = flatTreeParent(node);
-    }
-    return true;
+    return !["hidden", "collapse"].includes(getComputedStyle(el).visibility);
   }
 
-  function resolveIndex(index, { requireVisible = true } = {}) {
+  // `opacity` is NOT inherited: an `opacity:0` ANCESTOR paints the whole subtree
+  // transparent without lowering the child's own opacity, so walk up, across open
+  // shadow boundaries to the host, since extraction pierces shadow roots.
+  function isTransparent(el) {
+    for (let node = el; node && node.nodeType === 1; node = flatTreeParent(node)) {
+      if (parseFloat(getComputedStyle(node).opacity) <= 0) return true;
+    }
+    return false;
+  }
+
+  function isVisible(el) {
+    return isRendered(el) && !isTransparent(el);
+  }
+
+  // Whether a press at the centre of `el` reaches it. Only the viewport can be
+  // hit-tested, so off screen `pointer-events` alone decides.
+  function takesPointer(el) {
+    if (!isRendered(el) || getComputedStyle(el).pointerEvents === "none") return false;
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return true;
+    const hit = deepElementFromPoint(x, y);
+    return !!hit && composedContains(el, hit);
+  }
+
+  // The painted `<label>` of a checkbox or radio. A page that draws its own toggle
+  // hides the control and leaves the label to take the press for it.
+  function paintedLabel(el) {
+    if (el.type !== "checkbox" && el.type !== "radio") return undefined;
+    return [...(el.labels ?? [])].find(isVisible);
+  }
+
+  // What a pointer presses to reach `el`.
+  function pressTarget(el) {
+    return takesPointer(el) ? el : (paintedLabel(el) ?? el);
+  }
+
+  // Whether the agent can act on `el`: the one predicate extraction and
+  // action-time revalidation share, so the two can never drift apart. Painted is
+  // enough but not required: a page that shows a row's buttons on hover keeps them
+  // at opacity 0, where they take a press all the same. A menu or dialog closed at
+  // opacity 0 lets the press through, and so stays out.
+  function isActionable(el) {
+    return isVisible(el) || takesPointer(el) || !!paintedLabel(el);
+  }
+
+  function resolveIndex(index, { requireActionable = true } = {}) {
     if (index == null) {
       return { error: err("InvalidArgument", "Missing index") };
     }
@@ -390,13 +423,12 @@
       return { error: elementNotFound(index, snap.length) };
     }
     const el = snap[index - 1];
-    // `requireVisible` is relaxed ONLY for the upload sink: a file input is
+    // `requireActionable` is relaxed ONLY for the upload sink: a file input is
     // uploadable over CDP while unpainted (the common upload UX hides it — see
-    // `extractDom`), so it resolves on identity + liveness alone. Every
-    // visible-action path keeps the gate — a click/type/drag on a now-hidden
-    // element is a `StaleSnapshot`, never a blind act on something the agent
-    // can't see.
-    if (!el.isConnected || (requireVisible && !isVisible(el))) {
+    // `extractDom`), so it resolves on identity + liveness alone. Every other
+    // action keeps the gate: a click/type/drag on a now-hidden element is a
+    // `StaleSnapshot`, never a blind act.
+    if (!el.isConnected || (requireActionable && !isActionable(el))) {
       return { error: staleSnapshot(index) };
     }
     const observed = state.snapshotSemantics?.[index - 1];
@@ -407,6 +439,15 @@
     }
     return { el };
   }
+
+  // Roles that hold other controls. Listed for an affordance of its own, such an
+  // element goes by its accessible name alone: what its contents say names them,
+  // and as its text would make it the match for any of them.
+  const CONTAINER_ROLES = new Set([
+    "alertdialog", "application", "banner", "complementary", "contentinfo", "dialog", "document",
+    "feed", "form", "grid", "group", "list", "listbox", "main", "menu", "menubar", "navigation",
+    "radiogroup", "region", "search", "table", "tablist", "tabpanel", "toolbar", "tree", "treegrid",
+  ]);
 
   function linkDestination(el) {
     return typeof el.href === "string" ? el.href : el.getAttribute("href");
@@ -525,7 +566,7 @@
   }
 
   // A NATIVE `<select>` summary only. Its `<option>`s are not separate elements,
-  // so the agent needs them surfaced here to drive `action select <value>`. A
+  // so the agent needs them surfaced here to drive `action select`. A
   // custom ARIA listbox/menu/combobox exposes its `role="option"` /
   // `role="menuitem"` / `role="treeitem"` items as FIRST-CLASS interactive
   // elements (the semantic pass collects them), addressed by `action click
@@ -539,12 +580,12 @@
     if (tag !== "select") return undefined;
     const all = [...el.options];
     // `value` is NOT clipped — `action select` matches the exact live value, so a
-    // clipped value would fail to select; the DISPLAY text is clipped (80) like
+    // clipped value would fail to select; the label is clipped (80) like
     // the element-label cap so a runaway option string can't balloon the payload.
     return {
       list: all
         .slice(0, OPTION_CAP)
-        .map((o) => ({ value: o.value, text: clip(o.text, 80), selected: o.selected })),
+        .map((o) => ({ value: o.value, text: clip(o.label, 80), selected: o.selected })),
       truncated: all.length > OPTION_CAP,
     };
   }
@@ -650,11 +691,11 @@
         // behind a styled trigger, and `action upload` sets its file over CDP
         // regardless of paint — clicking the visible trigger only opens an OS
         // file dialog no automation can drive. So a file input is always captured
-        // (and `resolveIndex` resolves it for the upload sink without the
-        // visibility gate); every other element must be visible to be actionable.
+        // (and `resolveIndex` resolves it for the upload sink without the gate).
         const isFileInput = el.tagName === "INPUT" && el.type === "file";
-        if (!isFileInput && !isVisible(el)) continue;
-        const rect = el.getBoundingClientRect();
+        if (!isFileInput && !isActionable(el)) continue;
+        const pressed = pressTarget(el);
+        const rect = pressed.getBoundingClientRect();
 
         const tag = el.tagName.toLowerCase();
         const innerText = (el.innerText || el.textContent || "")
@@ -672,12 +713,15 @@
           if (e.type === "image") return clip(e.getAttribute("alt") || "", 300);
           return clip(e.placeholder || e.getAttribute("aria-label") || "", 300);
         };
+        const role = semanticRole(el);
         const text =
           tag === "input"
             ? inputText(el)
             : tag === "textarea"
               ? clip(el.placeholder || el.getAttribute("aria-label") || "", 300)
-              : clip(innerText, 300);
+              : tag === "select" || CONTAINER_ROLES.has(role)
+                ? ""
+                : clip(innerText, 300);
 
         // Display-only identifier — the actionable handle is the snapshot
         // index, never this. Emit any non-empty id (codepoint-clipped); modern
@@ -691,7 +735,7 @@
           index: idx++,
           tag,
           id: elemId,
-          role: semanticRole(el) || undefined,
+          role: role || undefined,
           text,
           name: accessibleName(el) || undefined,
           value: (el.type !== "password" && el.value != null && el.value !== "")
@@ -754,7 +798,7 @@
         }
 
         if (options.occlusion) {
-          entry.occluded = isOccluded(el, rect);
+          entry.occluded = isOccluded(pressed, rect);
         }
 
         if (includeBounds) {
@@ -766,6 +810,7 @@
           };
         }
 
+        entry.transparent = isTransparent(el) && !paintedLabel(el);
         entry.is_new = prevNodes ? !prevNodes.has(el) : false;
 
         // Strip absent (undefined) fields, and `false` only where it is the
@@ -788,6 +833,8 @@
         elements.push(entry);
         picked.push(el);
       }
+
+      tellTwinsApart(elements, picked);
 
       state.snapshot = picked;
       state.snapshotId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -835,6 +882,23 @@
       // fabricated empty snapshot — an agent that reads "0 interactive
       // elements" on a populated page makes catastrophically wrong decisions.
       return err("Other", `DOM extraction failed: ${e.message}`);
+    }
+  }
+
+  // Give each of several elements that read the same, such as the "Refund" button
+  // of every order, the text of the row it sits in.
+  function tellTwinsApart(elements, nodes) {
+    const twins = new Map();
+    elements.forEach((e, i) => {
+      const key = JSON.stringify([e.role, e.text, e.name, e.label, e.href]);
+      twins.set(key, [...(twins.get(key) ?? []), i]);
+    });
+    for (const same of twins.values()) {
+      if (same.length < 2) continue;
+      for (const i of same) {
+        const row = nodes[i].closest('tr, li, article, [role~="row"], [role~="listitem"], [role~="article"]');
+        if (row && row !== nodes[i]) elements[i].row = clip(row.innerText.trim().replace(/\s+/g, " "), 80) || undefined;
+      }
     }
   }
 
@@ -1000,31 +1064,40 @@
     if (r.error) return r.error;
     const el = r.el;
     if (isDisabled(el)) return err("InvalidArgument", "Cannot click a disabled element");
-    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    pressTarget(el).scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const target = pressTarget(el);
+    // A label passes a press on to its control, but not one that lands on a link or
+    // button inside it, which its centre may be.
+    const along = target === el ? [0.5] : [0.5, 0.05, 0.95];
+    const reaches = (hit) => composedContains(target, hit) &&
+      (target === el || !target.contains(hit.closest(INTERACTIVE_SELECTOR)));
     let point = null;
     let inViewport = false;
     let blocker = null;
     // One rect per layout fragment, never the bounding box: the box around a link
     // wrapped over two lines can have its centre in the gap, off the link.
-    for (const rect of el.getClientRects()) {
+    for (const rect of target.getClientRects()) {
       const left = Math.max(0, rect.left);
       const right = Math.min(innerWidth, rect.right);
       const top = Math.max(0, rect.top);
       const bottom = Math.min(innerHeight, rect.bottom);
       if (right <= left || bottom <= top) continue;
       inViewport = true;
-      const x = (left + right) / 2;
       const y = (top + bottom) / 2;
-      // A press on the target or inside it, such as its label <span>, reaches
-      // it; one on an ancestor, as under `pointer-events: none`, does not.
-      const hit = deepElementFromPoint(x, y);
-      if (hit && composedContains(el, hit)) {
-        point = { x, y };
-        break;
+      for (const fraction of along) {
+        const x = left + (right - left) * fraction;
+        // A press on the target or inside it, such as its label <span>, reaches
+        // it; one on an ancestor, as under `pointer-events: none`, does not.
+        const hit = deepElementFromPoint(x, y);
+        if (hit && reaches(hit)) {
+          point = { x, y };
+          break;
+        }
+        blocker ??= hit;
       }
-      blocker ??= hit;
+      if (point) break;
     }
-    if (!point) return err("InvalidArgument", inViewport ? unreachableClick(el, blocker) : "Click target is outside the viewport");
+    if (!point) return err("InvalidArgument", inViewport ? unreachableClick(target, blocker) : "Click target is outside the viewport");
     if (msg.watch) {
       finishClick();
       const effects = { event: null, navigates: false, frame_navigates: false, downloads: false };
@@ -1297,7 +1370,7 @@
           if (r.error) return r.error;
           // Only a native `<select>` has a meaningful `.value`/`change` for this
           // path. Other elements expose `.options` too (a `<datalist>`), and
-          // setting `.value` on them does nothing — so without this guard
+          // choosing one of theirs does nothing — so without this guard
           // `action select` would report success while selecting nothing, the
           // same silent-wrong-success class as `action type`/`focus` on a wrong
           // element. A custom dropdown is driven with `action click`.
@@ -1307,8 +1380,8 @@
               `<${r.target.tagName.toLowerCase()}> is not a <select> — use action click to open a custom dropdown, then click the option`,
             );
           }
-          // A disabled <select> can't be changed by a real user; the `.value`
-          // setter below would change it anyway and fire `change` — reject, like
+          // A disabled <select> can't be changed by a real user; the assignment
+          // below would change it anyway and fire `change` — reject, like
           // click/type, rather than report a selection the page disallows.
           if (isDisabled(r.target)) {
             return err(
@@ -1316,32 +1389,28 @@
               "Cannot select in a disabled <select> — a real user can't change it",
             );
           }
-          // Setting `.value` to a value no <option> carries silently leaves a
-          // <select> at "" (selectedIndex -1). Firing `change` and returning
-          // success then would report a selection that did not happen — so
-          // verify the option exists and fail typed instead.
           const opts = [...r.target.options];
-          const match = opts.find((o) => o.value === action.value);
+          const shown = (o) => o.label.trim().replace(/\s+/g, " ");
+          const quote = (texts) =>
+            texts.slice(0, 12).map((t) => JSON.stringify(t)).join(", ") +
+            (texts.length > 12 ? `, … (${texts.length} total)` : "");
+          const byValue = opts.find((o) => o.value === action.option);
+          const byLabel = opts.filter((o) => shown(o) === action.option.trim().replace(/\s+/g, " "));
+          const match = byValue ?? byLabel[0];
           if (!match) {
-            // Put the valid values IN the message, not only the data: the Rust
-            // `InvalidArgument` variant carries just a string, so a structured
-            // `available` field is dropped on the way to JSON/MCP. A
-            // self-contained message keeps the retry guidance in every surface.
-            const available = opts.map((o) => o.value);
-            const shown = available
-              .slice(0, 12)
-              .map((v) => JSON.stringify(v))
-              .join(", ");
-            const more =
-              available.length > 12 ? `, … (${available.length} total)` : "";
             return err(
               "InvalidArgument",
-              `No <option> with value "${action.value}" in this <select>. Available: ${shown}${more}`,
-              { value: action.value, available },
+              `No <option> in this <select> reads "${action.option}" or has it as its value. Options: ${quote(opts.map(shown))}`,
+            );
+          }
+          if (!byValue && byLabel.length > 1) {
+            return err(
+              "InvalidArgument",
+              `${byLabel.length} options read "${action.option}"; pass the value of one: ${quote(byLabel.map((o) => o.value))}`,
             );
           }
           // The option exists but a real user can't pick a disabled or hidden one;
-          // assigning `.value` to it would select it anyway — reject instead of
+          // setting `selected` would choose it anyway — reject instead of
           // reporting a choice the page forbids. "Hidden" covers BOTH the HTML
           // `hidden` property AND CSS (`display:none` / `visibility:hidden`, the
           // common way a page filters a `<select>`'s options dynamically) — the
@@ -1352,19 +1421,12 @@
           if (isDisabled(match) || match.hidden || cssHidden) {
             return err(
               "InvalidArgument",
-              `<option> "${action.value}" is ${isDisabled(match) ? "disabled" : "hidden"} — a real user can't select it`,
+              `<option> "${action.option}" is ${isDisabled(match) ? "disabled" : "hidden"} — a real user can't select it`,
             );
           }
-          // On a `<select multiple>`, assigning `.value` deselects every other
-          // chosen option and leaves only this one, so an agent could never
-          // build a multi-option selection — each call would clobber the last.
-          // Add to the selection instead; a single-select still replaces, since
-          // only one option can be chosen.
-          if (r.target.multiple) {
-            match.selected = true;
-          } else {
-            r.target.value = action.value;
-          }
+          // A `<select multiple>` keeps its other chosen options, so a selection of
+          // several is built one call at a time; a single-select drops its last.
+          match.selected = true;
           // A real selection fires `input` THEN `change` (both bubble). The
           // bridge fired only `change`, so a <select> wired to `oninput` — or a
           // framework that observes `input` — silently ignored the choice while
@@ -1908,10 +1970,10 @@
         // neither observe nor redirect the target between resolve and the
         // file-set sink; the direct reference also reaches a file input inside
         // an open shadow root, which a document-root selector cannot.
-        // `requireVisible: false` — the standard upload UX hides the input, and
+        // `requireActionable: false` — the standard upload UX hides the input, and
         // it sets over CDP regardless of paint; the `type === "file"` guard below
         // still rejects anything that isn't an actual file input.
-        const r = resolveIndex(msg.index, { requireVisible: false });
+        const r = resolveIndex(msg.index, { requireActionable: false });
         if (r.error) return r.error;
         const el = r.el;
         if (!(el instanceof HTMLInputElement) || el.type !== "file") {

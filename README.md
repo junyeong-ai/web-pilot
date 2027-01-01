@@ -55,6 +55,8 @@ webpilot capture                                           # 4. 결과 확인
 | `"Sign in"` | 화면에 보이는 이름 또는 플레이스홀더 |
 | `@form` | 요소가 속한 영역(navigation, main, form 등) |
 | 맨 앞의 `*` | 직전 캡처 이후 새로 생긴 요소 |
+| `[transparent]` | 마우스를 올려야 보이는 요소. 그대로 누를 수 있습니다. |
+| `row="#1002 …"` | 똑같이 읽히는 요소가 여럿일 때, 그 요소가 있는 행의 내용 |
 | `not shown` · `clipped` · `shortened` · `not listed` | 목록에서 빠진 내용이 있다는 안내 |
 
 ### 읽고, 동작하고, 확인하기

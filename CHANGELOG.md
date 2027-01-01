@@ -18,13 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that needs more than the configured 15 seconds could not be opened.
 - `find --click --capture` and `--fill --capture` return the page after the action,
   as `action --capture` does. The MCP `browser_find` tool does so by default.
+- The listing shows the controls a page reveals on hover, marked `[transparent]`,
+  and checkboxes and radios that only their label draws. They were left out without
+  a word, or listed as a nameless `span`.
+- Elements that read the same, such as the `Refund` button of every order, carry
+  the text of their row.
+- `action select` takes the label an option shows as well as its value, and the
+  listing and the error name the labels.
 - `action hover` and `action drag` work inside an iframe.
 
 ### Changed
 
+- The MCP `browser_select` tool names its argument `option`, not `value`.
 - `--snapshot-id` is refused on an action that takes no element number. It was
   ignored, although it reads as a guard.
 - `capture --include` also takes its parts separated by commas.
+- An element that only holds other controls, such as a region or a table, is listed
+  by its name without the text of everything in it, so `find --text` reaches the
+  control and not what surrounds it.
 
 ### Fixed
 
