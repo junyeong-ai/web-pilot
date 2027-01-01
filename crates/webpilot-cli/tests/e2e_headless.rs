@@ -4661,6 +4661,14 @@ fn headless_behavioral_flow() {
     );
 
     common::assert_page_view_contract(|args| fx.run(args), &base);
+    // Chrome puts a lazy iframe far down off, unless the tab was opened in the background.
+    let far = r#"document.body.insertAdjacentHTML("beforeend", '<iframe src="/second" loading="lazy" style="margin-top:12000px">')"#;
+    assert_eq!(code(&fx.run(&["eval", far])), 0);
+    let put_off = stdout(&fx.run(&["capture", "--full-page"]));
+    assert!(
+        put_off.contains("once it is scrolled into view"),
+        "{put_off}"
+    );
     common::assert_wait_contract(|args| fx.run(args), &base);
     common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_pointer_contract(|args| fx.run(args), &base);

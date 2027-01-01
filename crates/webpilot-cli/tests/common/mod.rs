@@ -248,7 +248,8 @@ pub const CROSS_CHILD: &str = r#"<!doctype html><html><head><title>crosschild</t
 
 /// A page as an agent meets one: a table whose rows are alike, fields with labels,
 /// text that imitates a control, a collapsed section, more below the fold, and two
-/// iframes, one of them another site's.
+/// iframes, one of them another site's. That one is lazy, so that the page has loaded
+/// before it comes.
 pub const VIEW: &str = r#"<!doctype html><html><head><title>view</title></head><body>
 <nav style="display:flex;gap:9px"><a href="/second">Home</a><a href="/second#docs">Docs</a></nav>
 <h1>Orders</h1>
@@ -261,10 +262,10 @@ pub const VIEW: &str = r#"<!doctype html><html><head><title>view</title></head><
 <div style="height:0;overflow:hidden">Collapsed</div>
 <div style="height:20px;overflow:auto"><div style="height:30px">Newest</div><div>Scrolled out</div></div>
 <iframe srcdoc="<p>Note</p><button onclick='this.textContent=`Done`'>Inside</button>" height="90"></iframe>
-<iframe title="Payment" width="400" height="120"></iframe>
+<iframe title="Payment" width="400" height="120" loading="lazy"></iframe>
 <div style="height:3000px"></div><p>Fine print</p><button>Far</button>
 <script>card.attachShadow({ mode: "open" }).innerHTML = "<slot name=main></slot> <button>Own</button>";
-document.querySelector("[title]").src = location.origin.replace("127.0.0.1", "localhost") + "/crosschild"</script>
+document.querySelector("[title]").src = location.origin.replace("127.0.0.1", "localhost") + "/crosschild?late"</script>
 </body></html>"#;
 
 /// An application that draws its content: a canvas that takes the pointer and the keys,
@@ -550,6 +551,9 @@ pub fn spawn_server() -> String {
                 } else if req.starts_with("GET /unsaved") {
                     (UNSAVED, "")
                 } else if req.starts_with("GET /crosschild") {
+                    if req.starts_with("GET /crosschild?late") {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                    }
                     (CROSS_CHILD, "")
                 } else if req.starts_with("GET /view") {
                     (VIEW, "")
@@ -1138,7 +1142,7 @@ Newest
 iframe about:srcdoc:
   Note
   [9 button "Inside"]
-iframe "Payment" {cross}/crosschild:
+iframe "Payment" {cross}/crosschild?late:
   [10 button "Pay"] [11 textbox "Card number"] [12 link "Receipt" href="/framed2"]"#
     );
     assert_eq!(text, expected);

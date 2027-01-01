@@ -8,6 +8,7 @@
 //! action finds its frame for as long as that document lives.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -19,7 +20,6 @@ use webpilot::snapshot::{
 
 use webpilot::wait::WaitCondition;
 
-use super::frames::HostedFrame;
 use super::{LocalTransport, PROBE};
 
 /// What to read, as the bridge's `readPage` takes it.
@@ -85,6 +85,7 @@ struct FrameView {
     /// Among its window's frames, or -1 for one in a shadow tree, which a window
     /// does not list.
     position: i64,
+    loads: Option<Loads>,
     x: f64,
     y: f64,
     scale_x: f64,
@@ -92,6 +93,15 @@ struct FrameView {
     /// The part of it in view, in its own viewport; null when everything is read.
     #[serde(default)]
     area: Value,
+}
+
+/// When a document comes in place of the empty one every iframe starts with.
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Loads {
+    Now,
+    /// Chrome puts it off until the iframe is near the view.
+    Later,
 }
 
 /// Why an iframe with no reading has none, as far as the page around it can tell.
@@ -133,8 +143,9 @@ impl Origin {
     }
 }
 
-/// The frames of one document by their position in its window.
-type Positions = HashMap<i64, String>;
+/// The frames of one document by their position in its window, `None` for one that is
+/// empty while its document is still to come.
+type Positions = HashMap<i64, Option<String>>;
 
 /// A line still to be put on the page, and the frame it is in.
 struct Pending {
@@ -266,7 +277,14 @@ impl LocalTransport {
             frames: vec![(Origin::PAGE, first.page)],
             held: Vec::new(),
         };
-        let mut positions = HashMap::new();
+        // `wait` looks again by itself.
+        let limit = if request["peek"] == true {
+            Duration::ZERO
+        } else {
+            PROBE
+        };
+        let of_root = self.frame_positions(&root, &first.lines, limit).await;
+        let mut positions = HashMap::from([(root.clone(), of_root)]);
         let mut queue: VecDeque<Pending> = first
             .lines
             .into_iter()
@@ -299,7 +317,7 @@ impl LocalTransport {
             inner_request["since"] = json!(reading.frames[0].1.last_command_at);
             inner_request["snapshot"] = json!({ "id": snapshot_id, "first_index": next_index });
             let inner = self
-                .read_inside(&frame, &view, &inner_request, &mut positions)
+                .read_inside(&positions[&frame], &view, &inner_request)
                 .await;
             let (url, unread) = match &inner {
                 Ok((_, inner)) => (inner.page.page_url.clone(), None),
@@ -320,6 +338,8 @@ impl LocalTransport {
                 .push(json!({ "frame": child, "first": next_index, "next": inner.next_index }));
             next_index = inner.next_index;
             reading.frames.push((origin, inner.page));
+            let of_child = self.frame_positions(&child, &inner.lines, limit).await;
+            positions.insert(child.clone(), of_child);
             for line in inner.lines.into_iter().rev() {
                 let frame = child.clone();
                 queue.push_front(Pending {
@@ -340,22 +360,22 @@ impl LocalTransport {
             .context("The bridge's reading of the page does not parse")
     }
 
-    /// Read the frame `view` shows, one of `frame`'s, or say why it cannot be.
+    /// Read the frame `view` shows, one of those at `positions`, or say why it cannot be.
     async fn read_inside(
         &self,
-        frame: &str,
+        positions: &Positions,
         view: &FrameView,
         request: &Value,
-        positions: &mut HashMap<String, Positions>,
     ) -> Result<(String, FrameReading), String> {
         if view.position < 0 {
             return Err("it is inside a web component; enter it with frame".into());
         }
-        if !positions.contains_key(frame) {
-            positions.insert(frame.to_owned(), self.frame_positions(frame, view).await);
-        }
-        let child = match positions[frame].get(&view.position) {
-            Some(child) => child.clone(),
+        let child = match positions.get(&view.position) {
+            Some(Some(child)) => child.clone(),
+            Some(None) if view.loads == Some(Loads::Later) => {
+                return Err("it loads once it is scrolled into view".into());
+            }
+            Some(None) => return Err("it has not loaded yet".into()),
             None => return Err(UNANSWERED.into()),
         };
         match self.read_frame(&child, request).await {
@@ -367,37 +387,57 @@ impl LocalTransport {
         }
     }
 
-    /// Ask each frame that `holder` embeds which of its window's frames it is.
+    /// Ask each frame that `holder` embeds which of its window's frames it is, for the
+    /// iframes in `lines`.
     ///
     /// An iframe starts on an empty document and commits its own a moment later, so a
-    /// page read as soon as it has loaded can run ahead of it: while one that `view`'s
-    /// document names a URL for has not loaded, it is waited for, up to `PROBE`.
-    async fn frame_positions(&self, holder: &str, view: &FrameView) -> Positions {
-        let deadline = tokio::time::Instant::now() + PROBE;
+    /// page read as soon as it has loaded can run ahead of it: one that loads now is
+    /// waited for, up to `limit`.
+    async fn frame_positions(
+        &self,
+        holder: &str,
+        lines: &[FrameLine],
+        limit: Duration,
+    ) -> Positions {
+        let loads: HashMap<i64, Option<Loads>> = lines
+            .iter()
+            .filter_map(|line| line.iframe.as_ref())
+            .filter(|view| view.position >= 0)
+            .map(|view| (view.position, view.loads))
+            .collect();
+        if loads.is_empty() {
+            return Positions::new();
+        }
+        let deadline = tokio::time::Instant::now() + limit;
         loop {
             let forest = self.frame_forest().await.unwrap_or_default();
-            let children: Vec<&HostedFrame> = forest
-                .iter()
-                .filter(|f| f.info.parent_frame_id.as_deref() == Some(holder))
-                .collect();
             // One that gives no answer is held by a script, or has no bridge: an error
             // page has none.
-            let asked = children
+            let asked = forest
                 .iter()
-                .filter(|child| !child.held)
-                .map(|child| async {
-                    let id = &child.info.frame_id;
+                .filter(|f| f.info.parent_frame_id.as_deref() == Some(holder) && !f.held)
+                .map(|child| async move {
                     let question = json!({ "type": "framePosition" });
-                    let answer = self.invoke_bridge_in(id, &question, PROBE).await.ok()?;
-                    let empty = matches!(child.info.url.as_str(), "" | "about:blank");
-                    let loading = answer["loading"] == true || (empty && !view.url.is_empty());
-                    Some((answer["position"].as_i64()?, id.clone(), loading))
+                    let answer = self.invoke_bridge_in(&child.info.frame_id, &question, PROBE);
+                    Some((child, answer.await.ok()?))
                 });
+            let mut positions = Positions::new();
+            let mut loading = false;
             let answers = futures_util::future::join_all(asked).await;
-            let answers: Vec<_> = answers.into_iter().flatten().collect();
-            let loading = answers.iter().any(|(_, _, loading)| *loading);
+            for (child, answer) in answers.into_iter().flatten() {
+                let Some(position) = answer["position"].as_i64() else {
+                    continue;
+                };
+                let Some(when) = loads.get(&position) else {
+                    continue;
+                };
+                let empty = when.is_some() && matches!(child.info.url.as_str(), "" | "about:blank");
+                loading |= answer["loading"] == true || (empty && *when == Some(Loads::Now));
+                let frame = (!empty).then(|| child.info.frame_id.clone());
+                positions.insert(position, frame);
+            }
             if !loading || tokio::time::Instant::now() >= deadline {
-                return answers.into_iter().map(|(at, id, _)| (at, id)).collect();
+                return positions;
             }
             tokio::time::sleep(webpilot::settings::timeouts().poll_interval).await;
         }

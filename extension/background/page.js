@@ -98,7 +98,9 @@ async function readFrames(tabId, request) {
   const held = [];
   const frames = [{ origin: PAGE, page: first }];
   let nextIndex = first.next_index;
-  const positions = new Map();
+  // `wait` looks again by itself.
+  const limitMs = request.peek ? 0 : PROBE_MS;
+  const positions = new Map([[activeFrameId, await framePositions(tabId, activeFrameId, first.lines, limitMs)]]);
   const queue = first.lines.map((line) => ({ line, frame: activeFrameId, depth: 0, origin: PAGE }));
   while (queue.length > 0) {
     const { line: { parts, heading, iframe: view }, frame, depth, origin } = queue.shift();
@@ -107,13 +109,14 @@ async function readFrames(tabId, request) {
       continue;
     }
     const snapshot = { id: first.snapshot_id, first_index: nextIndex };
-    const { child, page, unread } = await readInside(tabId, frame, view, { ...request, area: view.area, snapshot, since: first.last_command_at }, positions);
+    const { child, page, unread } = await readInside(tabId, positions.get(frame), view, { ...request, area: view.area, snapshot, since: first.last_command_at });
     lines.push({ parts, heading, depth, iframe: { url: page?.page_url ?? view.url, title: view.title, unread } });
     if (!page) continue;
     const inner = originOf(origin, view);
     held.push({ frame: child, first: nextIndex, next: page.next_index });
     nextIndex = page.next_index;
     frames.push({ origin: inner, page });
+    positions.set(child, await framePositions(tabId, child, page.lines, limitMs));
     queue.unshift(...page.lines.map((line) => ({ line, frame: child, depth: depth + 1, origin: inner })));
   }
   return { lines, frames, held };
@@ -127,12 +130,12 @@ async function readFrame(tabId, frameId, request) {
   return page;
 }
 
-// Read the frame `view` shows, one of `frame`'s, or say why it cannot be.
-async function readInside(tabId, frame, view, request, positions) {
+// Read the frame `view` shows, one of those at `positions`, or say why it cannot be.
+async function readInside(tabId, positions, view, request) {
   if (view.position < 0) return { unread: "it is inside a web component; enter it with frame" };
-  if (!positions.has(frame)) positions.set(frame, await framePositions(tabId, frame, view));
-  const child = positions.get(frame).get(view.position);
-  if (child == null) return { unread: "it did not load or does not answer" };
+  const child = positions.get(view.position);
+  if (child === undefined) return { unread: "it did not load or does not answer" };
+  if (child === null) return { unread: view.loads === "later" ? "it loads once it is scrolled into view" : "it has not loaded yet" };
   try {
     return { child, page: await readFrame(tabId, child, request) };
   } catch (e) {
@@ -141,29 +144,38 @@ async function readInside(tabId, frame, view, request, positions) {
 }
 
 // Ask each frame that `holder` embeds which of its window's frames it is: a map from
-// the position to the frame.
+// the position of each iframe in `lines` to its frame, or to null while it is empty
+// and its document still to come.
 //
 // An iframe starts on an empty document and commits its own a moment later, so a page
-// read as soon as it has loaded can run ahead of it: while one that `view`'s document
-// names a URL for has not loaded, it is waited for, up to PROBE_MS.
-async function framePositions(tabId, holder, view) {
-  const deadline = Date.now() + PROBE_MS;
+// read as soon as it has loaded can run ahead of it: one that loads now is waited for,
+// up to `limitMs`.
+async function framePositions(tabId, holder, lines, limitMs) {
+  const loads = new Map(lines.flatMap(({ iframe }) => (iframe?.position >= 0 ? [[iframe.position, iframe.loads]] : [])));
+  if (loads.size === 0) return new Map();
+  const deadline = Date.now() + limitMs;
   for (;;) {
     const children = (await tabFrames(tabId)).filter((f) => f.parentFrameId === holder);
     const answers = await askFrames(tabId, children, [
       { files: BRIDGE_FILES },
       { func: () => window.__webpilot_handle({ type: "framePosition" }) },
     ]);
-    // A held one is not waited for again, nor one that takes no script: an error page,
-    // or a page of another extension.
-    const loading = answers.some(({ answered, result }, i) => {
-      const { url, errorOccurred } = children[i];
-      if (result) return result.loading || (url === "about:blank" && !!view.url);
-      return answered && !errorOccurred && /^(https?:|about:|$)/.test(url);
+    const positions = new Map();
+    let loading = false;
+    answers.forEach(({ answered, result }, i) => {
+      const { frameId, url, errorOccurred } = children[i];
+      if (!result) {
+        // A held one is not waited for again, nor one that takes no script: an error
+        // page, or a page of another extension.
+        loading ||= answered && !errorOccurred && /^(https?:|about:|$)/.test(url);
+      } else if (loads.has(result.position)) {
+        const when = loads.get(result.position);
+        const empty = url === "about:blank" && when !== null;
+        loading ||= result.loading || (empty && when === "now");
+        positions.set(result.position, empty ? null : frameId);
+      }
     });
-    if (!loading || Date.now() >= deadline) {
-      return new Map(answers.flatMap(({ result }, i) => (result ? [[result.position, children[i].frameId]] : [])));
-    }
+    if (!loading || Date.now() >= deadline) return positions;
     await sleep(50);
   }
 }

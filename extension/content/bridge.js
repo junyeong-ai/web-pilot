@@ -908,6 +908,7 @@
       url: clip(el.src || "", 2048),
       title: clip(accessibleName(el), 120),
       position: framePosition(window, el.contentWindow),
+      loads: iframeLoads(el, box),
       x,
       y,
       scale_x: scaleX,
@@ -919,6 +920,15 @@
         bottom: (area.bottom - y) / scaleY,
       },
     };
+  }
+
+  // When a document comes in place of the empty one every iframe starts with: "now",
+  // "later" where Chrome puts it off until the iframe is near the view, or never, null.
+  function iframeLoads(el, box) {
+    const names = el.hasAttribute("srcdoc") || (el.getAttribute("src")?.trim() && !/^(about:blank|javascript:)/.test(el.src));
+    if (!names) return null;
+    const inView = box.top < innerHeight && box.bottom > 0 && box.left < innerWidth && box.right > 0;
+    return el.loading === "lazy" && !inView ? "later" : "now";
   }
 
   // Where `frame` is among the frames of `holder`, or -1: a window does not list the
