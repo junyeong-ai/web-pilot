@@ -110,18 +110,10 @@ async function handleTabSwitch(tabId) {
   if (target === null) {
     return tabNotFound(tabId);
   }
-  // The agent's own pin already: nothing moves, so the user's view of the
-  // window stays where they left it.
-  if (target === pin.tabId && !pin.borrowed) {
-    const live = await chrome.tabs.get(target).catch(() => null);
-    if (live) return { type: "Action", success: true };
-  }
   try {
-    // Make it the active tab within its own window so a user looking at that
-    // window sees what the agent drives — but never raise the window to the
-    // OS foreground: that steals focus from whatever app the user is in, and
-    // capture/eval/actions all reach the tab through CDP regardless of which
-    // window is frontmost. The pin below, not OS focus, is what commands follow.
+    // The one command that shows the user a tab, also one that is pinned already:
+    // that is how an agent hands a page over. The window is not raised, which would
+    // take the focus from whatever application the user is in.
     await chrome.tabs.update(target, { active: true });
     pinTab(target);
     // Armed console/network monitors follow the working tab, as headless does on

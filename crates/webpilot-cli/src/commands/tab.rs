@@ -18,7 +18,7 @@ pub struct TabArgs {
 
 #[derive(Subcommand)]
 pub enum TabCommand {
-    /// Pin a tab: later commands act on it.
+    /// Pin a tab: later commands act on it. In your own Chrome, also bring it into view.
     Switch { tab_id: String },
     /// Open a tab, load the URL in it, and pin it.
     New {

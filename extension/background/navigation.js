@@ -1,7 +1,7 @@
 // Navigation settle: commit watch, settled-wait, and document readiness.
 // Mirrors the navigation half of transport/local/mod.rs.
 
-import { PROBE_MS, activeTabBorrowed, activeTabOrThrow, currentPin, inNamedTab, navigationTimeoutMs, pageLimitMs, pinTab, recordOpenedTab, restorePin, setActiveFrameId, sleep } from "./session.js";
+import { PROBE_MS, activeTabBorrowed, activeTabOrThrow, currentPin, navigationTimeoutMs, pageLimitMs, pinTab, recordOpenedTab, restorePin, setActiveFrameId, sleep } from "./session.js";
 import { cdpSend, withCdp } from "./cdp.js";
 import { inject } from "./inject.js";
 import { rearmMonitors } from "./state.js";
@@ -405,9 +405,7 @@ async function navigateBoundTab(url, { newTab = false } = {}) {
     const beforeFrame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
     beforeDocId = beforeFrame?.documentId ?? null;
     watch = watchMainFrameCommit(tabId);
-    // A tab the command names is one of several agents', and bringing each to the
-    // front in turn would take the window over from the user.
-    await chrome.tabs.update(tabId, inNamedTab ? { url } : { url, active: true });
+    await chrome.tabs.update(tabId, { url });
   } else {
     // No own tab — create one already pointed at `url`. Here the commit watch is
     // registered AFTER the create (the create IS the navigation), so a very fast
@@ -423,7 +421,7 @@ async function navigateBoundTab(url, { newTab = false } = {}) {
     };
     chrome.webNavigation.onErrorOccurred.addListener(onEarlyError);
     try {
-      const t = await chrome.tabs.create({ url, active: true });
+      const t = await chrome.tabs.create({ url, active: false });
       tabId = t.id;
       recordOpenedTab(tabId);
       pinTab(tabId);

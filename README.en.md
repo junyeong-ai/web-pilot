@@ -68,7 +68,7 @@ To act on a number, pass the `Snapshot` ID it came with. If the page has changed
 2. In `chrome://extensions`, turn on Developer mode, choose **Load unpacked**, and select the folder it printed.
 3. Check the connection with `webpilot status --browser`.
 
-The page you are on stays as it is: a URL opens in a new tab, and only a command that reads uses the tab you are viewing. When several browsers or profiles have the extension, the one that connected first is used until it quits.
+The page you are on stays as it is: a URL opens in a new tab behind it, and only a command that reads uses the tab you are viewing. When several browsers or profiles have the extension, the one that connected first is used until it quits.
 
 **When several agents share it**
 
