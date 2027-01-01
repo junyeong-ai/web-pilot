@@ -1104,6 +1104,29 @@
     return { for_ms: Math.round(now - state.still.since), blank };
   }
 
+  // A page shows its controls before the scripts behind them have run, and what is done
+  // to one until then is lost. On a dozen sites measured, they had run within 50 ms of
+  // the document's load. Something else may hold that up for good, such as an
+  // advertisement, so an action waits no longer than `limit_ms` after the document was
+  // parsed.
+  const RUN_MS = 100;
+  async function ready({ limit_ms }) {
+    const left = () => {
+      const [page] = performance.getEntriesByType("navigation");
+      // A document that a script wrote loads without the event.
+      if (!page || (document.readyState === "complete" && !page.loadEventStart)) return 0;
+      const now = performance.now();
+      const run = page.loadEventStart ? page.loadEventStart + RUN_MS : Infinity;
+      return Math.min(run, (page.domInteractive || now) + limit_ms) - now;
+    };
+    for (let ms = left(); ms > 0; ms = left()) {
+      await new Promise((done) => {
+        addEventListener("load", done, { once: true });
+        setTimeout(done, ms);
+      });
+    }
+  }
+
   // `crypto.randomUUID` is there in a secure context only.
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 
@@ -2164,6 +2187,8 @@
         return readText(msg);
       case "textStill":
         return textStill();
+      case "ready":
+        return ready(msg).then(() => ({ success: true }));
       case "framePosition":
         return { position: framePosition(window.parent, window), loading: document.readyState === "loading" };
       case "pressedFrame":

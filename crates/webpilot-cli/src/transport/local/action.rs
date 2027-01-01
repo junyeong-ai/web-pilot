@@ -207,7 +207,8 @@ impl LocalTransport {
             // A drag between two elements may cross frames, so it enters neither's.
             let mut elements = action.elements();
             let only = elements.next().filter(|_| elements.next().is_none());
-            self.begin_action(only, snapshot_id).await?;
+            self.begin_action(only, snapshot_id, action.acts_on_control())
+                .await?;
         }
         match &action {
             Action::Navigate { url } => {

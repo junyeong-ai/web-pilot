@@ -208,6 +208,15 @@ function exp(name) {
 pub const SELF_NAV: &str = r##"<!doctype html><html><head><title>selfnav</title></head>
 <body><script>setTimeout(function () { location.href = "/loadlog"; }, 1500);</script></body></html>"##;
 
+/// A page whose controls stand there before the script behind them has come.
+const SIGN_IN: &str = r#"<!doctype html><html><head><title>signin</title></head><body>
+<form id="form"><label>Email <input id="email"></label><button id="go" type="button">Sign in</button></form>
+<p id="log"></p><script async src="/signin.js"></script></body></html>"#;
+const SIGN_IN_SCRIPT: &str = r#"form.innerHTML = form.innerHTML;
+let email = "";
+document.getElementById("email").oninput = (event) => { email = event.target.value; };
+document.getElementById("go").onclick = () => { log.textContent = "signed in as " + email; };"#;
+
 /// A shop's back office as its scripts draw it: the orders come from a request, a button
 /// opens a dialog with a button of the same name, its answer brings a field, and a form
 /// loads no page. One button makes the file input it asks with.
@@ -504,6 +513,9 @@ pub fn spawn_server() -> String {
                 let data = if req.starts_with("GET /orders") {
                     std::thread::sleep(std::time::Duration::from_millis(700));
                     Some(("application/json", "[1042, 1043]"))
+                } else if req.starts_with("GET /signin.js") {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                    Some(("text/javascript", SIGN_IN_SCRIPT))
                 } else if req.starts_with("GET /pixel") {
                     let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>";
                     Some(("image/svg+xml", svg))
@@ -563,6 +575,8 @@ pub fn spawn_server() -> String {
                     (DEFERRED_DOWNLOAD, "")
                 } else if req.starts_with("GET /app") {
                     (APP, "")
+                } else if req.starts_with("GET /signin") {
+                    (SIGN_IN, "")
                 } else if req.starts_with("GET /latealert") {
                     (LATE_ALERT, "")
                 } else if req.starts_with("GET /unsaved") {
@@ -1098,6 +1112,7 @@ pub fn assert_point_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
     assert!(left.contains("/second"), "{left}");
 }
 
+/// A page that the server drew is acted on once its script, which draws it anew, has run.
 /// An application that draws itself is read once it has; a control is waited for and told
 /// apart by its row; and an open dialog is what there is until it closes.
 pub fn assert_app_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
@@ -1107,6 +1122,11 @@ pub fn assert_app_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
         stdout(&output)
     };
     let done = || ok(&["eval", "log.textContent"]);
+    ok(&["action", "navigate", &format!("{base}/signin")]);
+    ok(&["find", "--label", "Email", "--fill", "ada"]);
+    ok(&["find", "--text", "Sign in", "--click"]);
+    assert!(done().contains("signed in as ada"), "{}", done());
+
     let begun = std::time::Instant::now();
     let page = ok(&["capture", "--full-page", "--url", &format!("{base}/app")]);
     for text in ["#1043", "(image: Overdue)"] {

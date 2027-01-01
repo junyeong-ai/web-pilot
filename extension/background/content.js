@@ -140,7 +140,7 @@ async function sendToContent(tabId, message, frameId = 0, timeoutMs = 10000) {
   try {
     return await sendOnce();
   } catch (firstError) {
-    const replaySafe = new Set(["ping", "readPage", "readText", "textStill", "placeFrames", "pressedFrame", "beginAction", "focusTakesText", "prepareClick", "watchPress", "finishPress", "prepareUpload", "loadPictures", "elementPoint", "viewport", "scrollSettled", "wait", "getHtml", "getText", "getAttr", "getValue", "exportStorage"]);
+    const replaySafe = new Set(["ping", "readPage", "readText", "textStill", "ready", "placeFrames", "pressedFrame", "beginAction", "focusTakesText", "prepareClick", "watchPress", "finishPress", "prepareUpload", "loadPictures", "elementPoint", "viewport", "scrollSettled", "wait", "getHtml", "getText", "getAttr", "getValue", "exportStorage"]);
     if (!replaySafe.has(message.type)) {
       const operation = message.action?.kind || message.type;
       throw Object.assign(new Error(`Execution outcome unknown for ${operation}; observe before retrying`), {

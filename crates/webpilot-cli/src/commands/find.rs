@@ -130,7 +130,7 @@ impl Act {
         }
     }
 
-    fn on(self, index: u32) -> Action {
+    fn on(&self, index: u32) -> Action {
         match self {
             Self::Click => Action::Click {
                 double: false,
@@ -140,15 +140,25 @@ impl Act {
             },
             Self::Fill(text) => Action::Type {
                 target: TextTarget::Element(index),
-                text,
+                text: text.clone(),
                 clear: true,
             },
-            Self::Select(option) => Action::Select { index, option },
+            Self::Select(option) => Action::Select {
+                index,
+                option: option.clone(),
+            },
             Self::Hover => Action::Hover {
                 target: Target::Element(index),
             },
         }
     }
+}
+
+fn is_stale(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(WebPilotError::StaleSnapshot { .. })
+    )
 }
 
 fn invalid(detail: impl Into<String>) -> anyhow::Error {
@@ -190,7 +200,40 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
         tag: args.tag,
         row: args.row,
     };
-    let (snapshot, matches) = look(transport, &filter, act.as_ref()).await?;
+    let mut looked_again = false;
+    let (snapshot, matches, effect) = loop {
+        let (snapshot, matches) = look(transport, &filter, act.as_ref()).await?;
+        let Some(act) = &act else {
+            break (snapshot, matches, None);
+        };
+        // Acting on the first of several would be a guess that nothing reports.
+        if matches.len() > 1 {
+            let listed: Vec<String> = matches
+                .iter()
+                .take(5)
+                .map(InteractiveElement::to_row)
+                .collect();
+            return Err(invalid(format!(
+                "{} elements match the filter; narrow it or act on one by index: {}{}",
+                matches.len(),
+                listed.join(", "),
+                if matches.len() > 5 { ", …" } else { "" }
+            )));
+        }
+        let action = Command::Action {
+            action: act.on(matches[0].index),
+            snapshot_id: snapshot.snapshot_id.clone(),
+            capture: args.capture,
+            accept_dialogs: false,
+            timeout_ms: None,
+        };
+        match Effect::of(transport, action).await {
+            // The page drew the match anew before it was acted on, as one that was still
+            // loading does.
+            Err(error) if !looked_again && is_stale(&error) => looked_again = true,
+            effect => break (snapshot, matches, Some(effect?)),
+        }
+    };
 
     // `find` renders only what it matched, which is what lets it reach an
     // element the capture's own listing left out — but a filter broad enough to
@@ -226,33 +269,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: FindArgs) -> Result<Comm
         human_lines.push(format!("Snapshot: {}{tab}", line_safe(id)));
     }
 
-    if let Some(act) = act {
-        // Acting on the first of several would be a guess that nothing reports.
-        if matches.len() > 1 {
-            let listed: Vec<String> = matches
-                .iter()
-                .take(5)
-                .map(InteractiveElement::to_row)
-                .collect();
-            return Err(invalid(format!(
-                "{} elements match the filter; narrow it or act on one by index: {}{}",
-                matches.len(),
-                listed.join(", "),
-                if matches.len() > 5 { ", …" } else { "" }
-            )));
-        }
-        let action = act.on(matches[0].index);
-        let effect = Effect::of(
-            transport,
-            Command::Action {
-                action,
-                snapshot_id: snapshot.snapshot_id.clone(),
-                capture: args.capture,
-                accept_dialogs: false,
-                timeout_ms: None,
-            },
-        )
-        .await?;
+    if let Some(effect) = effect {
         // The same facts a direct `action` reports: a click found by its text still
         // has to say that it left the page or opened a tab.
         let fields = effect.fields();
