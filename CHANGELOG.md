@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that needs more than the configured 15 seconds could not be opened.
 - `find --click --capture` and `--fill --capture` return the page after the action,
   as `action --capture` does. The MCP `browser_find` tool does so by default.
+- `capture --output PATH` chooses where the screenshot, PDF or accessibility tree
+  goes.
 - The listing shows the controls a page reveals on hover, marked `[transparent]`,
   and checkboxes and radios that only their label draws. They were left out without
   a word, or listed as a nameless `span`.

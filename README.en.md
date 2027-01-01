@@ -128,6 +128,7 @@ It leaves the pinned tab alone and does not bring your tab to the front.
 |---|---|
 | Read a page | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
 | Screenshot options | `capture --include screenshot` with `--full-page`, `--selector CSS` (that element only) or `--annotate` (draws the numbers) |
+| Choose where a file goes | `capture --include screenshot --output PATH` (also `pdf`, `accessibility`) |
 | Find elements | `find --role` · `--text` · `--label` · `--placeholder` · `--tag` |
 | Find and act | `find … --click` · `--fill VALUE` (only when exactly one matches); `--capture` also reads the result |
 | Act by number | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |

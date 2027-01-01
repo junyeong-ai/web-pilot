@@ -765,6 +765,7 @@ async fn call_tool<T: Transport>(
             capture::run(
                 transport,
                 capture::CaptureArgs {
+                    output: None,
                     include: vec![CaptureField::Dom],
                     url: Some(str_arg(args, "url")?),
                     accept_dialogs: bool_arg(args, "accept_dialogs")?,
@@ -795,6 +796,7 @@ async fn call_tool<T: Transport>(
             capture::run(
                 transport,
                 capture::CaptureArgs {
+                    output: None,
                     include,
                     url: None,
                     accept_dialogs: false,
@@ -817,6 +819,7 @@ async fn call_tool<T: Transport>(
             capture::run(
                 transport,
                 capture::CaptureArgs {
+                    output: None,
                     include: vec![CaptureField::Screenshot],
                     url: None,
                     accept_dialogs: false,
