@@ -683,7 +683,7 @@ async function handleUpload(tabId, action, snapshot_id) {
         }, frame.sessionId);
         const objectId = ev?.result?.objectId;
         if (!objectId) {
-          return { success: false, error: err("StaleSnapshot", `[${action.index}] left the DOM before upload`, { index: action.index }) };
+          return { success: false, error: err("StaleSnapshot", "The file input left the DOM before the upload", { index: action.index ?? 0 }) };
         }
         try {
           await cdpSendEffect(tid, "DOM.setFileInputFiles", { objectId, files: [action.path] }, "upload", frame.sessionId);

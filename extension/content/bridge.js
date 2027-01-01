@@ -2009,6 +2009,14 @@
     return { success: true };
   }
 
+  // The file input an upload without a number means.
+  function onlyFileInput() {
+    const inputs = collectInteractiveElements().all.filter((el) => el.tagName === "INPUT" && el.type === "file");
+    return inputs.length === 1
+      ? { el: inputs[0] }
+      : { error: err("InvalidArgument", `There are ${inputs.length} file inputs here, not one: capture, and name the one you mean by its number`) };
+  }
+
   // ── Element coords (drag) ────────────────────────────────────────────────
 
   function getElementCoords(msg) {
@@ -2094,7 +2102,7 @@
         // `requireActionable: false` — the standard upload UX hides the input, and
         // it sets over CDP regardless of paint; the `type === "file"` guard below
         // still rejects anything that isn't an actual file input.
-        const r = resolveIndex(msg.index, { requireActionable: false });
+        const r = msg.index == null ? onlyFileInput() : resolveIndex(msg.index, { requireActionable: false });
         if (r.error) return r.error;
         const el = r.el;
         if (!(el instanceof HTMLInputElement) || el.type !== "file") {

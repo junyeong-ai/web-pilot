@@ -83,9 +83,12 @@ pub enum Action {
         option: String,
     },
 
-    /// Upload a file to an `<input type=file>` element.
+    /// Attach a file to a file input.
+    #[command(allow_missing_positional = true)]
     Upload {
-        index: ElementIndex,
+        /// The input's number. Not needed when the page has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<ElementIndex>,
         path: std::path::PathBuf,
     },
 
@@ -166,7 +169,7 @@ impl Action {
             // Taken and ignored, it would read as a check that the page is still
             // the one observed.
             (None, Some(_)) => format!(
-                "snapshot_id says which snapshot an element's index came from, and {} takes no index",
+                "snapshot_id says which snapshot an element's index came from, and this {} names none",
                 self.kind()
             ),
             _ => return Ok(()),
@@ -183,8 +186,8 @@ impl Action {
             | Self::Hover { index }
             | Self::Focus { index }
             | Self::Select { index, .. }
-            | Self::Upload { index, .. }
             | Self::Drag { source: index, .. } => Some(*index),
+            Self::Upload { index, .. } => *index,
             Self::KeyPress { .. }
             | Self::Navigate { .. }
             | Self::Scroll { .. }
