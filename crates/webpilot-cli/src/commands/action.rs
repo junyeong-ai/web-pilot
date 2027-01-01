@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -23,7 +24,7 @@ pub struct ActionArgs {
     #[arg(long, global = true)]
     pub snapshot_id: Option<String>,
 
-    /// Auto-capture DOM after the action.
+    /// Then capture what is in view, as `capture` does.
     #[arg(long, global = true)]
     pub capture: bool,
 
@@ -39,35 +40,8 @@ pub struct ActionArgs {
 
 pub async fn run<T: Transport>(transport: &mut T, mut args: ActionArgs) -> Result<CommandOutput> {
     args.action.validate_snapshot(args.snapshot_id.as_deref())?;
-    // Resolve an upload path against the CLI's working directory and confirm it
-    // is a readable regular file BEFORE it crosses the wire. Otherwise a relative
-    // path would be re-interpreted against Chrome's own cwd (browser mode runs a
-    // separate Chrome), and a bad path would surface as a raw CDP error instead
-    // of a typed InvalidArgument. `canonicalize` proves the path resolves; a
-    // directory, a special file, or an unreadable file (mode 000) would still
-    // pass it and then fail deep in `DOM.setFileInputFiles` as an untyped `Other`
-    // (exit 1) — so confirm a regular, openable file here and fail as a typed
-    // `InvalidArgument` (exit 7) naming the path.
     if let Action::Upload { path, .. } = &mut args.action {
-        let resolved =
-            std::fs::canonicalize(&path).map_err(|e| webpilot::WebPilotError::InvalidArgument {
-                detail: format!("upload path not found: {} ({e})", path.display()),
-            })?;
-        if !std::fs::metadata(&resolved)
-            .map_err(|e| webpilot::WebPilotError::InvalidArgument {
-                detail: format!("upload path not readable: {} ({e})", resolved.display()),
-            })?
-            .is_file()
-        {
-            return Err(webpilot::WebPilotError::InvalidArgument {
-                detail: format!("upload path is not a regular file: {}", resolved.display()),
-            }
-            .into());
-        }
-        std::fs::File::open(&resolved).map_err(|e| webpilot::WebPilotError::InvalidArgument {
-            detail: format!("upload file not readable: {} ({e})", resolved.display()),
-        })?;
-        *path = resolved;
+        *path = readable_file(path)?;
     }
     let effect = Effect::of(
         transport,
@@ -81,10 +55,7 @@ pub async fn run<T: Transport>(transport: &mut T, mut args: ActionArgs) -> Resul
     )
     .await?;
     let fields = effect.fields();
-    let mut lines = vec![match &effect.tab_id {
-        Some(tab) => format!("OK in tab {}", line_safe(tab)),
-        None => "OK".to_owned(),
-    }];
+    let mut lines = vec![effect.success_line()];
     lines.extend(effect.lines());
     if let Some(snapshot) = effect.dom {
         return Ok(CommandOutput::dom(snapshot, fields));
@@ -95,6 +66,27 @@ pub async fn run<T: Transport>(transport: &mut T, mut args: ActionArgs) -> Resul
         json: json.into(),
         human: lines.join("\n"),
     })
+}
+
+/// The file an upload names, as Chrome, which runs elsewhere, can find it. One that
+/// cannot be read is refused here, where the reason is still known.
+fn readable_file(path: &Path) -> Result<PathBuf> {
+    let invalid = |what: &str, e: std::io::Error| webpilot::WebPilotError::InvalidArgument {
+        detail: format!("upload path {what}: {} ({e})", path.display()),
+    };
+    let resolved = std::fs::canonicalize(path).map_err(|e| invalid("not found", e))?;
+    let file = std::fs::File::open(&resolved).map_err(|e| invalid("not readable", e))?;
+    if !file
+        .metadata()
+        .map_err(|e| invalid("not readable", e))?
+        .is_file()
+    {
+        return Err(webpilot::WebPilotError::InvalidArgument {
+            detail: format!("upload path is not a regular file: {}", resolved.display()),
+        }
+        .into());
+    }
+    Ok(resolved)
 }
 
 /// What an action did, beyond having succeeded.
@@ -137,6 +129,14 @@ impl Effect {
             ),
             ResponseData::Error { error } => Err(error.into()),
             _ => anyhow::bail!("Unexpected response shape"),
+        }
+    }
+
+    /// That the action succeeded, and where.
+    pub fn success_line(&self) -> String {
+        match &self.tab_id {
+            Some(tab) => format!("OK in tab {}", line_safe(tab)),
+            None => "OK".to_owned(),
         }
     }
 
