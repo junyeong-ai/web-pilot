@@ -1142,8 +1142,22 @@ fn build_tool_specs() -> Value {
     let index = json!({
         "type": "integer",
         "minimum": 1,
-        "description": "Element index from the most recent snapshot's [N] markers.",
+        "description": "The element's number in the snapshot.",
     });
+    let target = |what: &str| {
+        json!({
+            "anyOf": [
+                { "type": "integer", "minimum": 1 },
+                {
+                    "type": "object",
+                    "properties": { "x": { "type": "number" }, "y": { "type": "number" } },
+                    "required": ["x", "y"],
+                    "additionalProperties": false,
+                },
+            ],
+            "description": format!("{what}: an element's number in the snapshot, or a point {{x, y}} of the page's viewport in CSS pixels, for what has no number."),
+        })
+    };
     let modifiers = json!({
         "type": "object",
         "description": "Optional modifier keys held during the input.",
@@ -1187,12 +1201,12 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_screenshot",
             "title": "Screenshot",
-            "description": "Capture a screenshot of the current page; returns the image and its saved path.",
+            "description": "Take a picture of what is in view. A position in it is a point of the page, divided by the scale the result names when there is one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "full_page": { "type": "boolean", "description": "Capture the entire scrollable area instead of the viewport.", "default": false },
-                    "annotate": { "type": "boolean", "description": "Take a new snapshot and draw its [N] labels on the interactive elements; the result carries that snapshot's listing and snapshot_id (viewport only; cannot be combined with full_page).", "default": false },
+                    "annotate": { "type": "boolean", "description": "Take a new snapshot, return it too, and draw its numbers on the elements (cannot be combined with full_page).", "default": false },
                     "selector": { "type": "string", "description": "CSS selector: capture only the first element it matches, wherever it is on the page (cannot be combined with full_page or annotate)." },
                 },
                 "additionalProperties": false,
@@ -1201,15 +1215,15 @@ fn build_tool_specs() -> Value {
         },
         {
             "name": "browser_click",
-            "title": "Click element",
-            "description": "Click the observed element using native pointer input. Requires its snapshot_id. Browser and platform modifier behavior applies.",
+            "title": "Click",
+            "description": "Click an element or a point, as a mouse does.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "index": index,
+                    "target": target("What to click"),
                     "modifiers": modifiers,
                 },
-                "required": ["index"],
+                "required": ["target"],
                 // The handler deserializes a strict `Action` (`deny_unknown_fields`),
                 // so the schema advertises that an unknown property is rejected
                 // rather than letting a client learn it only at runtime.
@@ -1219,15 +1233,18 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_type",
             "title": "Type text",
-            "description": "Type text into the element at the given index, then return the updated snapshot.",
+            "description": "Type text into an element, or key by key into whatever has the focus.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "index": index,
-                    "text": { "type": "string", "description": "Text to type." },
-                    "clear": { "type": "boolean", "description": "Replace the existing value instead of appending.", "default": false },
+                    "target": {
+                        "anyOf": [{ "type": "integer", "minimum": 1 }, { "const": "focus" }],
+                        "description": "The field's number in the snapshot, or focus for what has none, such as a spreadsheet cell drawn on a canvas and clicked by its point.",
+                    },
+                    "text": { "type": "string", "description": "Text to type. Into the focus, a line break presses Enter and a tab presses Tab." },
+                    "clear": { "type": "boolean", "description": "Replace the element's value instead of appending.", "default": false },
                 },
-                "required": ["index", "text"],
+                "required": ["target", "text"],
                 "additionalProperties": false,
             },
         },
@@ -1247,13 +1264,14 @@ fn build_tool_specs() -> Value {
         },
         {
             "name": "browser_scroll",
-            "title": "Scroll page",
-            "description": "Scroll the page up or down by a pixel amount.",
+            "title": "Scroll",
+            "description": "Scroll the page, or what lies in the middle of it when the page itself does not scroll.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "direction": { "type": "string", "enum": ["up", "down"] },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
                     "amount": { "type": "integer", "minimum": 1, "description": "Pixels to scroll.", "default": 600 },
+                    "over": target("Scroll what holds this instead; over a point the wheel turns, which also zooms a map"),
                 },
                 "required": ["direction"],
                 "additionalProperties": false,
@@ -1274,12 +1292,12 @@ fn build_tool_specs() -> Value {
         },
         {
             "name": "browser_hover",
-            "title": "Hover element",
-            "description": "Hover over the element at the given index (triggers hover menus and tooltips), then return the updated snapshot.",
+            "title": "Hover",
+            "description": "Move the pointer over an element or a point, which opens hover menus and tooltips.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "index": index },
-                "required": ["index"],
+                "properties": { "target": target("What to hover over") },
+                "required": ["target"],
                 "additionalProperties": false,
             },
             "annotations": { "destructiveHint": false, "idempotentHint": true },
@@ -1326,13 +1344,13 @@ fn build_tool_specs() -> Value {
         },
         {
             "name": "browser_drag",
-            "title": "Drag element",
-            "description": "Drag one element to another's position, then return the updated snapshot.",
+            "title": "Drag",
+            "description": "Press the button on one element or point, move to another, and release it there.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "source": { "type": "integer", "minimum": 1, "description": "Index of the element to drag." },
-                    "target": { "type": "integer", "minimum": 1, "description": "Index of the element to drop onto." },
+                    "source": target("Where the drag begins"),
+                    "target": target("Where it ends"),
                     "steps": { "type": "integer", "minimum": 1, "description": "Intermediate mouse-move steps.", "default": 5 },
                 },
                 "required": ["source", "target"],
@@ -1510,15 +1528,17 @@ fn build_tool_specs() -> Value {
                     | "browser_reload"
             )
         {
-            let indexed = properties.contains_key("index") || properties.contains_key("source");
+            let takes_element = ["index", "target", "source", "over"]
+                .iter()
+                .any(|key| properties.contains_key(*key));
             properties.insert("capture".into(), json!({"type":"boolean", "default":true, "description":"Return a snapshot of what is in view after the action."}));
             properties.insert("accept_dialogs".into(), json!({"type":"boolean", "default":false, "description":"Answer OK to the confirm, prompt and 'leave site?' dialogs this action raises; they are dismissed otherwise, and every dialog is reported."}));
-            if indexed {
+            if takes_element {
                 properties.insert("snapshot_id".into(), json!({"type":"string", "description":"The snapshot the element's number came from. Required with a number."}));
                 let required = tool["inputSchema"]["required"]
                     .as_array_mut()
                     .expect("requirements of a tool that takes an element");
-                if required.contains(&json!("index")) || required.contains(&json!("source")) {
+                if required.contains(&json!("index")) {
                     required.push(json!("snapshot_id"));
                 }
             }
@@ -1530,6 +1550,7 @@ fn build_tool_specs() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use webpilot::action::{Target, TextTarget};
 
     #[tokio::test]
     async fn control_messages_remain_responsive_and_cancel_waits() {
@@ -1741,7 +1762,7 @@ mod tests {
         let call = modern(
             3,
             "tools/call",
-            json!({ "name": "browser_click", "arguments": { "index": 1 } }),
+            json!({ "name": "browser_click", "arguments": {} }),
         );
         let reply = handle_line(&connect, &mut browser, &mut initialized, &call)
             .await
@@ -1753,7 +1774,7 @@ mod tests {
             result["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("snapshot_id"),
+                .contains("target"),
             "a schema rejection names what is wrong: {reply}"
         );
         assert!(
@@ -1916,11 +1937,11 @@ mod tests {
     #[test]
     fn argument_validation_rejects_unknown_and_missing_fields() {
         assert!(validate_tool_arguments("browser_snapshot", &json!({"hard": true})).is_err());
-        assert!(validate_tool_arguments("browser_click", &json!({"index": 1})).is_err());
-        assert!(
-            validate_tool_arguments("browser_click", &json!({"index": 1, "snapshot_id": "s"}))
-                .is_ok()
-        );
+        assert!(validate_tool_arguments("browser_click", &json!({})).is_err());
+        assert!(validate_tool_arguments("browser_click", &json!({"target": {"x": 1}})).is_err());
+        for target in [json!(1), json!({"x": 1, "y": 2.5})] {
+            assert!(validate_tool_arguments("browser_click", &json!({ "target": target })).is_ok());
+        }
         assert!(validate_tool_arguments("browser_snapshot", &json!({"include":["text"]})).is_ok());
     }
 
@@ -1974,7 +1995,7 @@ mod tests {
             std::mem::take(&mut *sent.lock().unwrap())
         };
         let click =
-            |snapshot_id: &str| json!({"index": 1, "snapshot_id": snapshot_id, "capture": false});
+            |snapshot_id: &str| json!({"target": 1, "snapshot_id": snapshot_id, "capture": false});
 
         assert_eq!(
             call("browser_snapshot", json!({"tab": "T2"})).await,
@@ -2060,11 +2081,11 @@ mod tests {
     #[test]
     fn build_action_fills_wire_defaults() {
         // `type` without `clear` → clear defaults to false.
-        let a = build_action("browser_type", &json!({ "index": 3, "text": "hi" })).unwrap();
+        let a = build_action("browser_type", &json!({ "target": 3, "text": "hi" })).unwrap();
         assert_eq!(
             a,
             Action::Type {
-                index: 3,
+                target: TextTarget::Element(3),
                 text: "hi".into(),
                 clear: false,
             }
@@ -2086,23 +2107,27 @@ mod tests {
         // drop here would make the advertised field a lie).
         let a = build_action(
             "browser_click",
-            &json!({ "index": 1, "modifiers": { "shift": true } }),
+            &json!({ "target": 1, "modifiers": { "shift": true } }),
         )
         .unwrap();
         match a {
-            Action::Click { index, modifiers } => {
-                assert_eq!(index, 1);
+            Action::Click { target, modifiers } => {
+                assert_eq!(target, Target::Element(1));
                 assert!(modifiers.shift && !modifiers.ctrl);
             }
             other => panic!("expected Click, got {other:?}"),
         }
         // `drag` without `steps` → the shared default applies.
-        let a = build_action("browser_drag", &json!({ "source": 1, "target": 2 })).unwrap();
+        let a = build_action(
+            "browser_drag",
+            &json!({ "source": 1, "target": { "x": 20, "y": 30.5 } }),
+        )
+        .unwrap();
         assert_eq!(
             a,
             Action::Drag {
-                source: 1,
-                target: 2,
+                source: Target::Element(1),
+                target: Target::Point { x: 20.0, y: 30.5 },
                 steps: 5,
             }
         );
@@ -2120,7 +2145,7 @@ mod tests {
 
     #[test]
     fn build_action_rejects_wrong_types() {
-        let err = build_action("browser_click", &json!({ "index": "not-a-number" }));
+        let err = build_action("browser_click", &json!({ "target": "not-a-number" }));
         assert!(matches!(err, Err(WebPilotError::InvalidArgument { .. })));
     }
 

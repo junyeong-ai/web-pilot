@@ -9,26 +9,91 @@ use serde::{Deserialize, Serialize};
 /// Index of an interactive element from the most recent capture.
 pub type ElementIndex = u32;
 
+/// Where a pointer goes: to a captured element, or to a point of the page's viewport
+/// in CSS pixels, for what has no element, such as a cell drawn on a canvas.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(untagged)]
+pub enum Target {
+    Element(ElementIndex),
+    #[serde(rename_all = "snake_case")]
+    Point {
+        x: f64,
+        y: f64,
+    },
+}
+
+impl std::str::FromStr for Target {
+    type Err = String;
+
+    /// An index, or `X,Y`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let parsed = match s.split_once(',') {
+            None => s.parse().ok().map(Self::Element),
+            Some((x, y)) => match (x.trim().parse(), y.trim().parse()) {
+                (Ok(x), Ok(y)) if f64::is_finite(x + y) => Some(Self::Point { x, y }),
+                _ => None,
+            },
+        };
+        parsed.ok_or_else(|| "expected an element index, such as 14, or a point as X,Y".into())
+    }
+}
+
+/// What typed text goes into: a captured element, or key by key whatever has the focus.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum TextTarget {
+    Focus,
+    #[serde(untagged)]
+    Element(ElementIndex),
+}
+
+impl std::str::FromStr for TextTarget {
+    type Err = String;
+
+    /// An index, or `focus`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "focus" => Ok(Self::Focus),
+            _ => s
+                .parse()
+                .map(Self::Element)
+                .map_err(|_| "expected an element index, such as 14, or the word focus".to_owned()),
+        }
+    }
+}
+
+impl Target {
+    fn index(self) -> Option<ElementIndex> {
+        match self {
+            Self::Element(index) => Some(index),
+            Self::Point { .. } => None,
+        }
+    }
+}
+
 /// Browser action.
 #[derive(Subcommand, Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    /// Click a captured element using native pointer input.
+    /// Click an element, or a point of the page.
     Click {
-        index: ElementIndex,
+        /// An element's number, or a point of the viewport in CSS pixels.
+        #[arg(value_name = "INDEX|X,Y")]
+        target: Target,
         #[command(flatten)]
         #[serde(default)]
         modifiers: Modifiers,
     },
 
-    /// Type text into an element.
+    /// Type text into an element, or key by key into whatever has the focus.
     Type {
-        index: ElementIndex,
+        #[arg(value_name = "INDEX|focus")]
+        target: TextTarget,
         // Typed text legitimately starts with `-` (e.g. a negative number) —
         // accept it as the value, not a flag. `--clear` still parses after it.
         #[arg(allow_hyphen_values = true)]
         text: String,
-        /// Replace existing value instead of appending.
+        /// Replace the element's value instead of appending.
         #[arg(long)]
         #[serde(default)]
         clear: bool,
@@ -49,12 +114,17 @@ pub enum Action {
     /// Navigate to a URL.
     Navigate { url: String },
 
-    /// Scroll the page.
+    /// Scroll the page, or what lies in the middle of it when the page itself does not scroll.
     Scroll {
         direction: ScrollDir,
         #[arg(long, default_value_t = default_scroll_amount())]
         #[serde(default = "default_scroll_amount")]
         amount: u32,
+        /// Scroll what holds this element instead, or turn the wheel at this point,
+        /// which also zooms a map.
+        #[arg(long, value_name = "INDEX|X,Y")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        over: Option<Target>,
     },
 
     /// Scroll until an element is in view.
@@ -70,8 +140,12 @@ pub enum Action {
     /// Reload the page.
     Reload,
 
-    /// Hover over an element.
-    Hover { index: ElementIndex },
+    /// Hover over an element, or a point of the page.
+    Hover {
+        /// An element's number, or a point of the viewport in CSS pixels.
+        #[arg(value_name = "INDEX|X,Y")]
+        target: Target,
+    },
 
     /// Focus an element.
     Focus { index: ElementIndex },
@@ -92,10 +166,14 @@ pub enum Action {
         path: std::path::PathBuf,
     },
 
-    /// Drag one element to another's position.
+    /// Drag from one element or point of the page to another.
     Drag {
-        source: ElementIndex,
-        target: ElementIndex,
+        /// An element's number, or a point of the viewport in CSS pixels.
+        #[arg(value_name = "INDEX|X,Y")]
+        source: Target,
+        /// The same, for where it ends.
+        #[arg(value_name = "INDEX|X,Y")]
+        target: Target,
         #[arg(long, default_value_t = default_drag_steps())]
         #[serde(default = "default_drag_steps")]
         steps: u32,
@@ -107,6 +185,8 @@ pub enum Action {
 pub enum ScrollDir {
     Up,
     Down,
+    Left,
+    Right,
 }
 
 /// Modifier keys for `KeyPress` and `Click`.
@@ -160,41 +240,55 @@ serde_plain::derive_display_from_serialize!(ActionKind);
 serde_plain::derive_fromstr_from_deserialize!(ActionKind);
 
 impl Action {
-    pub fn validate_snapshot(&self, snapshot_id: Option<&str>) -> Result<(), crate::WebPilotError> {
-        let detail = match (self.index(), snapshot_id) {
-            (Some(_), None | Some("")) => {
-                "an action on an element needs the snapshot_id its index came from (--snapshot-id ID)"
-                    .into()
+    /// Refuse what the types allow and no action means.
+    pub fn validate(&self, snapshot_id: Option<&str>) -> Result<(), crate::WebPilotError> {
+        let invalid = |detail: String| Err(crate::WebPilotError::InvalidArgument { detail });
+        if matches!(
+            self,
+            Self::Type {
+                target: TextTarget::Focus,
+                clear: true,
+                ..
             }
+        ) {
+            return invalid("clear replaces the value of an element; name it by its index".into());
+        }
+        match (self.elements().next(), snapshot_id) {
+            (Some(_), None | Some("")) => invalid(
+                "an action on an element needs the snapshot_id its index came from (--snapshot-id ID)"
+                    .into(),
+            ),
             // Taken and ignored, it would read as a check that the page is still
             // the one observed.
-            (None, Some(_)) => format!(
-                "snapshot_id says which snapshot an element's index came from, and this {} names none",
+            (None, Some(_)) => invalid(format!(
+                "snapshot_id says which snapshot an element's index came from, and this {} names no element",
                 self.kind()
-            ),
-            _ => return Ok(()),
-        };
-        Err(crate::WebPilotError::InvalidArgument { detail })
+            )),
+            _ => Ok(()),
+        }
     }
 
-    /// The control the action acts on; a drag's is the one it takes hold of.
-    pub fn index(&self) -> Option<ElementIndex> {
-        match self {
-            Self::Click { index, .. }
-            | Self::Type { index, .. }
-            | Self::ScrollTo { index }
-            | Self::Hover { index }
-            | Self::Focus { index }
-            | Self::Select { index, .. }
-            | Self::Drag { source: index, .. } => Some(*index),
-            Self::Upload { index, .. } => *index,
+    /// The captured elements the action names.
+    pub fn elements(&self) -> impl Iterator<Item = ElementIndex> {
+        let named = match *self {
+            Self::Click { target, .. } | Self::Hover { target } => [target.index(), None],
+            Self::Scroll { over, .. } => [over.and_then(Target::index), None],
+            Self::Drag { source, target, .. } => [source.index(), target.index()],
+            Self::Upload { index, .. } => [index, None],
+            Self::Type { target, .. } => match target {
+                TextTarget::Element(index) => [Some(index), None],
+                TextTarget::Focus => [None, None],
+            },
+            Self::ScrollTo { index } | Self::Focus { index } | Self::Select { index, .. } => {
+                [Some(index), None]
+            }
             Self::KeyPress { .. }
             | Self::Navigate { .. }
-            | Self::Scroll { .. }
             | Self::Back
             | Self::Forward
-            | Self::Reload => None,
-        }
+            | Self::Reload => [None, None],
+        };
+        named.into_iter().flatten()
     }
 
     /// Whether the action loads a page rather than acting on the one that is there.
@@ -241,12 +335,54 @@ mod tests {
     #[test]
     fn action_serializes_with_kind_tag() {
         let a = Action::Click {
-            index: 3,
+            target: Target::Element(3),
             modifiers: Default::default(),
         };
         let v = serde_json::to_value(&a).unwrap();
         assert_eq!(v["kind"], "click");
-        assert_eq!(v["index"], 3);
+        assert_eq!(v["target"], 3);
+    }
+
+    #[test]
+    fn a_target_is_an_index_or_a_point() {
+        assert_eq!("14".parse(), Ok(Target::Element(14)));
+        assert_eq!("320, 24.5".parse(), Ok(Target::Point { x: 320.0, y: 24.5 }));
+        for bad in ["", "x", "1,", "1,2,3", "-1"] {
+            assert!(bad.parse::<Target>().is_err(), "{bad}");
+        }
+        for target in [Target::Element(14), Target::Point { x: 1.0, y: 2.0 }] {
+            let wire = serde_json::to_value(target).unwrap();
+            assert_eq!(serde_json::from_value::<Target>(wire).unwrap(), target);
+        }
+        for (word, target) in [
+            ("focus", TextTarget::Focus),
+            ("14", TextTarget::Element(14)),
+        ] {
+            assert_eq!(word.parse(), Ok(target));
+            let wire = serde_json::to_value(target).unwrap();
+            assert_eq!(wire.to_string().trim_matches('"'), word);
+            assert_eq!(serde_json::from_value::<TextTarget>(wire).unwrap(), target);
+        }
+    }
+
+    #[test]
+    fn a_snapshot_goes_with_an_element_and_only_with_one() {
+        let click = |target| Action::Click {
+            target,
+            modifiers: Default::default(),
+        };
+        let (element, point) = (
+            click(Target::Element(1)),
+            click(Target::Point { x: 1.0, y: 1.0 }),
+        );
+        assert!(element.validate(Some("s")).is_ok() && element.validate(None).is_err());
+        assert!(point.validate(None).is_ok() && point.validate(Some("s")).is_err());
+        let replace = Action::Type {
+            target: TextTarget::Focus,
+            text: "x".into(),
+            clear: true,
+        };
+        assert!(replace.validate(None).is_err());
     }
 
     #[test]
@@ -254,6 +390,7 @@ mod tests {
         let a = Action::Scroll {
             direction: ScrollDir::Down,
             amount: 600,
+            over: None,
         };
         let v = serde_json::to_value(&a).unwrap();
         assert_eq!(v["direction"], "down");
@@ -286,8 +423,8 @@ mod tests {
         assert_eq!(Action::Back.kind(), ActionKind::Back);
         assert_eq!(
             Action::Drag {
-                source: 1,
-                target: 2,
+                source: Target::Element(1),
+                target: Target::Element(2),
                 steps: 5
             }
             .kind(),

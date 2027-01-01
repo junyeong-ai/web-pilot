@@ -4664,6 +4664,7 @@ fn headless_behavioral_flow() {
     common::assert_wait_contract(|args| fx.run(args), &base);
     common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_pointer_contract(|args| fx.run(args), &base);
+    common::assert_point_contract(|args| fx.run(args), &base);
 
     // A control that takes a press is listed whether or not it is painted, and two
     // that read the same say which row they are in. What only holds controls is

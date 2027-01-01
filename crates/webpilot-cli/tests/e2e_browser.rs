@@ -2057,6 +2057,7 @@ fn browser_behavioral_flow() {
     common::assert_wait_contract(|args| fx.run(args), &base);
     common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_pointer_contract(|args| fx.run(args), &base);
+    common::assert_point_contract(|args| fx.run(args), &base);
     common::assert_navigation_wait_contract(|args| fx.run(args), &base);
     common::assert_observation_contract(|args| fx.run(args), &base);
     drop(fx);

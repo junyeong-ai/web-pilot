@@ -350,7 +350,7 @@ fn mcp_long_lived_transport_flow() {
     );
     let routed = mcp.tool(
         "browser_click",
-        json!({"index": index, "snapshot_id": snapshot_id, "capture": false}),
+        json!({"target": index, "snapshot_id": snapshot_id, "capture": false}),
     );
     assert!(
         routed.ok(),
@@ -382,7 +382,7 @@ fn mcp_long_lived_transport_flow() {
     let (index, snapshot_id) = found_match(&receipt.text());
     let loaded = mcp.tool(
         "browser_click",
-        json!({"index": index, "snapshot_id": snapshot_id}),
+        json!({"target": index, "snapshot_id": snapshot_id}),
     );
     assert!(
         loaded.ok() && loaded.text().contains("on framed2"),
@@ -532,7 +532,7 @@ fn mcp_long_lived_transport_flow() {
     let (index, snapshot_id) = found_match(&found.text());
     let clicked = mcp.tool(
         "browser_click",
-        json!({"index":index,"snapshot_id":snapshot_id,"capture":false}),
+        json!({"target": index,"snapshot_id":snapshot_id,"capture":false}),
     );
     assert!(clicked.ok(), "{}", clicked.text());
 

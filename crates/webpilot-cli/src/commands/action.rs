@@ -39,7 +39,7 @@ pub struct ActionArgs {
 }
 
 pub async fn run<T: Transport>(transport: &mut T, mut args: ActionArgs) -> Result<CommandOutput> {
-    args.action.validate_snapshot(args.snapshot_id.as_deref())?;
+    args.action.validate(args.snapshot_id.as_deref())?;
     if let Action::Upload { path, .. } = &mut args.action {
         *path = readable_file(path)?;
     }

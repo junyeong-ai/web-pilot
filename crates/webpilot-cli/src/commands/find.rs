@@ -1,10 +1,10 @@
 use anyhow::Result;
 use clap::Args;
-use webpilot::Action;
 use webpilot::capture::{CaptureField, CaptureOpts};
 use webpilot::protocol::{Command, ResponseData};
 use webpilot::snapshot::{ElementFilter, InteractiveElement};
 use webpilot::types::line_safe;
+use webpilot::{Action, Target, TextTarget};
 
 use super::action::Effect;
 use crate::output::CommandOutput;
@@ -122,16 +122,18 @@ impl Act {
     fn on(self, index: u32) -> Action {
         match self {
             Self::Click => Action::Click {
-                index,
+                target: Target::Element(index),
                 modifiers: Default::default(),
             },
             Self::Fill(text) => Action::Type {
-                index,
+                target: TextTarget::Element(index),
                 text,
                 clear: true,
             },
             Self::Select(option) => Action::Select { index, option },
-            Self::Hover => Action::Hover { index },
+            Self::Hover => Action::Hover {
+                target: Target::Element(index),
+            },
         }
     }
 }

@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use webpilot::protocol::ResponseData;
 use webpilot::types::Download;
-use webpilot::{Action, WebPilotError};
+use webpilot::{Action, ScrollDir, Target, TextTarget, WebPilotError};
 
 use super::LocalTransport;
 use super::page::PageRead;
@@ -149,7 +149,10 @@ impl LocalTransport {
         // unable to download is how one gets missed.
         let mut download_events = self.browser.subscribe_events();
         if !action.leaves_page() {
-            self.begin_action(action.index(), snapshot_id).await?;
+            // A drag between two elements may cross frames, so it enters neither's.
+            let mut elements = action.elements();
+            let only = elements.next().filter(|_| elements.next().is_none());
+            self.begin_action(only, snapshot_id).await?;
         }
         match &action {
             Action::Navigate { url } => {
@@ -238,11 +241,45 @@ impl LocalTransport {
                 let downloads = self.downloads_from(&mut download_events, false).await;
                 return Ok(self.settled_action_result(capture, None, downloads).await);
             }
-            Action::Hover { index } => {
-                // Browser-input mouse move so CSS `:hover` actually fires.
-                // Bridge.js dispatchEvent only triggers JS listeners, not the
-                // internal hover state.
-                self.do_hover(*index, snapshot_id).await?;
+            Action::Hover { target } => {
+                // Native input, which a synthetic event is not: only it makes the page
+                // match `:hover`.
+                let (x, y) = self.page_point(*target, snapshot_id, true).await?;
+                self.page
+                    .send(
+                        "Input.dispatchMouseEvent",
+                        Some(json!({"type": "mouseMoved", "x": x, "y": y, "button": "none"})),
+                    )
+                    .await?;
+                let downloads = self.downloads_from(&mut download_events, false).await;
+                return Ok(self.settled_action_result(capture, None, downloads).await);
+            }
+            Action::Scroll {
+                direction,
+                amount,
+                over: Some(point @ Target::Point { .. }),
+            } => {
+                let (x, y) = self.page_point(*point, None, false).await?;
+                let amount = f64::from(*amount);
+                let (dx, dy) = match direction {
+                    ScrollDir::Up => (0.0, -amount),
+                    ScrollDir::Down => (0.0, amount),
+                    ScrollDir::Left => (-amount, 0.0),
+                    ScrollDir::Right => (amount, 0.0),
+                };
+                let wheel =
+                    json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy});
+                self.page
+                    .send("Input.dispatchMouseEvent", Some(wheel))
+                    .await
+                    .map_err(|error| super::unconfirmed_effect(error, "scroll"))?;
+                let _ = self
+                    .invoke_bridge_in(
+                        &self.main_frame_id,
+                        &json!({"type": "scrollSettled"}),
+                        super::PROBE,
+                    )
+                    .await;
                 let downloads = self.downloads_from(&mut download_events, false).await;
                 return Ok(self.settled_action_result(capture, None, downloads).await);
             }
@@ -303,10 +340,25 @@ impl LocalTransport {
                 let action_json = serde_json::to_value(&action)?;
                 // Without a context to act in nothing was sent, so the outcome is known.
                 self.bridge_context_id().await?;
-                let raw = if let Action::Click { index, modifiers } = &action {
-                    self.do_click(*index, modifiers, snapshot_id).await?
-                } else if let Action::Type { .. } = &action {
-                    self.do_type(&action_json, snapshot_id).await?
+                let raw = if let Action::Click { target, modifiers } = &action {
+                    match target {
+                        Target::Element(index) => {
+                            self.do_click(*index, modifiers, snapshot_id).await?
+                        }
+                        Target::Point { .. } => self.click_point(*target, modifiers).await?,
+                    }
+                } else if let Action::Type {
+                    target,
+                    text,
+                    clear,
+                } = &action
+                {
+                    match target {
+                        TextTarget::Element(index) => {
+                            self.do_type(*index, text, *clear, snapshot_id).await?
+                        }
+                        TextTarget::Focus => self.type_into_focus(text).await?,
+                    }
                 } else {
                     self
                     .invoke_bridge(&json!({"type": "executeAction", "action": action_json, "snapshot_id": snapshot_id}))
@@ -540,11 +592,18 @@ impl LocalTransport {
     /// typed control (number, date, …) takes its value there — and any text it
     /// hands back goes in as native input, so the page sees the trusted
     /// `beforeinput`/`input` of real typing (browser-mode twin: `dispatchType`).
-    async fn do_type(&self, action: &Value, snapshot_id: Option<&str>) -> Result<Value> {
+    async fn do_type(
+        &self,
+        index: u32,
+        text: &str,
+        clear: bool,
+        snapshot_id: Option<&str>,
+    ) -> Result<Value> {
         let ready = self
-            .invoke_bridge(
-                &json!({"type": "prepareType", "action": action, "snapshot_id": snapshot_id}),
-            )
+            .invoke_bridge(&json!({
+                "type": "prepareType", "index": index, "text": text, "clear": clear,
+                "snapshot_id": snapshot_id,
+            }))
             .await
             .map_err(|error| super::unconfirmed_effect(error, "type"))?;
         let prepared = Self::parse_bridge_response(ready.clone())?;
@@ -555,6 +614,29 @@ impl LocalTransport {
                 .map_err(|error| super::unconfirmed_effect(error, "type"))?;
         }
         Ok(ready)
+    }
+
+    /// Type key by key into whatever has the focus: an application that draws its own
+    /// fields follows keys, not inserted text.
+    async fn type_into_focus(&self, text: &str) -> Result<Value> {
+        // The page knows what has the focus, also when that is inside an iframe.
+        let request = json!({ "type": "focusTakesText" });
+        let limit = webpilot::settings::timeouts().cdp_send;
+        Self::parse_bridge_response(
+            self.invoke_bridge_in(&self.main_frame_id, &request, limit)
+                .await?,
+        )?;
+        for c in text.chars() {
+            let key = match c {
+                '\n' => "Enter".to_owned(),
+                '\t' => "Tab".to_owned(),
+                c => c.to_string(),
+            };
+            self.do_key_press(&key, &webpilot::action::Modifiers::default())
+                .await
+                .map_err(|error| super::unconfirmed_effect(error, "type"))?;
+        }
+        Ok(json!({ "success": true, "navigates": text.contains('\n') }))
     }
 
     async fn do_click(
@@ -597,7 +679,7 @@ impl LocalTransport {
             if prepare(true).await?["point"] != prep["point"] {
                 return Err(moved().into());
             }
-            let placement = self.frame_placement().await?;
+            let placement = self.frame_placement(self.scoped_frame().await).await?;
             let (point, viewport) = (measured(&prep, "point")?, viewport(&prep)?);
             let (x, y) = placement.in_host(point, viewport);
             let (page_x, page_y) = placement.on_page(point, viewport);
@@ -708,28 +790,96 @@ impl LocalTransport {
         Ok(())
     }
 
-    async fn do_hover(&self, index: u32, snapshot_id: Option<&str>) -> Result<()> {
-        // Resolve the visible-element center via bridge (uses the same
-        // index space that capture exposes), then move the cursor there
-        // through CDP's input layer. This is what activates `:hover`.
-        let coords = self
-            .invoke_bridge(&serde_json::json!({
-                "type": "getElementCoords",
-                "snapshot_id": snapshot_id,
-                "source": index,
-                "target": index,
-            }))
-            .await?;
-        let resp = Self::parse_bridge_response(coords)?;
-        let placement = self.frame_placement().await?;
-        let (x, y) = placement.on_page(measured(&resp, "source")?, viewport(&resp)?);
-        self.page
+    /// Click whatever the page has at a point. It names no element, so nothing says
+    /// whether the page still has there what the agent saw.
+    async fn click_point(
+        &self,
+        target: Target,
+        modifiers: &webpilot::action::Modifiers,
+    ) -> Result<Value> {
+        let (x, y) = self.page_point(target, None, false).await?;
+        let main = self.main_frame_id.clone();
+        let tell = |kind: &str| {
+            let message = json!({ "type": kind });
+            let main = &main;
+            async move { self.invoke_bridge_in(main, &message, super::PROBE).await }
+        };
+        tell("watchClick").await?;
+        let event = |kind: &str| {
+            let params = json!({
+                "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1,
+                "modifiers": modifier_mask(modifiers),
+            });
+            self.page.send("Input.dispatchMouseEvent", Some(params))
+        };
+        let moved = self
+            .page
             .send(
                 "Input.dispatchMouseEvent",
-                Some(json!({"type": "mouseMoved", "x": x, "y": y, "button": "none"})),
+                Some(json!({"type": "mouseMoved", "x": x, "y": y, "modifiers": modifier_mask(modifiers)})),
             )
+            .await;
+        let clicked = match moved {
+            Ok(_) => {
+                let pressed = event("mousePressed").await;
+                let released = event("mouseReleased").await;
+                pressed
+                    .and(released)
+                    .map_err(|error| super::unconfirmed_effect(error, "click").into())
+            }
+            Err(error) => Err(error),
+        };
+        let effects = tell("finishClick").await;
+        let _ = tell("clearPointer").await;
+        clicked?;
+        Ok(effects.unwrap_or_else(|_| json!({})))
+    }
+
+    /// The point of the page's viewport that a pointer goes to for `target`, scrolled
+    /// into view first when `reveal` says so.
+    async fn page_point(
+        &self,
+        target: Target,
+        snapshot_id: Option<&str>,
+        reveal: bool,
+    ) -> Result<(f64, f64)> {
+        let (x, y) = match target {
+            Target::Point { x, y } => (x, y),
+            Target::Element(index) => {
+                let frame = self.frame_holding(index, snapshot_id).await?;
+                let request = json!({
+                    "type": "elementPoint", "index": index, "snapshot_id": snapshot_id, "reveal": reveal,
+                });
+                let limit = webpilot::settings::timeouts().cdp_send;
+                let answer = self.invoke_bridge_in(&frame, &request, limit).await?;
+                let answer = Self::parse_bridge_response(answer)?;
+                let placement = self.frame_placement(frame).await?;
+                placement.on_page(measured(&answer, "point")?, viewport(&answer)?)
+            }
+        };
+        let page = self.page_viewport().await?;
+        if x >= 0.0 && y >= 0.0 && x < page.width && y < page.height {
+            return Ok((x, y));
+        }
+        Err(WebPilotError::InvalidArgument {
+            detail: format!(
+                "({x}, {y}) is outside the {}x{} viewport of the page",
+                page.width, page.height
+            ),
+        }
+        .into())
+    }
+
+    /// The viewport of the page, whichever frame commands act in.
+    pub(super) async fn page_viewport(&self) -> Result<PageViewport> {
+        let request = json!({ "type": "viewport" });
+        let limit = webpilot::settings::timeouts().cdp_send;
+        let answer = self
+            .invoke_bridge_in(&self.main_frame_id, &request, limit)
             .await?;
-        Ok(())
+        Ok(serde_json::from_value(Self::parse_bridge_response(
+            answer,
+        )?)?)
     }
 
     /// Where the acted-on page's main frame ended up after an action, given
@@ -1308,24 +1458,33 @@ impl LocalTransport {
 
     async fn do_drag(
         &self,
-        source: u32,
-        target: u32,
+        source: Target,
+        target: Target,
         steps: u32,
         snapshot_id: Option<&str>,
     ) -> Result<()> {
-        let ends = self
-            .invoke_bridge(&json!({
-                "type": "getElementCoords",
-                "snapshot_id": snapshot_id,
-                "source": source,
-                "target": target,
-            }))
-            .await?;
-        let resp = Self::parse_bridge_response(ends)?;
-        let placement = self.frame_placement().await?;
-        let viewport = viewport(&resp)?;
-        let (sx, sy) = placement.on_page(measured(&resp, "source")?, viewport);
-        let (tx, ty) = placement.on_page(measured(&resp, "target")?, viewport);
+        // Both ends have to be in view at once, so each is brought there before either
+        // is measured; the second may have taken the first out again.
+        for end in [source, target] {
+            if matches!(end, Target::Element(_)) {
+                self.page_point(end, snapshot_id, true).await?;
+            }
+        }
+        let apart = |error: anyhow::Error| match error.downcast_ref() {
+            Some(WebPilotError::InvalidArgument { detail }) => WebPilotError::InvalidArgument {
+                detail: format!("{detail}: the ends of a drag must be in view together"),
+            }
+            .into(),
+            _ => error,
+        };
+        let (sx, sy) = self
+            .page_point(source, snapshot_id, false)
+            .await
+            .map_err(apart)?;
+        let (tx, ty) = self
+            .page_point(target, snapshot_id, false)
+            .await
+            .map_err(apart)?;
 
         // `buttons` (the held-button bitmask, 1 = left) must accompany every
         // event of the gesture: CDP tracks the drag through it, and a move
@@ -1380,6 +1539,14 @@ impl LocalTransport {
         release?;
         Ok(())
     }
+}
+
+/// The viewport of the page in CSS pixels, and the device pixels to one of them.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+pub(super) struct PageViewport {
+    width: f64,
+    height: f64,
+    pub(super) scale: f64,
 }
 
 /// A point the bridge measured. It always returns one on success (a failure is

@@ -18,17 +18,37 @@ pub struct ScreenshotResult {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
-    /// Downscale ratio applied to fit the long-edge cap (saved ÷ captured) —
-    /// `1.0` when the capture was saved as-is. Callers surface it so pixel
-    /// coordinates measured on the saved image can be mapped back to page
-    /// pixels (`coord / scale`); a silent downscale would break that math.
+    /// Image pixels per CSS pixel of the page: what a position in the image is
+    /// divided by to become a point of the page.
     pub scale: f64,
     pub bytes: usize,
     pub estimated_tokens: u32,
 }
 
-/// Process a base64-encoded screenshot: decode, resize, save to file.
-pub fn process_and_save(b64_data: &str, dest: &Path) -> Result<ScreenshotResult, ScreenshotError> {
+/// The detail a screen with more than one pixel to a CSS pixel has to keep for an image
+/// to be worth a scale of its own.
+const WORTHWHILE_DETAIL: f64 = 1.5;
+
+/// The scale to save an image at whose long edge is `long_edge` pixels, `device_scale` of
+/// them to a CSS pixel: as sharp as `max_long_edge` allows, but one to one when what is
+/// left of the extra detail is little, so that a position in the image is the point of
+/// the page.
+fn saved_scale(long_edge: u32, device_scale: f64, max_long_edge: u32) -> f64 {
+    let fitting = device_scale * (f64::from(max_long_edge) / f64::from(long_edge)).min(1.0);
+    if (1.0..WORTHWHILE_DETAIL).contains(&fitting) {
+        1.0
+    } else {
+        fitting
+    }
+}
+
+/// Process a base64-encoded screenshot with `device_scale` pixels to a CSS pixel: decode,
+/// resize, save to file.
+pub fn process_and_save(
+    b64_data: &str,
+    device_scale: f64,
+    dest: &Path,
+) -> Result<ScreenshotResult, ScreenshotError> {
     // Decode base64
     let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_data)
         .map_err(|e| ScreenshotError::Decode(e.to_string()))?;
@@ -42,21 +62,12 @@ pub fn process_and_save(b64_data: &str, dest: &Path) -> Result<ScreenshotResult,
 
     let (orig_w, orig_h) = (img.width(), img.height());
 
-    // Resize if needed
     let max_long_edge = crate::settings::get().capture.screenshot_max_long_edge;
-    let long_edge = orig_w.max(orig_h);
-    let (new_w, new_h, scale) = if long_edge > max_long_edge {
-        let scale = max_long_edge as f64 / long_edge as f64;
-        // Clamp to at least 1px: an extreme aspect ratio can round the short
-        // edge to 0, which would make the resize step fail.
-        (
-            ((orig_w as f64 * scale).round() as u32).max(1),
-            ((orig_h as f64 * scale).round() as u32).max(1),
-            scale,
-        )
-    } else {
-        (orig_w, orig_h, 1.0)
-    };
+    let scale = saved_scale(orig_w.max(orig_h), device_scale, max_long_edge);
+    // At least 1px: an extreme aspect ratio can round the short edge to 0, which would
+    // make the resize step fail.
+    let side = |px: u32| ((f64::from(px) * scale / device_scale).round() as u32).max(1);
+    let (new_w, new_h) = (side(orig_w), side(orig_h));
 
     // Always emit PNG bytes for the `.png` artifact — browser-mode captures
     // arrive as JPEG, so writing the raw bytes would mislabel the file.
@@ -152,7 +163,7 @@ mod tests {
         ));
         let b64 = encode_b64(&img, image::ImageFormat::Jpeg);
 
-        let info = process_and_save(&b64, &dest).unwrap();
+        let info = process_and_save(&b64, 1.0, &dest).unwrap();
 
         let bytes = std::fs::read(&info.path).unwrap();
         assert_eq!(
@@ -176,7 +187,7 @@ mod tests {
         ));
         let b64 = encode_b64(&img, image::ImageFormat::Png);
 
-        let info = process_and_save(&b64, &dest).unwrap();
+        let info = process_and_save(&b64, 1.0, &dest).unwrap();
 
         assert_eq!(
             info.width,
@@ -184,6 +195,16 @@ mod tests {
         );
         assert!(info.height >= 1, "short edge must clamp to at least 1px");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn little_extra_detail_is_given_up_for_a_scale_of_one() {
+        // A retina laptop, a small window on it, an element there, a tall page.
+        assert_eq!(saved_scale(2880, 2.0, 1568), 1.0);
+        assert_eq!(saved_scale(1568, 2.0, 1568), 2.0);
+        assert_eq!(saved_scale(400, 2.0, 1568), 2.0);
+        assert_eq!(saved_scale(3136, 1.0, 1568), 0.5);
+        assert_eq!(saved_scale(1280, 1.0, 1568), 1.0);
     }
 
     /// An oversized capture is downscaled to the long-edge cap and stays PNG.
@@ -198,7 +219,7 @@ mod tests {
         ));
         let b64 = encode_b64(&img, image::ImageFormat::Png);
 
-        let info = process_and_save(&b64, &dest).unwrap();
+        let info = process_and_save(&b64, 1.0, &dest).unwrap();
 
         assert_eq!(
             info.width,

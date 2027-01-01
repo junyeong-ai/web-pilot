@@ -324,7 +324,7 @@ mod tests {
         // A string index is what the loose JS bridge would coerce-and-run; the
         // strict typed parse must reject it as InvalidArgument so it is never
         // forwarded to the browser.
-        let bad = serde_json::json!({"type": "Action", "action": {"kind": "click", "index": "1"}});
+        let bad = serde_json::json!({"type": "Action", "action": {"kind": "click", "target": "1"}});
         let err = parse_and_enforce(&bad).expect_err("string index must be rejected");
         assert!(matches!(err, WebPilotError::InvalidArgument { .. }));
         assert_eq!(err.exit_code(), 7);

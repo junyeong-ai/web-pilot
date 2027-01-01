@@ -267,6 +267,22 @@ pub const VIEW: &str = r#"<!doctype html><html><head><title>view</title></head><
 document.querySelector("[title]").src = location.origin.replace("127.0.0.1", "localhost") + "/crosschild"</script>
 </body></html>"#;
 
+/// An application that draws its content: a canvas that takes the pointer and the keys,
+/// a pane that scrolls while the page itself does not, and a form of one control each.
+pub const DRAWN: &str = r#"<!doctype html><html><head><title>drawn</title><style>
+html,body{margin:0;height:100%;overflow:hidden} body>*{position:absolute;margin:0}
+canvas{top:40px} #pane{left:320px;top:40px;width:900px;height:400px;overflow:auto;scroll-behavior:smooth}
+#pane div{height:3000px} #form{left:320px} a{left:10px;top:10px}</style></head><body>
+<canvas width="300" height="300" tabindex="0"></canvas><div id="pane"><div>Rows</div></div>
+<form id="form"><select><option>Free</option><option>Team</option></select><input type="file"></form>
+<a href="/second">Leave</a>
+<script>window.done = []; const canvas = document.querySelector("canvas");
+for (const type of ["mousedown", "mouseup"]) canvas.addEventListener(type, (e) => done.push(`${type} ${e.offsetX},${e.offsetY}`));
+canvas.addEventListener("keydown", (e) => done.push(e.key));
+canvas.addEventListener("wheel", (e) => { e.preventDefault(); done.push(`wheel ${e.deltaY}`); });
+form.addEventListener("change", (e) => done.push(e.target.files?.[0].name ?? e.target.value));
+document.querySelector("select").addEventListener("mouseenter", (e) => done.push("over"));</script></body></html>"#;
+
 /// Leaves itself, after the command that loaded it has exited, for a document
 /// that raises an alert as it loads: a dialog in a document built while nothing
 /// was attached, which no later session can answer.
@@ -537,6 +553,8 @@ pub fn spawn_server() -> String {
                     (CROSS_CHILD, "")
                 } else if req.starts_with("GET /view") {
                     (VIEW, "")
+                } else if req.starts_with("GET /drawn") {
+                    (DRAWN, "")
                 } else if req.starts_with("GET /expiring") {
                     (EXPIRING, "")
                 } else if req.starts_with("GET /expired") {
@@ -612,20 +630,11 @@ pub struct Observation {
 
 impl Observation {
     pub fn apply(&self, command: &mut std::process::Command, args: &[&str]) {
+        let names_element = args
+            .get(2)
+            .is_some_and(|first| first.parse::<u32>().is_ok());
         if args.first() == Some(&"action")
-            && args.get(1).is_some_and(|kind| {
-                matches!(
-                    *kind,
-                    "click"
-                        | "type"
-                        | "scroll-to"
-                        | "hover"
-                        | "focus"
-                        | "select"
-                        | "upload"
-                        | "drag"
-                )
-            })
+            && names_element
             && !args.contains(&"--snapshot-id")
             && let Some(id) = self.snapshot_id.lock().expect("observation lock").as_ref()
         {
@@ -1024,6 +1033,45 @@ pub fn assert_pointer_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
         );
         ok(&["frame", "main"]);
     }
+}
+
+/// What has no number is reached by its point, and typing without one goes to what has
+/// the focus.
+pub fn assert_point_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert_eq!(code(&output), 0, "{args:?}: {}", stdout(&output));
+        stdout(&output)
+    };
+    let done = || ok(&["eval", "done.splice(0).join(' ')"]);
+    ok(&["action", "navigate", &format!("{base}/drawn")]);
+
+    let nowhere = run(&["action", "type", "focus", "x"]);
+    assert_eq!(code(&nowhere), 7, "{}", stdout(&nowhere));
+    ok(&["action", "click", "50,100"]);
+    ok(&["action", "type", "focus", "=A\n"]);
+    assert!(done().contains("mousedown 50,60 mouseup 50,60 = A Enter"));
+    ok(&["action", "drag", "10,50", "110,90"]);
+    assert!(done().contains("mousedown 10,10 mouseup 110,50"));
+
+    ok(&[
+        "action", "scroll", "down", "--over", "50,100", "--amount", "240",
+    ]);
+    assert!(done().contains("wheel 240"));
+    ok(&["action", "scroll", "down", "--amount", "300"]);
+    let moved = ok(&["eval", "[scrollY, pane.scrollTop].join()"]);
+    assert!(moved.contains("0,300"), "{moved}");
+
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    ok(&["find", "--role", "combobox", "--hover"]);
+    ok(&["find", "--role", "combobox", "--select", "Team"]);
+    ok(&["action", "upload", file]);
+    assert!(done().contains("over Team Cargo.toml"));
+
+    let outside = run(&["action", "click", "5000,10"]);
+    assert_eq!(code(&outside), 7, "{}", stdout(&outside));
+    let left = ok(&["action", "click", "20,20"]);
+    assert!(left.contains("/second"), "{left}");
 }
 
 /// A command that names a tab acts there, in view or not, and leaves the pinned tab

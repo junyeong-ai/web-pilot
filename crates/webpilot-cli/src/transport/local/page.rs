@@ -218,7 +218,7 @@ impl LocalTransport {
         })
     }
 
-    /// Tell the page that an action begins, and act in the frame that holds control
+    /// Tell the page that an action begins, and act in the frame that holds element
     /// `index` of the snapshot until [`Self::load_frame_scope`] returns to the one the
     /// agent chose.
     pub(super) async fn begin_action(
@@ -226,17 +226,32 @@ impl LocalTransport {
         index: Option<u32>,
         snapshot_id: Option<&str>,
     ) -> Result<()> {
-        let request = json!({ "type": "beginAction", "index": index, "snapshot_id": snapshot_id });
-        let answer = self.invoke_bridge(&request).await;
-        if index.is_none() {
+        match index {
+            Some(index) => {
+                let frame = self.frame_holding(index, snapshot_id).await?;
+                if frame != self.scoped_frame().await {
+                    *self.active_frame_id.lock().await = Some(frame);
+                }
+            }
             // A key goes to whatever has the focus, also where no bridge runs.
-            return Ok(());
-        }
-        let answer = Self::parse_bridge_response(answer?)?;
-        if let Some(frame) = answer["frame"].as_str() {
-            *self.active_frame_id.lock().await = Some(frame.to_owned());
+            None => drop(self.invoke_bridge(&json!({ "type": "beginAction" })).await),
         }
         Ok(())
+    }
+
+    /// The frame that holds element `index` of the snapshot taken in the frame
+    /// commands act in.
+    pub(super) async fn frame_holding(
+        &self,
+        index: u32,
+        snapshot_id: Option<&str>,
+    ) -> Result<String> {
+        let request = json!({ "type": "beginAction", "index": index, "snapshot_id": snapshot_id });
+        let answer = Self::parse_bridge_response(self.invoke_bridge(&request).await?)?;
+        Ok(match answer["frame"].as_str() {
+            Some(frame) => frame.to_owned(),
+            None => self.scoped_frame().await,
+        })
     }
 
     /// Put `request` to the frame commands act in and, where an iframe stands in its

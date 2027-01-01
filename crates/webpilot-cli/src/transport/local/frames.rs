@@ -180,8 +180,8 @@ pub(super) struct FramePlacement {
 /// The size of the viewport a point was measured in.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 pub(super) struct Viewport {
-    width: f64,
-    height: f64,
+    pub(super) width: f64,
+    pub(super) height: f64,
 }
 
 impl FramePlacement {
@@ -523,10 +523,9 @@ impl LocalTransport {
         Ok(boundaries)
     }
 
-    /// Where the viewport of the frame commands act in sits.
-    pub(super) async fn frame_placement(&self) -> Result<FramePlacement> {
-        let frame = self.scoped_frame().await;
-        let host = self.bridge_context_id().await?.host;
+    /// Where the viewport of `frame` sits.
+    pub(super) async fn frame_placement(&self, frame: String) -> Result<FramePlacement> {
+        let host = self.bridge_context_of(&frame).await?.host;
         let root = match &host {
             Host::Page => &self.main_frame_id,
             Host::Remote(id) => id,
