@@ -411,27 +411,35 @@ impl LocalTransport {
         let deadline = tokio::time::Instant::now() + limit;
         loop {
             let forest = self.frame_forest().await.unwrap_or_default();
-            // One that gives no answer is held by a script, or has no bridge: an error
-            // page has none.
             let asked = forest
                 .iter()
                 .filter(|f| f.info.parent_frame_id.as_deref() == Some(holder) && !f.held)
                 .map(|child| async move {
                     let question = json!({ "type": "framePosition" });
                     let answer = self.invoke_bridge_in(&child.info.frame_id, &question, PROBE);
-                    Some((child, answer.await.ok()?))
+                    (child, answer.await.ok())
                 });
             let mut positions = Positions::new();
             let mut loading = false;
             let answers = futures_util::future::join_all(asked).await;
-            for (child, answer) in answers.into_iter().flatten() {
+            for (child, answer) in answers {
+                let url = child.info.url.as_str();
+                let Some(answer) = answer else {
+                    // The document is being replaced, unless it is one that takes no
+                    // script, such as an error page.
+                    loading |= url.is_empty()
+                        || ["http:", "https:", "about:"]
+                            .iter()
+                            .any(|scheme| url.starts_with(scheme));
+                    continue;
+                };
                 let Some(position) = answer["position"].as_i64() else {
                     continue;
                 };
                 let Some(when) = loads.get(&position) else {
                     continue;
                 };
-                let empty = when.is_some() && matches!(child.info.url.as_str(), "" | "about:blank");
+                let empty = when.is_some() && matches!(url, "" | "about:blank");
                 loading |= answer["loading"] == true || (empty && *when == Some(Loads::Now));
                 let frame = (!empty).then(|| child.info.frame_id.clone());
                 positions.insert(position, frame);
