@@ -57,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Elements inside a web component are numbered where they stand on the page. Their
   order came from Chrome's memory and could differ between two captures of one page.
 - `diff` calls two captures of an unchanged page equal.
+- With `--browser` on Linux, commands in a tab behind the one in view run at full speed.
+  Each waited up to 2 seconds for the page to be drawn, and a screenshot could end in a
+  timeout after 30.
 
 ## [0.17.0] - 2027-01-01
 

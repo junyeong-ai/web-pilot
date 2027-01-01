@@ -8,7 +8,9 @@ import { askFrames, inject, tabFrames } from "./inject.js";
 // covers. What the page puts on screen from `requestAnimationFrame` then never
 // appears, a transition stays where it was, and a pointer event waits 5 seconds for
 // the next frame (measured). Emulating focus makes Chrome draw the page where it
-// is, for as long as the debugger is attached; the user's view stays as it is.
+// is; the user's view stays as it is. Nobody takes those frames, though, and on Linux
+// the next one then came seconds later, or never for a screenshot (measured). A
+// screencast, however small, takes them. Both last until the debugger detaches.
 // Headless draws every page (`--disable-backgrounding-occluded-windows`). A page
 // that takes no debugger is worked on undrawn.
 async function whileDrawing(tabId, fn) {
@@ -17,6 +19,7 @@ async function whileDrawing(tabId, fn) {
   try {
     return await withCdp(tabId, async (tid) => {
       await cdpSend(tid, "Emulation.setFocusEmulationEnabled", { enabled: true });
+      await cdpSend(tid, "Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 64, maxHeight: 64 });
       drawing = true;
       await inject({ target: { tabId, frameIds: [0] }, func: catchUp, args: [PROBE_MS] }, PROBE_MS).catch(() => {});
       return fn();
