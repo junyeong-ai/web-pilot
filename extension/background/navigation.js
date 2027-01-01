@@ -373,7 +373,7 @@ async function waitActiveFrameSettled(tabId, frameId, beforeDocId) {
 // scope and re-arms the monitor at settle, mirroring the headless
 // `navigate_reconnect`. A tab it opened is closed again, and the pin put back, when
 // the navigation fails. Returns the settled tab id and whether the tab is new.
-async function navigateBoundTab(url, { newTab = false } = {}) {
+async function navigateBoundTab(url, { newTab = false, onTab = async () => {} } = {}) {
   // Chrome keeps an extension out of `data:` pages: it aborts an open tab's
   // navigation to one (`ERR_ABORTED`, which the stay-put rule below would
   // settle as success on the old page), and a tab opened on one refuses the
@@ -405,6 +405,7 @@ async function navigateBoundTab(url, { newTab = false } = {}) {
     const beforeFrame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
     beforeDocId = beforeFrame?.documentId ?? null;
     watch = watchMainFrameCommit(tabId);
+    await onTab(tabId);
     await chrome.tabs.update(tabId, { url });
   } else {
     // No own tab — create one already pointed at `url`. Here the commit watch is
@@ -429,6 +430,7 @@ async function navigateBoundTab(url, { newTab = false } = {}) {
       watch.started = true;
       const failed = early.find((d) => d.tabId === tabId);
       if (failed && !watch.error) watch.error = failed.error || "navigation error";
+      await onTab(tabId, { late: true });
     } finally {
       chrome.webNavigation.onErrorOccurred.removeListener(onEarlyError);
     }

@@ -68,6 +68,10 @@ pub struct Timeouts {
     /// behind its click; shorter answers sooner and risks reporting fewer files
     /// than were written. Paid only by commands that actually download.
     pub download_window: Duration,
+    /// How long a page that was loaded or acted on may go on showing what it fetches
+    /// before it is read, and how long `find` looks for what is not there yet. Zero
+    /// reads at once.
+    pub settle: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -177,12 +181,13 @@ fn validate(settings: &Settings) -> std::result::Result<(), String> {
     // every value feeds can overflow and PANIC mid-operation on some platforms.
     // Reject BOTH ends up front rather than degrade to a broken session —
     // loudly, never a silent clamp: this layer refuses a wrong config, it does
-    // not quietly run a degraded one. (`annotation_paint` is a pre-screenshot
-    // paint delay, not a deadline, so zero — "no delay" — is valid for it; it is
-    // still bounded ABOVE, since an astronomical sleep overflows the same math.)
+    // not quietly run a degraded one. (`annotation_paint` and `settle` are waits
+    // before a reading, not deadlines, so zero — "no delay" — is valid for them;
+    // they are still bounded ABOVE, since an astronomical sleep overflows the same
+    // math.)
     const MAX_TIMEOUT_MS: u128 = i32::MAX as u128;
     let t = &settings.timeouts;
-    let checks: [(&str, std::time::Duration, bool); 11] = [
+    let checks: [(&str, std::time::Duration, bool); 12] = [
         ("timeouts.navigation_ms", t.navigation, false),
         ("timeouts.download_window_ms", t.download_window, false),
         ("timeouts.cdp_send_ms", t.cdp_send, false),
@@ -194,6 +199,7 @@ fn validate(settings: &Settings) -> std::result::Result<(), String> {
         ("timeouts.heartbeat_ms", t.heartbeat, false),
         ("timeouts.version_handshake_ms", t.version_handshake, false),
         ("timeouts.annotation_paint_ms", t.annotation_paint, true),
+        ("timeouts.settle_ms", t.settle, true),
     ];
     for (name, duration, zero_ok) in checks {
         if !zero_ok && duration.is_zero() {
@@ -250,6 +256,7 @@ impl Settings {
                 ),
                 heartbeat: ms("WEBPILOT_HEARTBEAT_INTERVAL_MS", t.heartbeat_ms, 10_000),
                 download_window: ms("WEBPILOT_DOWNLOAD_WINDOW_MS", t.download_window_ms, 2_000),
+                settle: ms("WEBPILOT_SETTLE_MS", t.settle_ms, 5_000),
                 version_handshake: ms(
                     "WEBPILOT_VERSION_HANDSHAKE_TIMEOUT_MS",
                     t.version_handshake_ms,
@@ -382,6 +389,7 @@ struct FileTimeouts {
     heartbeat_ms: Option<u64>,
     version_handshake_ms: Option<u64>,
     download_window_ms: Option<u64>,
+    settle_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -531,6 +539,7 @@ mod tests {
                 heartbeat: Duration::from_millis(10_000),
                 version_handshake: Duration::from_millis(2_000),
                 download_window: Duration::from_millis(2_000),
+                settle: Duration::from_millis(5_000),
             },
             chrome: Chrome {
                 accept_dialogs: false,
@@ -566,7 +575,7 @@ mod tests {
         zero_nav.timeouts.navigation = Duration::ZERO;
         assert!(validate(&zero_nav).is_err());
 
-        // `annotation_paint` is the one duration where zero ("no delay") is valid.
+        // A wait before a reading may be zero ("no delay").
         let mut zero_paint = valid_settings();
         zero_paint.timeouts.annotation_paint = Duration::ZERO;
         assert!(validate(&zero_paint).is_ok());

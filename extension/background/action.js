@@ -8,6 +8,7 @@ import { ensureBridge, frameVanishedError, installDialogHandler, sendToContent }
 import { inject, tabFrames } from "./inject.js";
 import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl, waitActiveFrameSettled, waitHistoryTraversed, waitNavigationSettled, watchMainFrameCommit } from "./navigation.js";
 import { whileDrawing } from "./rendering.js";
+import { requestFollower } from "./settle.js";
 import { framePlacement, nodeAt, resolveFrameWorld } from "./query.js";
 import { beginAction, frameHolding, readPage } from "./page.js";
 import { rearmNetworkMonitor, takeDialogs } from "./state.js";
@@ -34,15 +35,21 @@ async function handleAction(command) {
   if (!tab && action.kind !== "navigate") {
     return { type: "Action", success: false, error: noPageErr() };
   }
+  // What the page asks for because of this action, when it is read after it.
+  const requests = requestFollower();
+  const follow = command.capture ? requests.follow : async () => {};
   try {
-    return await (tab ? whileDrawing(tab.id, () => runAction(command, tab)) : runAction(command, null));
+    if (!tab) return await runAction(command, null, { ...requests, follow });
+    await follow(tab.id);
+    return await whileDrawing(tab.id, () => runAction(command, tab, { ...requests, follow }));
   } finally {
+    await requests.stop();
     leaveFrame();
   }
 }
 
 // `tab` is null for `navigate`, which finds its own.
-async function runAction(command, tab) {
+async function runAction(command, tab, requests) {
   const { action } = command;
   // Answer dialogs in every frame of the tab as this action asks.
   if (tab) {
@@ -71,7 +78,7 @@ async function runAction(command, tab) {
       // navigation error becomes NavigationFailed. A tab it opened is reported
       // as `new_tab`, so the agent learns its work moved to a new tab.
       try {
-        const { tabId, opened } = await navigateBoundTab(action.url);
+        const { tabId, opened } = await navigateBoundTab(action.url, { onTab: requests.follow });
         const landed = await chrome.tabs.get(tabId).catch(() => null);
         ranIn = tabId;
         result = { type: "Action", success: true, url_changed: landed?.url || action.url };
@@ -218,7 +225,11 @@ async function runAction(command, tab) {
         // navigation just waits for the new document to parse.
         if (result.new_tab) await adoptedDocumentReady(t.id, PROBE_MS);
         else if (result.url_changed) await documentReady(t.id, PROBE_MS);
-        result.dom = await whileDrawing(t.id, () => readPage(t.id));
+        await requests.follow(t.id, { late: true });
+        result.dom = await whileDrawing(t.id, async () => {
+          const still_loading = await requests.settle();
+          return { ...(await readPage(t.id)), still_loading };
+        });
       } else {
         // The pin landed on a non-http page (a popup that stayed about:blank, a
         // chrome:// destination) — there is nothing to snapshot. Surface it as a

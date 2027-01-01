@@ -36,8 +36,7 @@ Claude Code와 Codex가 읽는 스킬도 함께 설치됩니다. 이제 에이�
 webpilot capture --url "http://localhost:8700/"
 webpilot find --label "Email" --fill "ada@acme.com" &&
 webpilot find --label "Password" --fill "s3cret" &&
-webpilot find --role button --text "Sign in" --click &&
-webpilot wait text "Orders" --capture
+webpilot find --role button --text "Sign in" --click --capture
 ```
 
 첫 명령의 출력입니다. 대괄호 안이 누르거나 입력할 수 있는 요소입니다.

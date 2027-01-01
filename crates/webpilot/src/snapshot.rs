@@ -48,6 +48,9 @@ pub struct DomSnapshot {
     /// The page has more text than `text_content` holds.
     #[serde(default, skip_serializing_if = "is_false")]
     pub text_truncated: bool,
+    /// The page was read after the longest wait for it to settle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub still_loading: bool,
 }
 
 /// All the text of a page, in view or not, as it reads.
@@ -442,6 +445,9 @@ fn norm_ws(s: &str) -> String {
         .to_lowercase()
 }
 
+/// What an agent is told of a page that was read before it had settled.
+pub const STILL_LOADING: &str = "Still loading when it was read: wait for what you need";
+
 // ── Text rendering ───────────────────────────────────────────────────────────
 
 /// Text of the page in quotes, which it cannot close.
@@ -528,6 +534,9 @@ impl DomSnapshot {
             lines.push(format!("Snapshot: {}", line_safe(id)));
         }
         lines.extend(self.view_line());
+        if self.still_loading {
+            lines.push(STILL_LOADING.into());
+        }
         if self.truncated {
             lines.push(
                 "Cut short: the page goes on. find reaches the rest by role, text or label".into(),

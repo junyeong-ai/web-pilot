@@ -22,6 +22,7 @@
 //!   - `browser` — tab list/switch/new/close, frame list/switch, status
 //!   - `frames`  — the frame forest across renderer processes
 //!   - `device`  — the emulated device, held by a page inside Chrome
+//!   - `settle`  — when a page has shown what it was going to
 
 mod action;
 mod browser;
@@ -30,6 +31,7 @@ pub(crate) mod device;
 mod frames;
 mod page;
 mod query;
+mod settle;
 mod state;
 
 use anyhow::Result;
@@ -121,6 +123,9 @@ pub struct LocalTransport {
     tab: Option<String>,
     /// The limit the running command's caller set (`Command::time_limit`).
     time_limit: Option<std::time::Duration>,
+    /// The bound page's requests, while a command follows them to know when the page
+    /// has settled.
+    requests: Option<settle::Requests>,
     /// Active frame for evaluation. `None` means the page's main world.
     pub(crate) active_frame_id: Arc<Mutex<Option<String>>>,
     /// Whether the network monitor is armed. Its hook lives on `window` and is wiped
@@ -262,6 +267,7 @@ impl LocalTransport {
             remote_frames: Mutex::new(HashMap::new()),
             tab: tab.map(str::to_owned),
             time_limit: None,
+            requests: None,
             active_frame_id: Arc::new(Mutex::new(restored_active)),
             network_monitoring: Arc::new(AtomicBool::new(network_armed)),
             _context_lock: context_lock,
@@ -1111,6 +1117,9 @@ impl LocalTransport {
         self.main_frame_id = main_frame_id;
         *self.network_hook.lock().await = None;
         self.remote_frames.lock().await.clear();
+        if self.requests.is_some() {
+            self.follow_requests(true).await;
+        }
         self.load_frame_scope().await;
         // Before `tab new`'s own load runs, so that load carries the device's
         // identity rather than the real one.
@@ -1617,6 +1626,14 @@ impl Transport for LocalTransport {
             self.ensure_network_hook().await;
         }
 
+        // What the page asks for because of this command, from the first request on.
+        if matches!(
+            command,
+            Command::Capture { url: Some(_), .. } | Command::Action { capture: true, .. }
+        ) {
+            self.follow_requests(false).await;
+        }
+
         let observes = observes(&command);
         let start_document = match observes {
             Observes::Start => self.main_document(OBSERVE_PROBE).await,
@@ -1726,6 +1743,9 @@ impl Transport for LocalTransport {
             Command::SessionImport { data } => self.do_session_import(&data).await,
             Command::Ping => Ok(ResponseData::Pong),
         };
+        if self.requests.take().is_some() {
+            let _ = self.page.send("Network.disable", None).await;
+        }
         let observed = match observes {
             Observes::End => self.main_document(OBSERVE_PROBE).await,
             Observes::Start => start_document,

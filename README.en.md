@@ -36,8 +36,7 @@ The agent runs commands like these, and so can you.
 webpilot capture --url "http://localhost:8700/"
 webpilot find --label "Email" --fill "ada@acme.com" &&
 webpilot find --label "Password" --fill "s3cret" &&
-webpilot find --role button --text "Sign in" --click &&
-webpilot wait text "Orders" --capture
+webpilot find --role button --text "Sign in" --click --capture
 ```
 
 The first one prints the page. What stands in brackets can be pressed or filled.

@@ -1049,6 +1049,27 @@
     return { ...describePage(), lines, truncated: cut, changed, last_command_at: lastTextAt };
   }
 
+  // The work the page has queued so far is done.
+  async function queuedWork() {
+    const { port1, port2 } = new MessageChannel();
+    await new Promise((done) => {
+      port1.onmessage = done;
+      port2.postMessage(null);
+    });
+    port1.close();
+  }
+
+  // For how long the text has been as it is, as far as it was asked before, and whether
+  // the page shows nothing yet.
+  async function textStill() {
+    await queuedWork();
+    const text = textOf(readAllText());
+    const now = performance.now();
+    if (state.still?.text !== text) state.still = { text, since: now };
+    const blank = !text.trim() && ![...document.querySelectorAll("input,textarea,select,button,canvas")].some(isRendered);
+    return { for_ms: Math.round(now - state.still.since), blank };
+  }
+
   // `crypto.randomUUID` is there in a secure context only.
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 
@@ -2117,6 +2138,8 @@
         return readPage(msg);
       case "readText":
         return readText(msg);
+      case "textStill":
+        return textStill();
       case "framePosition":
         return { position: framePosition(window.parent, window), loading: document.readyState === "loading" };
       case "placeFrames":

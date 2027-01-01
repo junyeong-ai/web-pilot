@@ -25,9 +25,9 @@ impl LocalTransport {
                 detail: m.to_owned(),
             })?;
 
-        let downloads = match url {
-            Some(url) => self.navigate_reconnect(&url).await?,
-            None => Vec::new(),
+        let (downloads, still_loading) = match url {
+            Some(url) => (self.navigate_reconnect(&url).await?, self.settle().await),
+            None => (Vec::new(), false),
         };
 
         // Annotation overlays use page-viewport coordinates, so they only line
@@ -326,6 +326,7 @@ impl LocalTransport {
             pdf_b64: None,
             page_url,
             page_title,
+            still_loading,
             downloads,
             dialogs: self.take_dialogs().await,
         })

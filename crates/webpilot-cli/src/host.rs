@@ -297,6 +297,7 @@ fn process_nm_message(
                         webpilot::settings::timeouts().cdp_send.as_millis() as u64,
                     "annotation_paint_ms":
                         webpilot::settings::timeouts().annotation_paint.as_millis() as u64,
+                    "settle_ms": webpilot::settings::timeouts().settle.as_millis() as u64,
                 },
             },
         });

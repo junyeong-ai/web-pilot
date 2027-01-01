@@ -3,6 +3,7 @@
 
 [timeouts]
 navigation_ms = 15000
+settle_ms = 5000
 download_window_ms = 2000
 
 [chrome]
