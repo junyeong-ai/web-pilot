@@ -644,7 +644,7 @@ impl LocalTransport {
 
     async fn do_upload(
         &self,
-        index: u32,
+        index: Option<u32>,
         path: &std::path::Path,
         snapshot_id: Option<&str>,
     ) -> Result<()> {
@@ -665,7 +665,8 @@ impl LocalTransport {
                 )
                 .await?;
             Self::parse_bridge_response(prep)?;
-            self.set_upload_target_file(index, path).await
+            self.set_upload_target_file(index.unwrap_or_default(), path)
+                .await
         }
         .await;
 

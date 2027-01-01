@@ -1313,14 +1313,14 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_upload",
             "title": "Upload file",
-            "description": "Attach a file to the <input type=file> element at the given index, then return the updated snapshot.",
+            "description": "Attach a file to a file input, which a snapshot lists even where the page hides it. The page's own upload button opens a system dialog nothing can drive.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "index": index,
+                    "index": { "type": "integer", "minimum": 1, "description": "The input's number in the snapshot. Not needed when the page has one file input." },
                     "path": { "type": "string", "description": "Path of the file to upload, on the machine running WebPilot." },
                 },
-                "required": ["index", "path"],
+                "required": ["path"],
                 "additionalProperties": false,
             },
         },
@@ -1514,11 +1514,13 @@ fn build_tool_specs() -> Value {
             properties.insert("capture".into(), json!({"type":"boolean", "default":true, "description":"Return a snapshot of what is in view after the action."}));
             properties.insert("accept_dialogs".into(), json!({"type":"boolean", "default":false, "description":"Answer OK to the confirm, prompt and 'leave site?' dialogs this action raises; they are dismissed otherwise, and every dialog is reported."}));
             if indexed {
-                properties.insert("snapshot_id".into(), json!({"type":"string", "description":"Snapshot identifier returned with the observed elements."}));
-                tool["inputSchema"]["required"]
+                properties.insert("snapshot_id".into(), json!({"type":"string", "description":"The snapshot the element's number came from. Required with a number."}));
+                let required = tool["inputSchema"]["required"]
                     .as_array_mut()
-                    .expect("indexed tool requirements")
-                    .push(json!("snapshot_id"));
+                    .expect("requirements of a tool that takes an element");
+                if required.contains(&json!("index")) || required.contains(&json!("source")) {
+                    required.push(json!("snapshot_id"));
+                }
             }
         }
     }
@@ -2113,7 +2115,7 @@ mod tests {
             &json!({ "index": 2, "path": "/tmp/f.png" }),
         )
         .unwrap();
-        assert!(matches!(a, Action::Upload { index: 2, .. }));
+        assert!(matches!(a, Action::Upload { index: Some(2), .. }));
     }
 
     #[test]

@@ -640,7 +640,7 @@ fn action_kind_matches_action_wire_tag() {
         ),
         (
             Action::Upload {
-                index: 1,
+                index: Some(1),
                 path: "/tmp/x".into(),
             },
             ActionKind::Upload,
