@@ -4,7 +4,8 @@ use crate::commands::{self, Command as Cmd};
 use crate::output::{self, OutputMode};
 use crate::transport::{IpcTransport, LocalTransport, Transport};
 use anyhow::Result;
-use webpilot::WebPilotError;
+use webpilot::protocol::TabRef;
+use webpilot::{Action, WebPilotError};
 
 #[derive(Parser)]
 #[command(
@@ -32,10 +33,11 @@ struct Cli {
     #[arg(long, global = true)]
     context: Option<String>,
 
-    /// Act in this tab and leave the pinned one pinned. Agents that share a
-    /// browser each name their own.
-    #[arg(long, global = true, value_name = "TAB_ID")]
-    tab: Option<String>,
+    /// Act in this tab and leave the pinned one pinned; `new` opens one for the URL of
+    /// `capture --url` or `action navigate`. Agents that share a browser each name
+    /// their own.
+    #[arg(long, global = true, value_name = "TAB_ID|new")]
+    tab: Option<TabRef>,
 }
 
 pub async fn run_cli() -> Result<()> {
@@ -59,10 +61,13 @@ pub async fn run_cli() -> Result<()> {
         ));
     }
 
-    if cli.tab.is_some() && !cli.command.acts_in_a_tab() {
-        return Err(invalid_arg(
-            "--tab says which tab a page command acts in, and this command acts in none",
-        ));
+    if let Some(tab) = &cli.tab {
+        if !cli.command.acts_in_a_tab() {
+            return Err(invalid_arg(
+                "--tab says which tab a page command acts in, and this command acts in none",
+            ));
+        }
+        tab.validate(cli.command.loads_url())?;
     }
 
     // Local commands resolve before any transport opens. `execution()` is the
@@ -156,6 +161,16 @@ impl Cmd {
         }
     }
 
+    fn loads_url(&self) -> bool {
+        match self {
+            Cmd::Capture(args) => args.url.is_some(),
+            Cmd::Profile(args) => args.url.is_some(),
+            Cmd::Record(args) => args.url.is_some(),
+            Cmd::Action(args) => matches!(args.action, Action::Navigate { .. }),
+            _ => false,
+        }
+    }
+
     fn acts_in_a_tab(&self) -> bool {
         match self {
             Cmd::Capture(_)
@@ -190,7 +205,7 @@ impl Cmd {
 async fn run_browser_mode(
     command: commands::Command,
     mode: OutputMode,
-    tab: Option<String>,
+    tab: Option<TabRef>,
 ) -> Result<()> {
     let result = match command.execution() {
         Execution::Status => commands::status::run().await,
@@ -211,7 +226,7 @@ async fn run_headless_mode(
     command: commands::Command,
     mode: OutputMode,
     context: Option<String>,
-    tab: Option<String>,
+    tab: Option<TabRef>,
 ) -> Result<()> {
     match command.execution() {
         // Short-circuit before launching Chrome so status reports cleanly with
@@ -264,7 +279,7 @@ async fn run_headless_mode(
         }
         _ => {}
     }
-    let mut transport = LocalTransport::open(open_context, tab.as_deref()).await?;
+    let mut transport = LocalTransport::open(open_context, tab).await?;
 
     let result = match command {
         // Headless-only commands take the LocalTransport directly for raw CDP access.

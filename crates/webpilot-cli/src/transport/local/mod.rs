@@ -43,7 +43,7 @@ use std::sync::atomic::AtomicBool;
 use tokio::sync::Mutex;
 
 use webpilot::dirs;
-use webpilot::protocol::{Command, ResponseData};
+use webpilot::protocol::{Command, ResponseData, TabRef};
 use webpilot::snapshot::DomSnapshot;
 use webpilot::types::{Download, DownloadOutcome, PolicyKey};
 use webpilot::wait::WaitCondition;
@@ -120,7 +120,7 @@ pub struct LocalTransport {
     /// by frame id (`frames`). Dropped with the binding.
     pub(crate) remote_frames: Mutex<HashMap<String, Arc<RemoteFrame>>>,
     /// The tab commands act in, when it is not the pinned one (`Request::tab`).
-    tab: Option<String>,
+    tab: Option<TabRef>,
     /// The limit the running command's caller set (`Command::time_limit`).
     time_limit: Option<std::time::Duration>,
     /// The bound page's requests, while a command follows them to know when the page
@@ -191,7 +191,7 @@ impl LocalTransport {
     /// page target. When `context_name` is `Some`, attaches to that context's
     /// page (creating the context on first call); `tab` names the page to act in
     /// instead of the pinned one.
-    pub async fn open(context_name: Option<&str>, tab: Option<&str>) -> Result<Self> {
+    pub async fn open(context_name: Option<&str>, tab: Option<TabRef>) -> Result<Self> {
         let ws_url = session::ensure_session().await?;
         // Chrome can exit between `ensure_session`'s liveness check and this
         // connect, leaving a stale URL. A connect failure there means the
@@ -223,7 +223,7 @@ impl LocalTransport {
 
         let dialogs = DialogDesk::new(webpilot::settings::get().chrome.accept_dialogs);
         let (mut attached, browser_context_id, target_id, context_lock, pin_vanished) =
-            resolve_target(&browser, context_name, tab, &dialogs).await?;
+            resolve_target(&browser, context_name, tab.as_ref(), &dialogs).await?;
 
         // Prime the page: spawn its context listener, register the bridge world,
         // resolve the main frame, re-emit contexts. `attach_to_page` already
@@ -265,7 +265,7 @@ impl LocalTransport {
             frame_contexts,
             bridge_contexts,
             remote_frames: Mutex::new(HashMap::new()),
-            tab: tab.map(str::to_owned),
+            tab,
             time_limit: None,
             requests: None,
             active_frame_id: Arc::new(Mutex::new(restored_active)),
@@ -1142,7 +1142,7 @@ impl LocalTransport {
         let (target_id, vanished) = pick_active_target(
             &self.browser,
             self.browser_context_id.as_deref(),
-            self.tab.as_deref(),
+            self.tab.as_ref(),
             None,
         )
         .await?;
@@ -1557,13 +1557,16 @@ async fn navigation_settled(
 }
 
 impl Transport for LocalTransport {
-    fn act_in(&mut self, tab: Option<String>) {
+    fn act_in(&mut self, tab: Option<TabRef>) {
         self.tab = tab;
     }
 
     async fn send(&mut self, command: Command) -> Result<ResponseData> {
         crate::policy::enforce(&command)?;
         command.validate()?;
+        if let Some(tab) = &self.tab {
+            tab.validate(command.loaded_url().is_some())?;
+        }
         self.time_limit = command.time_limit();
         session::sweep_expired_artifacts();
         // Which page this command acts on is per-command state, like the download
@@ -1599,15 +1602,14 @@ impl Transport for LocalTransport {
         // forever on a flag no later command can clear. One loud signal, then the
         // fallback is the active page — announced, not silent, and the same
         // whichever command arrives first.
-        if command_needs_active_page(&command)
-            && let Some(dead) = self.pin_vanished.take()
-        {
+        let needs_page = self.tab != Some(TabRef::New) && command_needs_active_page(&command);
+        if needs_page && let Some(dead) = self.pin_vanished.take() {
             write_persisted_active_tab(self.persisted_context_key(), &self.target_id)?;
             return Err(WebPilotError::TabNotFound { tab_id: dead }.into());
         }
         // A held page may have been released since it was attached — a script
         // finished — so a command that acts on it attaches again to find out.
-        if self.page_held && command_needs_active_page(&command) {
+        if self.page_held && needs_page {
             let target = self.target_id.clone();
             self.bind_target(&target).await?;
             if self.page_held {
@@ -1660,12 +1662,12 @@ impl Transport for LocalTransport {
                 timeout_ms: _,
             } => {
                 let restore = self.answer_dialogs_for(accept_dialogs).await;
-                let ran_in = self.target_id.clone();
+                let ran_in = (self.tab != Some(TabRef::New)).then(|| self.target_id.clone());
                 let mut result = self
                     .do_action(action, capture, snapshot_id.as_deref())
                     .await;
                 if let Ok(ResponseData::Action { tab_id, .. }) = &mut result {
-                    *tab_id = Some(ran_in);
+                    *tab_id = Some(ran_in.unwrap_or_else(|| self.target_id.clone()));
                 }
                 self.restore_dialog_answer(restore).await;
                 result
@@ -1892,7 +1894,7 @@ pub(super) fn persist_network_monitoring(browser_context_id: Option<&str>) -> st
 async fn resolve_target(
     browser: &Arc<CdpClient>,
     context: Option<&str>,
-    tab: Option<&str>,
+    tab: Option<&TabRef>,
     dialogs: &DialogDesk,
 ) -> Result<(
     AttachedPage,
@@ -2067,14 +2069,15 @@ fn observes(command: &Command) -> Observes {
 /// destroy the signal, leaving the agent's next page action running on a survivor
 /// it was never told about, the silent retarget the pin exists to prevent.
 ///
-/// `tab` is the caller's choice for one command, which the pin has no part in.
+/// `tab` is the caller's choice for one command, which the pin has no part in. A new
+/// one is opened when the command loads its URL (`load_url`).
 async fn pick_active_target(
     browser: &CdpClient,
     browser_context_id: Option<&str>,
-    tab: Option<&str>,
+    tab: Option<&TabRef>,
     context_anchor: Option<&str>,
 ) -> Result<(String, Option<String>)> {
-    if let Some(tab) = tab {
+    if let Some(TabRef::Id(tab)) = tab {
         if page_in_context(browser, browser_context_id, tab).await? {
             return Ok((tab.to_owned(), None));
         }

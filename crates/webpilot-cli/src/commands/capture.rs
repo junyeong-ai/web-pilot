@@ -228,19 +228,29 @@ pub async fn run<T: Transport>(transport: &mut T, mut args: CaptureArgs) -> Resu
                 snapshot.still_loading = still_loading;
                 Ok(CommandOutput::dom(snapshot, extra))
             } else {
+                // A file alone must still say which page it shows, and in which tab, or a
+                // redirected `--url` or a switched iframe goes unnoticed.
+                let page = DomSnapshot {
+                    page_url,
+                    page_title,
+                    tab_id,
+                    still_loading,
+                    ..DomSnapshot::default()
+                };
+                let mut human = page.header_lines();
+                human.extend(crate::output::dom_extra_lines(&extra));
+                extra.insert("page_url".into(), serde_json::json!(page.page_url));
+                extra.insert("tab_id".into(), serde_json::json!(page.tab_id));
+                if !page.page_title.is_empty() {
+                    extra.insert("page_title".into(), serde_json::json!(page.page_title));
+                }
                 if still_loading {
                     extra.insert("still_loading".into(), true.into());
                 }
-                // A file alone must still say which page it shows, or a redirected
-                // `--url` or a switched iframe goes unnoticed.
-                extra.insert("page_url".into(), serde_json::json!(page_url));
-                extra.insert("tab_id".into(), serde_json::json!(tab_id));
-                if !page_title.is_empty() {
-                    extra.insert("page_title".into(), serde_json::json!(page_title));
-                }
-                let json = serde_json::Value::Object(extra.clone());
-                let human = crate::output::dom_extra_lines(&extra).join("\n");
-                Ok(CommandOutput::Data { json, human })
+                Ok(CommandOutput::Data {
+                    json: serde_json::Value::Object(extra),
+                    human: human.join("\n"),
+                })
             }
         }
         ResponseData::Error { error } => Err(error.into()),

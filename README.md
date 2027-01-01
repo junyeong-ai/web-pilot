@@ -80,8 +80,8 @@ Forgot it? [4 link "Reset your password" href="/reset"]
 각 에이전트가 탭을 새로 열고, 명령마다 그 탭을 지정합니다. 지정한 탭은 다른 탭이나 창에 가려져 있어도 동작하며 화면 앞으로 나오지 않습니다.
 
 ```bash
-webpilot tab new "https://example.com" --browser     # 탭 ID를 출력
-webpilot capture --tab ID --browser
+webpilot capture --url "https://example.com" --tab new --browser     # 새 탭에서 읽고 탭 ID를 출력
+webpilot find --text "로그인" --click --tab ID --browser
 ```
 
 ---

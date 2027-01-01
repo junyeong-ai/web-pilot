@@ -7,7 +7,7 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-use webpilot::protocol::ResponseData;
+use webpilot::protocol::{ResponseData, TabRef};
 use webpilot::types::Download;
 use webpilot::{Action, ScrollDir, Target, TextTarget, WebPilotError};
 
@@ -214,14 +214,24 @@ impl LocalTransport {
             Action::Navigate { url } => {
                 let url = url.clone();
                 let before = self.bound_target_url().await;
-                let downloads = self.navigate_reconnect(&url).await?;
+                let opens = self.tab == Some(TabRef::New);
+                let downloads = self.load_url(&url).await?;
                 // Report where the navigation actually landed (after redirects),
                 // when that is somewhere else.
                 let landed = self.bound_target_url().await;
                 let url_changed = (!landed.is_empty() && landed != before).then_some(landed);
-                return Ok(self
+                let opened = if opens {
+                    Some(self.bound_tab().await)
+                } else {
+                    None
+                };
+                let mut result = self
                     .settled_action_result(capture, url_changed, downloads)
-                    .await);
+                    .await;
+                if let ResponseData::Action { new_tab, .. } = &mut result {
+                    *new_tab = opened;
+                }
+                return Ok(result);
             }
             Action::Back => {
                 self.history_nav(HistoryNav::Back).await?;

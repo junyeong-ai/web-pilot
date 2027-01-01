@@ -26,7 +26,7 @@ impl LocalTransport {
             })?;
 
         let (downloads, still_loading) = match url {
-            Some(url) => (self.navigate_reconnect(&url).await?, self.settle().await),
+            Some(url) => (self.load_url(&url).await?, self.settle().await),
             None => (Vec::new(), false),
         };
 

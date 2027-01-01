@@ -18,7 +18,7 @@ pub(crate) mod local_context;
 use anyhow::Result;
 use std::sync::atomic::{AtomicU32, Ordering};
 use webpilot::WebPilotError;
-use webpilot::protocol::{Command, ResponseData};
+use webpilot::protocol::{Command, ResponseData, TabRef};
 
 pub use ipc::IpcTransport;
 pub use local::LocalTransport;
@@ -28,7 +28,7 @@ pub use local::LocalTransport;
 pub trait Transport: Send {
     /// Send the commands that follow to `tab` rather than to the pinned tab, which
     /// stays pinned (`Request::tab`).
-    fn act_in(&mut self, tab: Option<String>);
+    fn act_in(&mut self, tab: Option<TabRef>);
 
     fn send(
         &mut self,

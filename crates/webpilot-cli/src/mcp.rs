@@ -27,6 +27,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use webpilot::WebPilotError;
 use webpilot::action::Action;
 use webpilot::capture::{CaptureField, CaptureOpts};
+use webpilot::protocol::TabRef;
 
 use crate::commands::{action, capture, console, eval, find, frame, network, tab, wait};
 use crate::output::CommandOutput;
@@ -73,9 +74,9 @@ one call, without a number, when exactly one element matches; row picks the one 
 or card. What has no number, such as a cell of a canvas, takes a point {x, y}: a position in a \
 browser_screenshot.
 Tools act in the pinned tab, which every agent using this Chrome shares, unless they pass tab or a \
-snapshot_id taken in another tab. Beside other agents, open a tab of your own with browser_tabs \
-new, pass it as tab from then on, and close it when done. A tab keeps the frame chosen with \
-browser_frame.
+snapshot_id taken in another tab. Beside other agents, open a tab of your own with \
+browser_navigate and tab new, pass the ID its snapshot names as tab from then on, and close it \
+when done. A tab keeps the frame chosen with browser_frame.
 In the user's own Chrome with no tab pinned, browser_snapshot borrows the tab the user is viewing \
 and browser_navigate opens a new one. In a tab you name or switch to, browser_navigate replaces the \
 page and its unsaved input.
@@ -707,7 +708,8 @@ where
             .and_then(Value::as_str)
             .and_then(|snapshot| browser.snapshot_tabs.tab_of(snapshot))
             .map(str::to_owned),
-    };
+    }
+    .map(TabRef::from);
 
     let outcome = async {
         if browser.transport.is_none() {
@@ -1407,7 +1409,7 @@ fn build_tool_specs() -> Value {
         {
             "name": "browser_tabs",
             "title": "Manage tabs",
-            "description": "Manage browser tabs: list them, open a URL in a new tab, switch to or close a tab by id, or find (and switch to) the single tab matching a *-glob URL pattern.",
+            "description": "Manage browser tabs: list them, open a URL in a new tab and pin it, switch to or close a tab by id, or find (and switch to) the single tab matching a *-glob URL pattern.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1514,8 +1516,20 @@ fn build_tool_specs() -> Value {
                 json!({"type":"integer", "minimum":1, "description":description}),
             );
         }
-        if name != "browser_tabs" {
-            properties.insert("tab".into(), json!({"type":"string", "description":"Id of the tab to act in, as a snapshot's 'in tab' or browser_tabs reports it; the pinned tab stays pinned. Omitted, the tool acts in its snapshot_id's tab, else in the pinned tab."}));
+        let tab = match name.as_str() {
+            "browser_tabs" => None,
+            "browser_navigate" => Some(
+                "Id of the tab to load it in, or `new` to open one for it; the pinned tab stays pinned. Omitted, it loads in the pinned tab.",
+            ),
+            _ => Some(
+                "Id of the tab to act in, as a snapshot's 'in tab' or browser_tabs reports it; the pinned tab stays pinned. Omitted, the tool acts in its snapshot_id's tab, else in the pinned tab.",
+            ),
+        };
+        if let Some(description) = tab {
+            properties.insert(
+                "tab".into(),
+                json!({"type":"string", "description":description}),
+            );
         }
         if name.starts_with("browser_")
             && matches!(
@@ -1573,7 +1587,7 @@ mod tests {
             finished: Arc<AtomicUsize>,
         }
         impl Transport for WaitingTransport {
-            fn act_in(&mut self, _tab: Option<String>) {}
+            fn act_in(&mut self, _tab: Option<TabRef>) {}
 
             async fn send(&mut self, command: Command) -> Result<ResponseData> {
                 match command {
@@ -1958,10 +1972,10 @@ mod tests {
         use webpilot::protocol::{Command, ResponseData};
         struct Recording {
             sent: Arc<Mutex<Vec<String>>>,
-            tab: Option<String>,
+            tab: Option<TabRef>,
         }
         impl Transport for Recording {
-            fn act_in(&mut self, tab: Option<String>) {
+            fn act_in(&mut self, tab: Option<TabRef>) {
                 self.tab = tab;
             }
 
@@ -1979,7 +1993,7 @@ mod tests {
                     }
                     other => panic!("unexpected command {other:?}"),
                 };
-                let tab = self.tab.as_deref().unwrap_or("the pin");
+                let tab = self.tab.clone().map_or("the pin".into(), String::from);
                 self.sent.lock().unwrap().push(format!("{label} in {tab}"));
                 Ok(serde_json::from_value(reply).expect("response shape"))
             }

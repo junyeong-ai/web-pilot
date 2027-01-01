@@ -3,13 +3,13 @@
 use anyhow::Result;
 use webpilot::WebPilotError;
 use webpilot::ipc;
-use webpilot::protocol::{Command, Request, Response, ResponseData};
+use webpilot::protocol::{Command, Request, Response, ResponseData, TabRef};
 
 use super::{IdGen, Transport};
 
 pub struct IpcTransport {
     ids: IdGen,
-    tab: Option<String>,
+    tab: Option<TabRef>,
 }
 
 impl IpcTransport {
@@ -28,7 +28,7 @@ impl Default for IpcTransport {
 }
 
 impl Transport for IpcTransport {
-    fn act_in(&mut self, tab: Option<String>) {
+    fn act_in(&mut self, tab: Option<TabRef>) {
         self.tab = tab;
     }
 

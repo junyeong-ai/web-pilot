@@ -98,11 +98,12 @@ webpilot action select 9 "Team" --snapshot-id ID && webpilot action click 12 --s
 
 A command acts in the tab `--tab ID` names, or else in the one pinned tab that everybody using that Chrome shares.
 
-- With `--browser`, or to share a login with other agents, work in a tab of your own: `tab new URL` prints its ID, and
-  `--tab ID` on every later command acts there, in view or not. A tab that a click opens is reported with its ID; name
-  it from then on. When the task is done, `tab close` the tabs you opened and no others.
+- With `--browser`, or to share a login with other agents, work in a tab of your own: `capture --url URL --tab new`
+  opens one and names its ID, and `--tab ID` on every later command acts there, in view or not. A tab that a click opens
+  is reported with its ID; name it from then on. When the task is done, `tab close` the tabs you opened and no others.
+- `tab new`, `tab switch` and `tab find` move the pin, also for everybody else.
 - For the page the user is looking at, run `tab --browser` and name the one marked as viewed. `action navigate` in it
-  replaces the user's page and its unsaved input; `tab new` does not.
+  replaces the user's page and its unsaved input.
 
 ## Boundaries
 
