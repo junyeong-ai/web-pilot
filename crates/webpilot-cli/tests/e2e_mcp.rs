@@ -198,7 +198,7 @@ impl Tool {
 fn found_match(text: &str) -> (u64, String) {
     let index = text
         .lines()
-        .find_map(|l| l.strip_prefix('[')?.split_once(']')?.0.parse().ok())
+        .find_map(|l| l.strip_prefix('[')?.split_once(' ')?.0.parse().ok())
         .unwrap_or_else(|| panic!("no match row: {text}"));
     let snapshot_id = text
         .lines()
@@ -502,13 +502,13 @@ fn mcp_long_lived_transport_flow() {
     mcp.notify("notifications/cancelled", json!({"requestId":wait_id}));
     let text = mcp.tool("browser_snapshot", json!({"include":["text"]}));
     assert!(text.ok(), "{}", text.text());
-    assert!(text.text().contains("--- Page text ---"), "{}", text.text());
+    assert!(text.text().contains("shadowonlyprose"), "{}", text.text());
     // A host that finds structuredContent forwards it in place of the content
     // blocks, so a success carries the listing in its text block alone.
     let snapshot = mcp.tool("browser_snapshot", json!({}));
     assert!(
         snapshot.reply["result"].get("structuredContent").is_none()
-            && snapshot.text().contains("[1] "),
+            && snapshot.text().contains("[1 "),
         "{}",
         snapshot.reply
     );
@@ -524,7 +524,7 @@ fn mcp_long_lived_transport_flow() {
     assert!(
         annotated.reply["result"]["content"][1]["text"]
             .as_str()
-            .is_some_and(|t| t.contains("--- Snapshot: ")),
+            .is_some_and(|t| t.contains("Snapshot: ")),
         "{}",
         annotated.reply
     );

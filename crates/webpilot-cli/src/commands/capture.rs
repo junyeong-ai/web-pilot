@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use webpilot::capture::{CaptureField, CaptureOpts};
 use webpilot::protocol::{Command, ResponseData};
+use webpilot::snapshot::DomSnapshot;
 
 use super::{seconds, whole_ms};
 use crate::output::CommandOutput;
@@ -103,7 +104,10 @@ pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<C
     // accessibility JSON) for the CLI to persist.
     match result {
         ResponseData::Capture {
-            dom,
+            mut dom,
+            text,
+            accessibility_tree,
+            tab_id,
             screenshot_path,
             screenshot_width,
             screenshot_height,
@@ -116,14 +120,22 @@ pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<C
             downloads,
             dialogs,
         } => {
-            // Persist accessibility tree to a file when present.
-            let mut ax_path: Option<String> = None;
-            if let Some(ref snapshot) = dom
-                && let Some(ref ax_tree) = snapshot.accessibility_tree
-            {
-                let path = webpilot::dirs::artifact_path("accessibility", "json");
-                std::fs::write(&path, ax_tree).context("Cannot save accessibility tree")?;
-                ax_path = Some(path.to_string_lossy().into_owned());
+            let ax_path = match accessibility_tree {
+                Some(tree) => {
+                    let path = webpilot::dirs::artifact_path("accessibility", "json");
+                    std::fs::write(&path, tree).context("Cannot save accessibility tree")?;
+                    Some(path.to_string_lossy().into_owned())
+                }
+                None => None,
+            };
+            if let Some(text) = text {
+                let snapshot = dom.get_or_insert_with(|| DomSnapshot {
+                    page_url: page_url.clone(),
+                    page_title: page_title.clone(),
+                    tab_id: tab_id.clone(),
+                    ..DomSnapshot::default()
+                });
+                snapshot.set_text(&text);
             }
 
             // Browser-mode PDF arrives base64-encoded; decode and write it.
@@ -185,17 +197,14 @@ pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<C
                 extra.insert("screenshot_scale".into(), serde_json::json!(s));
             }
 
-            if let Some(mut snapshot) = dom {
-                // The DOM snapshot already carries the page URL/title in its
-                // footer, so it identifies the captured page on its own.
-                snapshot.accessibility_tree = None;
+            if let Some(snapshot) = dom {
+                // Its own header says which page was captured.
                 Ok(CommandOutput::dom(snapshot, extra))
             } else {
-                // No DOM footer here, so a screenshot/PDF/AX-only capture must
-                // still say WHAT page it captured — otherwise a redirected `--url`
-                // or a switched iframe leaves the agent holding an artifact path
-                // with no idea what navigation state it reflects.
+                // A file alone must still say which page it shows, or a redirected
+                // `--url` or a switched iframe goes unnoticed.
                 extra.insert("page_url".into(), serde_json::json!(page_url));
+                extra.insert("tab_id".into(), serde_json::json!(tab_id));
                 if !page_title.is_empty() {
                     extra.insert("page_title".into(), serde_json::json!(page_title));
                 }

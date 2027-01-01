@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 #[derive(ValueEnum, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureField {
-    /// Indexed interactive elements with semantics (default).
+    /// The text of the page with its controls numbered in place.
     Dom,
-    /// Visible page text content.
+    /// All the text of the page, in view or not, without numbers.
     Text,
     /// PNG screenshot (saved to file).
     Screenshot,
@@ -23,12 +23,12 @@ pub enum CaptureField {
 
 #[derive(Args, Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CaptureOpts {
-    /// Include bounding box coordinates for each element.
+    /// Add the position and size of each element, in CSS pixels.
     #[arg(long)]
     #[serde(default)]
     pub bounds: bool,
 
-    /// Capture entire scrollable area (screenshot only; mutually exclusive with `--annotate`).
+    /// Take in the whole page, not only what is in view (not with `--annotate`).
     #[arg(long)]
     #[serde(default)]
     pub full_page: bool,
@@ -44,7 +44,7 @@ pub struct CaptureOpts {
     #[serde(default)]
     pub occlusion: bool,
 
-    /// Draw numbered labels on interactive elements before screenshot.
+    /// Take a screenshot with the numbers of the elements drawn on it.
     #[arg(long)]
     #[serde(default)]
     pub annotate: bool,

@@ -111,13 +111,9 @@ fn diff_dom(a: &Path, b: &Path) -> Result<CommandOutput> {
             serde_json::from_str(text).map_err(|e| webpilot::WebPilotError::InvalidArgument {
                 detail: format!("{label} is not a valid DOM snapshot (JSON): {e}"),
             })?;
-        // `extraction_ms` is wall-clock extraction latency — run-to-run
-        // measurement noise with no bearing on "did the DOM change?". Strip it so
-        // two captures of the SAME page don't read as changed on timing jitter
-        // alone; every semantically-meaningful field (scroll_x/scroll_y, which are
-        // real page state, included) is kept.
+        // Every capture has an ID of its own, also of a page that did not change.
         if let Some(obj) = value.as_object_mut() {
-            obj.remove("extraction_ms");
+            obj.remove("snapshot_id");
         }
         Ok(serde_json::to_string_pretty(&value).expect("re-serialize parsed json"))
     };
@@ -286,7 +282,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("good.json");
         let bad = dir.join("bad.json");
-        std::fs::write(&good, br#"{"elements":[],"total_nodes":1}"#).unwrap();
+        std::fs::write(&good, br#"{"elements":[]}"#).unwrap();
         std::fs::write(&bad, b"truncated{{{ not json").unwrap();
 
         // Two valid snapshots diff without error.
@@ -305,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_dom_ignores_extraction_ms_noise() {
+    fn diff_dom_ignores_the_snapshot_id() {
         let dir = std::env::temp_dir().join(format!("wp-diff-ms-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.json");
@@ -315,12 +311,12 @@ mod tests {
         // false positive on timing jitter.
         std::fs::write(
             &a,
-            br#"{"elements":[{"index":1,"tag":"button"}],"extraction_ms":18,"total_nodes":5}"#,
+            br#"{"elements":[{"index":1,"tag":"button"}],"snapshot_id":"a1","page_url":"/"}"#,
         )
         .unwrap();
         std::fs::write(
             &b,
-            br#"{"elements":[{"index":1,"tag":"button"}],"extraction_ms":0,"total_nodes":5}"#,
+            br#"{"elements":[{"index":1,"tag":"button"}],"snapshot_id":"b2","page_url":"/"}"#,
         )
         .unwrap();
         let out = diff_dom(&a, &b).expect("diff ok");
@@ -328,7 +324,7 @@ mod tests {
         match out {
             CommandOutput::Content { json, .. } => assert_eq!(
                 json["changed"], false,
-                "two captures differing only in extraction_ms must read as unchanged: {json}"
+                "two captures of one page must read as unchanged: {json}"
             ),
             _ => panic!("expected Content output"),
         }
@@ -337,7 +333,7 @@ mod tests {
     #[test]
     fn diff_dom_renders_a_unified_diff_with_counts_and_no_final_newline_marker() {
         // Pins the user-visible diff output against a silent drift on any future
-        // `similar` upgrade. The change is the LAST field (`total_nodes`), so the
+        // `similar` upgrade. The change is the LAST field (`z`), so the
         // hunk's context reaches the final line of the canonical snapshot — which,
         // because `to_string_pretty` emits no trailing newline, must carry the
         // "no newline at end of file" marker (the exact edge a major bump regresses).
@@ -345,23 +341,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.json");
         let b = dir.join("b.json");
-        std::fs::write(
-            &a,
-            br#"{"elements":[{"index":1,"tag":"button"}],"total_nodes":2}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            &b,
-            br#"{"elements":[{"index":1,"tag":"button"}],"total_nodes":3}"#,
-        )
-        .unwrap();
+        std::fs::write(&a, br#"{"elements":[{"index":1,"tag":"button"}],"z":2}"#).unwrap();
+        std::fs::write(&b, br#"{"elements":[{"index":1,"tag":"button"}],"z":3}"#).unwrap();
         let out = diff_dom(&a, &b).expect("diff ok");
         let _ = std::fs::remove_dir_all(&dir);
         let json = match out {
             CommandOutput::Content { json, .. } => json,
             _ => panic!("expected Content output"),
         };
-        // Exactly the `total_nodes` line is replaced (1 in, 1 out); the rest of the
+        // Exactly the `z` line is replaced (1 in, 1 out); the rest of the
         // pretty-printed object is unchanged context.
         assert_eq!(json["changed"], true);
         assert_eq!(json["added"], 1);
@@ -375,7 +363,7 @@ mod tests {
             "unified diff is missing its headers/hunk: {unified}"
         );
         assert!(
-            unified.contains("\"total_nodes\": 2") && unified.contains("\"total_nodes\": 3"),
+            unified.contains("\"z\": 2") && unified.contains("\"z\": 3"),
             "unified diff does not show the changed lines: {unified}"
         );
         assert!(

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use common::{HOLD_FOREVER, code, spawn_server, stdout, wait_for};
+use common::{HOLD_FOREVER, code, iframes_read, spawn_server, stdout, wait_for};
 
 const BIN: &str = env!("CARGO_BIN_EXE_webpilot");
 
@@ -261,20 +261,8 @@ fn browser_behavioral_flow() {
     // 1. Open the fixture and capture: same assertions as headless step 1.
     let tab = fx.run(&["tab", "new", &base]);
     assert_eq!(code(&tab), 0, "tab new failed: {}", stdout(&tab));
-    // The child iframe registers in webNavigation a beat after the main frame
-    // settles, so a capture right after `tab new` may not count it yet —
-    // re-capture until it appears, bounded. (Headless reads the CDP frame tree,
-    // populated synchronously, so it has no such lag.)
-    let mut cap = fx.run(&["capture", "--include", "dom"]);
-    let mut snapshot: serde_json::Value =
-        serde_json::from_str(&stdout(&cap)).expect("capture json");
-    for _ in 0..15 {
-        if snapshot["subframes"] == 2 {
-            break;
-        }
-        cap = fx.run(&["capture", "--include", "dom"]);
-        snapshot = serde_json::from_str(&stdout(&cap)).expect("capture json");
-    }
+    let cap = fx.run(&["capture", "--full-page"]);
+    let snapshot: serde_json::Value = serde_json::from_str(&stdout(&cap)).expect("capture json");
     assert_eq!(code(&cap), 0, "capture failed: {}", stdout(&cap));
     let elements = snapshot["elements"].as_array().expect("elements array");
     assert!(
@@ -288,9 +276,9 @@ fn browser_behavioral_flow() {
         stdout(&cap)
     );
     assert_eq!(
-        snapshot["subframes"],
-        2,
-        "from the main frame, subframes counts every nested http iframe — the /frame iframe and the /nested iframe inside it: {}",
+        iframes_read(&cap),
+        [format!("{base}/frame"), format!("{base}/nested")],
+        "an iframe is read as part of the page, and so is the one inside it: {}",
         stdout(&cap)
     );
     // `--include text` must include open-shadow-root text in browser mode too
@@ -384,7 +372,7 @@ fn browser_behavioral_flow() {
     //     in the content-script's ISOLATED world), parity with headless. Prove
     //     the file landed on #file; uploading onto a non-file element is a typed
     //     InvalidArgument (exit 7) caught at the bridge before any CDP sink.
-    let cap_up = fx.run(&["capture", "--include", "dom"]);
+    let cap_up = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap_up), 0);
     let up_snapshot: serde_json::Value =
         serde_json::from_str(&stdout(&cap_up)).expect("capture json");
@@ -475,7 +463,7 @@ fn browser_behavioral_flow() {
     //     native modal on the tab (the override covers EVERY frame), and the
     //     accept-with-default semantics match headless: confirm answers true,
     //     prompt returns its default stringified.
-    let cap_dlg = fx.run(&["capture", "--include", "dom"]);
+    let cap_dlg = fx.run(&["capture", "--full-page"]);
     let dlg_index = serde_json::from_str::<serde_json::Value>(&stdout(&cap_dlg))
         .expect("capture json")["elements"]
         .as_array()
@@ -506,7 +494,7 @@ fn browser_behavioral_flow() {
     //     `#mkif` spawns an iframe whose script alerts at +400ms — without
     //     the hook the native modal wedges the tab and the capture below
     //     times out instead of succeeding.
-    let cap_mkif = fx.run(&["capture", "--include", "dom"]);
+    let cap_mkif = fx.run(&["capture", "--full-page"]);
     let mkif_index = serde_json::from_str::<serde_json::Value>(&stdout(&cap_mkif))
         .expect("capture json")["elements"]
         .as_array()
@@ -523,7 +511,7 @@ fn browser_behavioral_flow() {
     );
     std::thread::sleep(Duration::from_millis(900));
     assert_eq!(
-        code(&fx.run(&["capture", "--include", "dom"])),
+        code(&fx.run(&["capture", "--full-page"])),
         0,
         "a late alert from a handler-created iframe must be intercepted, never wedge the tab"
     );
@@ -534,7 +522,7 @@ fn browser_behavioral_flow() {
     //     document, and `--capture` snapshots the destination — not the dying
     //     pre-click page. Without the watch the immediate URL check would miss
     //     the still-in-flight navigation and capture the stale page.
-    let recap = fx.run(&["capture", "--include", "dom"]);
+    let recap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&recap), 0);
     let slow_snapshot: serde_json::Value =
         serde_json::from_str(&stdout(&recap)).expect("capture json");
@@ -642,7 +630,7 @@ fn browser_behavioral_flow() {
         "eval",
         "document.body.insertAdjacentHTML('beforeend', '<button id=modbtn onmousedown=\"this.dataset.mods=[event.ctrlKey,event.shiftKey,event.altKey,event.metaKey].join()\">mod</button>'); 'ok'",
     ]);
-    let mod_cap = fx.run(&["capture", "--include", "dom"]);
+    let mod_cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&mod_cap), 0, "modbtn capture failed");
     let mod_snap: serde_json::Value =
         serde_json::from_str(&stdout(&mod_cap)).expect("modbtn capture json");
@@ -671,15 +659,17 @@ fn browser_behavioral_flow() {
 
     // 3. Stale-snapshot guard (the bridge is shared, so the typed error must
     //    hold in this mode too).
-    let recap = fx.run(&["capture", "--include", "dom"]);
+    let recap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&recap), 0);
-    let _ = fx.run(&["eval", "document.getElementById('go').remove()"]);
+    let removed = fx.run(&["eval", "document.getElementById('go').remove()"]);
+    assert_eq!(code(&removed), 0, "{}", stdout(&removed));
     let stale = fx.run(&["action", "click", &button_index]);
     assert_eq!(
         code(&stale),
         4,
-        "stale click must exit 4: {}",
-        stdout(&stale)
+        "stale click must exit 4: {} against {}",
+        stdout(&stale),
+        stdout(&recap)
     );
     assert!(
         stdout(&stale).contains("StaleSnapshot"),
@@ -690,7 +680,7 @@ fn browser_behavioral_flow() {
     // 4. Policy is enforced at the NM host — the browser-mode privileged sink.
     //    The host and the CLI share the isolated WEBPILOT_HOME (the host
     //    inherits it from Chrome), so they read the same store.
-    let recap = fx.run(&["capture", "--include", "dom"]);
+    let recap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&recap), 0);
     let set = fx.run(&["policy", "set", "--operation", "click", "--verdict", "deny"]);
     assert_eq!(code(&set), 0, "policy set failed: {}", stdout(&set));
@@ -1285,7 +1275,7 @@ fn browser_behavioral_flow() {
         stdout(&unpinned_effect)
     );
 
-    let borrowed_read = fx.run(&["capture", "--include", "dom"]);
+    let borrowed_read = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&borrowed_read),
         0,
@@ -1360,7 +1350,7 @@ fn browser_behavioral_flow() {
     );
     let vanished = (0..100).any(|_| pin_state() == "closed");
     assert!(vanished, "the pinned tab never closed itself");
-    let orphaned = fx.run(&["capture", "--include", "dom"]);
+    let orphaned = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&orphaned),
         4,
@@ -1374,7 +1364,7 @@ fn browser_behavioral_flow() {
     );
     let repin = fx.run(&["tab", "new", &base]);
     assert_eq!(code(&repin), 0, "re-pin failed: {}", stdout(&repin));
-    let recap = fx.run(&["capture", "--include", "dom"]);
+    let recap = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&recap),
         0,
@@ -1388,7 +1378,7 @@ fn browser_behavioral_flow() {
     //    NavigationFailed (exit 8), never a success that did nothing.
     let nav = fx.run(&["action", "navigate", &format!("{base}/frame")]);
     assert_eq!(code(&nav), 0, "navigate failed: {}", stdout(&nav));
-    let cap = fx.run(&["capture", "--include", "dom"]);
+    let cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&cap),
         0,
@@ -1414,7 +1404,7 @@ fn browser_behavioral_flow() {
 
     // 7. Frame-scoped eval: after switching into the iframe, eval runs THERE
     //    (headless parity) — not silently in the main frame.
-    let cap = fx.run(&["capture", "--include", "dom"]);
+    let cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&cap), 0);
     let sw = fx.run(&["frame", "url", "/frame"]);
     assert_eq!(code(&sw), 0, "frame switch failed: {}", stdout(&sw));
@@ -1425,24 +1415,12 @@ fn browser_behavioral_flow() {
         "eval must run in the switched frame: {}",
         stdout(&href)
     );
-    // The subframe count is scoped to the ACTIVE frame (headless parity): switched
-    // into /frame, it must report the one http iframe nested inside it (/nested),
-    // not 0. Poll for the nested frame to register in webNavigation.
-    let mut sf_cap = fx.run(&["capture", "--include", "dom"]);
-    let mut sf_snap: serde_json::Value =
-        serde_json::from_str(&stdout(&sf_cap)).expect("frame capture json");
-    for _ in 0..15 {
-        if sf_snap["subframes"] == 1 {
-            break;
-        }
-        sf_cap = fx.run(&["capture", "--include", "dom"]);
-        sf_snap = serde_json::from_str(&stdout(&sf_cap)).expect("frame capture json");
-    }
+    let in_frame = fx.run(&["capture", "--full-page"]);
     assert_eq!(
-        sf_snap["subframes"],
-        1,
-        "a switched frame's capture must count its OWN nested http iframes: {}",
-        stdout(&sf_cap)
+        iframes_read(&in_frame),
+        [format!("{base}/nested")],
+        "a capture starts from the frame the agent switched to: {}",
+        stdout(&in_frame)
     );
     // The accessibility tree must follow the active frame (headless parity): while
     // switched into the iframe it must describe the iframe's own controls, scoping
@@ -1513,13 +1491,9 @@ fn browser_behavioral_flow() {
         "a screenshot-ONLY capture while an iframe is active must be InvalidArgument (7) (browser): {}",
         stdout(&shot_only)
     );
-    // An ACTION's own --capture while switched into the iframe must scope the
-    // subframe count to the active frame too — not just a standalone `capture`.
-    // A click that stays in the frame (a same-document `#` fragment link) must
-    // still report the nested /nested iframe (subframes: 1); a main-frame-only
-    // gate would drop it to 0 and hide the nested iframe from the agent. Headless
-    // `capture_action_snapshot` counts unconditionally; this holds browser to it.
-    let link_cap = fx.run(&["capture", "--include", "dom"]);
+    // A click that stays in the switched frame (a same-document `#` link) is followed
+    // by a capture of that frame, like a standalone `capture`.
+    let link_cap = fx.run(&["capture", "--full-page"]);
     let link_snap: serde_json::Value =
         serde_json::from_str(&stdout(&link_cap)).expect("link capture json");
     let link_index = link_snap["elements"]
@@ -1537,12 +1511,10 @@ fn browser_behavioral_flow() {
         "in-frame fragment click --capture failed: {}",
         stdout(&act_cap)
     );
-    let act_snap: serde_json::Value =
-        serde_json::from_str(&stdout(&act_cap)).expect("action capture json");
     assert_eq!(
-        act_snap["subframes"],
-        1,
-        "an action's --capture while switched into the iframe must scope subframes to it (count /nested), not 0: {}",
+        iframes_read(&act_cap),
+        [format!("{base}/nested")],
+        "an action's --capture starts from the frame the agent switched to: {}",
         stdout(&act_cap)
     );
     // A click on a link that navigates ONLY the switched iframe (not the top URL)
@@ -1550,7 +1522,7 @@ fn browser_behavioral_flow() {
     // iframe's new document, never the pre-click page. The top URL never moves, so
     // the main-frame settle can't see it — `frame_navigates` + waitActiveFrameSettled
     // do. (Headless parity: the same fixture + assertion in e2e_headless.)
-    let frame_cap = fx.run(&["capture", "--include", "dom"]);
+    let frame_cap = fx.run(&["capture", "--full-page"]);
     let frame_snap: serde_json::Value =
         serde_json::from_str(&stdout(&frame_cap)).expect("frame capture json");
     let framenav_index = frame_snap["elements"]
@@ -1685,7 +1657,7 @@ fn browser_behavioral_flow() {
         0,
         "tab new (iframe wait-vanish setup) failed"
     );
-    let _ = fx.run(&["capture", "--include", "dom"]);
+    let _ = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&fx.run(&[
             "eval",
@@ -1742,7 +1714,7 @@ fn browser_behavioral_flow() {
     let entered = fx.run(&["frame", "url", "/crosschild"]);
     assert_eq!(code(&entered), 0, "{}", stdout(&entered));
     let inner: serde_json::Value =
-        serde_json::from_str(&stdout(&fx.run(&["capture", "--include", "dom"]))).unwrap();
+        serde_json::from_str(&stdout(&fx.run(&["capture", "--full-page"]))).unwrap();
     let index_of = |id: &str| {
         inner["elements"]
             .as_array()
@@ -1765,10 +1737,14 @@ fn browser_behavioral_flow() {
     //        nor the command queue, and a held frame is not a gone one.
     assert_eq!(code(&fx.run(&["eval", HOLD_FOREVER])), 0);
     assert_eq!(code(&fx.run(&["frame", "main"])), 0);
-    let page = fx.run(&["capture", "--include", "dom"]);
+    let page = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&page), 0, "{}", stdout(&page));
+    assert!(
+        iframes_read(&page).is_empty() && stdout(&page).contains("does not answer"),
+        "a held iframe is listed as unread: {}",
+        stdout(&page)
+    );
     let page: serde_json::Value = serde_json::from_str(&stdout(&page)).unwrap();
-    assert_eq!(page["subframes"], 1, "{page}");
     let top = page["elements"][0]["index"].to_string();
     let clicked = fx.run(&["action", "click", &top, "--accept-dialogs"]);
     assert_eq!(code(&clicked), 0, "{}", stdout(&clicked));
@@ -1807,7 +1783,7 @@ fn browser_behavioral_flow() {
     //          main). Switch into /frame, navigate the top to a fragment, and
     //          confirm eval still runs in the iframe. (A capture primes the frame's
     //          webNavigation registration, as the switch above relies on.)
-    let _ = fx.run(&["capture", "--include", "dom"]);
+    let _ = fx.run(&["capture", "--full-page"]);
     let fsw = fx.run(&["frame", "url", "/frame"]);
     assert_eq!(
         code(&fsw),
@@ -1959,7 +1935,7 @@ fn browser_behavioral_flow() {
         "navigate to base failed: {}",
         stdout(&pop_nav)
     );
-    let pop_cap = fx.run(&["capture", "--include", "dom"]);
+    let pop_cap = fx.run(&["capture", "--full-page"]);
     assert_eq!(code(&pop_cap), 0);
     let pop_snapshot: serde_json::Value =
         serde_json::from_str(&stdout(&pop_cap)).expect("capture json");
@@ -2077,6 +2053,7 @@ fn browser_behavioral_flow() {
     }
     assert!(stdout(&fx.run(&["eval", "location.protocol"])).contains("http:"));
 
+    common::assert_page_view_contract(|args| fx.run(args), &base);
     common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_pointer_contract(|args| fx.run(args), &base);
     common::assert_navigation_wait_contract(|args| fx.run(args), &base);

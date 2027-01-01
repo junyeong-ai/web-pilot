@@ -7,6 +7,7 @@ pub mod native_messaging;
 pub mod protocol;
 pub mod screenshot;
 pub mod settings;
+pub mod snapshot;
 pub mod types;
 pub mod url_glob;
 pub mod wait;

@@ -1,40 +1,18 @@
 // Page capture: DOM snapshot, screenshots, PDF, accessibility tree.
 // Mirrors transport/local/capture.rs.
 
-import { err, exceptionErr, noPageErr, otherErr, topErr } from "./errors.js";
+import { err, exceptionErr, noPageErr, topErr } from "./errors.js";
 import { activeFrameId, annotationPaintMs, resolveTabForRead, sleep } from "./session.js";
 import { cdpSend, withCdp } from "./cdp.js";
 import { resolveFrameWorld } from "./query.js";
 import { ensureBridge, frameVanishedError, sendToContent } from "./content.js";
-import { inject, tabFrames } from "./inject.js";
+import { inject } from "./inject.js";
 import { navigateBoundTab } from "./navigation.js";
+import { readPage, readText } from "./page.js";
 import { whileDrawing } from "./rendering.js";
 import { takeDialogs } from "./state.js";
 
 // ── Capture ────────────────────────────────────────────────────────────────
-
-// HTTP iframes nested inside the active frame but not shown in its capture — the
-// "N iframe(s) not shown" count. Scoped to the active frame from the flat
-// `getAllFrames` list via `parentFrameId`: from the main frame (0) it counts
-// every HTTP iframe in the tab; from a switched frame it counts that frame's own
-// HTTP descendants, so a nested iframe inside a switched frame stays discoverable
-// (the headless `count_http_subframes` does the same on the CDP frame tree).
-function countHttpSubframes(frames, rootFrameId) {
-  const childrenOf = new Map();
-  for (const f of frames) {
-    if (!childrenOf.has(f.parentFrameId)) childrenOf.set(f.parentFrameId, []);
-    childrenOf.get(f.parentFrameId).push(f);
-  }
-  let count = 0;
-  const stack = [...(childrenOf.get(rootFrameId) || [])];
-  while (stack.length) {
-    const f = stack.pop();
-    if (f.url?.startsWith("http")) count += 1;
-    const kids = childrenOf.get(f.frameId);
-    if (kids) stack.push(...kids);
-  }
-  return count;
-}
 
 async function handleCapture(command) {
   const include = new Set(command.include || ["dom"]);
@@ -102,79 +80,27 @@ async function captureTab(tabId, include, opts) {
   }
   const result = {
     type: "Capture",
-    dom: null,
-    screenshot_path: null,
+    tab_id: String(tabId),
     page_url: "",
     page_title: "",
   };
 
-  // The frame tree, fetched once — validates the active capture frame here and
-  // counts out-of-scope HTTP subframes for the snapshot below. A scoped capture
-  // in ANY mode whose target frame has since been removed is a FrameNotFound, not
-  // a stale-context success: every pass (DOM, screenshot, PDF, AX) checks the
-  // scope through this one tree.
-  const frames = await tabFrames(tabId);
-  const frameGone = await frameVanishedError(tabId, activeFrameId, frames);
+  // A capture whose frame has since been removed is FrameNotFound in every mode.
+  const frameGone = await frameVanishedError(tabId, activeFrameId);
   if (frameGone) return topErr(frameGone);
 
-  // DOM extraction — scoped to the active frame (main by default), exactly
-  // like the headless transport. Indices the agent sees resolve against the
-  // same frame's bridge snapshot at action time, so every shown index is
-  // actionable. Iframe content is reached via `frame switch`, surfaced by
-  // the `subframes` hint below. `--annotate` forces a DOM pass even when the
-  // caller didn't ask for one: the overlay boxes are positioned from the
-  // snapshot's element bounds, so without it there is nothing to draw — matching
-  // headless `want_dom = want(Dom) || opts.annotate`.
-  if (include.has("dom") || opts.annotate) {
-    try {
-      await ensureBridge(tabId, activeFrameId);
-      const dom = await sendToContent(
-        tabId,
-        { type: "extractDom", options: { bounds: opts.bounds || opts.annotate, occlusion: opts.occlusion || false } },
-        activeFrameId,
-        5000,
-      );
-      // A failed extraction is a typed error, never a fabricated empty page —
-      // an agent that reads "0 interactive elements" on a populated page makes
-      // catastrophically wrong decisions. Mirrors the headless transport,
-      // which propagates the same bridge error.
-      if (dom?.success === false && dom.error) return topErr(dom.error);
-      if (!dom?.elements) return topErr(otherErr("DOM extraction returned no snapshot"));
-      dom.subframes = countHttpSubframes(frames, activeFrameId);
-      result.dom = dom;
-      result.page_url = dom.page_url || "";
-      result.page_title = dom.page_title || "";
-    } catch (e) {
-      return topErr(exceptionErr(e));
+  // `--annotate` draws on what is listed, so it lists even when the caller asked only
+  // for the picture.
+  try {
+    if (include.has("dom") || opts.annotate) {
+      result.dom = await readPage(tabId, { ...opts, bounds: opts.bounds || opts.annotate });
     }
+    if (include.has("text")) result.text = await readText(tabId);
+  } catch (e) {
+    return topErr(exceptionErr(e));
   }
-
-  // Text extraction. A bridge failure is fatal (headless parity); a response
-  // without text is merely a page with none.
-  if (include.has("text")) {
-    try {
-      await ensureBridge(tabId, activeFrameId);
-      const r = await sendToContent(tabId, { type: "extractText" }, activeFrameId, 5000);
-      // `typeof === "string"`, not truthiness: a page with NO text yields `""`,
-      // which headless still preserves (`text_content: Some("")` + a snapshot
-      // shell). A truthiness check would drop the result entirely, returning no
-      // DOM at all for a text capture of a text-empty page.
-      if (typeof r?.text === "string") {
-        result.dom = result.dom || emptyDom();
-        result.dom.text_content = r.text;
-        result.dom.text_truncated = r.truncated === true;
-        // typeof for the title too, like the text above: an untitled page's
-        // `""` is the honest title (headless reports the same
-        // `document.title`), not a gap to paper over with a prior value. A
-        // settled document's URL is never legitimately empty, so truthiness
-        // stays right for it.
-        result.page_url = r.url || result.page_url;
-        result.page_title = typeof r.title === "string" ? r.title : result.page_title;
-      }
-    } catch (e) {
-      return topErr(exceptionErr(e));
-    }
-  }
+  result.page_url = result.dom?.page_url ?? "";
+  result.page_title = result.dom?.page_title ?? "";
 
   // Accessibility tree (CDP). Fatal on failure (headless parity).
   if (include.has("accessibility")) {
@@ -209,8 +135,7 @@ async function captureTab(tabId, include, opts) {
           }),
         );
       }
-      result.dom = result.dom || emptyDom();
-      result.dom.accessibility_tree = JSON.stringify(ax, null, 2);
+      result.accessibility_tree = JSON.stringify(ax, null, 2);
     } catch (e) {
       return topErr(exceptionErr(e));
     }
@@ -340,41 +265,10 @@ async function captureTab(tabId, include, opts) {
     } catch {}
   }
 
-  // Surface the nested HTTP iframe count on a text/AX-only snapshot shell too —
-  // scoped to the active frame, exactly as headless sets `s.subframes` on its
-  // shell. Without it a text/AX capture drops the "N iframe(s) not shown" hint
-  // the agent needs. A real DOM pass already set it, so the `undefined` guard
-  // skips that case.
-  if (result.dom && result.dom.subframes === undefined) {
-    result.dom.subframes = countHttpSubframes(frames, activeFrameId);
-  }
-  if (result.dom) result.dom.tab_id = String(tabId);
-
-  // A text/AX-only snapshot SHELL (emptyDom) carries blank page_url/title;
-  // headless builds its shell with the resolved URL/title (`empty_snapshot(&
-  // page_url, &page_title)`), so the snapshot itself — not only the top-level
-  // response — reports where it ran. Mirror the resolved metadata onto the shell.
-  // A real DOM pass already populated these from the snapshot, so the `||` keeps
-  // them.
-  if (result.dom) {
-    result.dom.page_url = result.dom.page_url || result.page_url || "";
-    result.dom.page_title = result.dom.page_title || result.page_title || "";
-  }
-
   const dialogs = await takeDialogs(tabId);
   if (dialogs.length) result.dialogs = dialogs;
 
   return result;
 }
 
-function emptyDom() {
-  // No `scroll`: this shell carries no measured layout, and an absent field
-  // deserializes as None so the rendered text omits the Scroll line — a zeroed
-  // struct would claim "entire page visible", which nothing measured.
-  return {
-    elements: [], total_nodes: 0, page_url: "", page_title: "",
-    scroll_percent: 0, extraction_ms: 0,
-  };
-}
-
-export { countHttpSubframes, handleCapture };
+export { handleCapture };

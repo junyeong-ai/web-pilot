@@ -2,14 +2,14 @@
 // navigation detection. Mirrors transport/local/action.rs.
 
 import { err, exceptionErr, noPageErr, otherErr } from "./errors.js";
-import { PROBE_MS, acceptDialogs, activeFrameId, inNamedTab, pinTab, recordOpenedTab, resolveActiveTab, setActiveFrameId, sleep, navigationTimeoutMs, viewedTab } from "./session.js";
+import { PROBE_MS, acceptDialogs, activeFrameId, inNamedTab, leaveFrame, pinTab, recordOpenedTab, resolveActiveTab, setActiveFrameId, sleep, navigationTimeoutMs, viewedTab } from "./session.js";
 import { cdpSend, cdpSendEffect, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, installDialogHandler, sendToContent } from "./content.js";
 import { inject, tabFrames } from "./inject.js";
 import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl, waitActiveFrameSettled, waitHistoryTraversed, waitNavigationSettled, watchMainFrameCommit } from "./navigation.js";
 import { whileDrawing } from "./rendering.js";
 import { framePlacement, nodeAt, resolveFrameWorld } from "./query.js";
-import { countHttpSubframes } from "./capture.js";
+import { enterFrameOf, readPage } from "./page.js";
 import { rearmMonitors, takeDialogs } from "./state.js";
 
 // ── Action ─────────────────────────────────────────────────────────────────
@@ -34,7 +34,11 @@ async function handleAction(command) {
   if (!tab && action.kind !== "navigate") {
     return { type: "Action", success: false, error: noPageErr() };
   }
-  return tab ? whileDrawing(tab.id, () => runAction(command, tab)) : runAction(command, null);
+  try {
+    return await (tab ? whileDrawing(tab.id, () => runAction(command, tab)) : runAction(command, null));
+  } finally {
+    leaveFrame();
+  }
 }
 
 // `tab` is null for `navigate`, which finds its own.
@@ -43,6 +47,16 @@ async function runAction(command, tab) {
   // Answer dialogs in every frame of the tab as this action asks.
   if (tab) {
     await installDialogHandler(tab.id, await tabFrames(tab.id), command.accept_dialogs || acceptDialogs());
+  }
+
+  // A control inside an iframe is acted on in its own frame.
+  const index = action.index ?? action.source;
+  if (index != null) {
+    try {
+      await enterFrameOf(tab.id, index, command.snapshot_id);
+    } catch (e) {
+      return { type: "Action", success: false, error: exceptionErr(e), tab_id: String(tab.id) };
+    }
   }
 
   let result;
@@ -192,6 +206,9 @@ async function runAction(command, tab) {
   // done, and a retry would run it twice — it is reported as `capture_error`.
   if (command.capture && result?.success) {
     try {
+      // The action ran in the frame that holds its control; the page is read from the
+      // one the agent chose.
+      leaveFrame();
       const t = await resolveActiveTab();
       if (t) {
         // A click-opened popup is often `about:blank` (already complete)
@@ -199,30 +216,7 @@ async function runAction(command, tab) {
         // navigation just waits for the new document to parse.
         if (result.new_tab) await adoptedDocumentReady(t.id, PROBE_MS);
         else if (result.url_changed) await documentReady(t.id, PROBE_MS);
-        const dom = await whileDrawing(t.id, async () => {
-          await ensureBridge(t.id, activeFrameId);
-          return sendToContent(t.id, { type: "extractDom", options: {} }, activeFrameId, 5000);
-        });
-        // The bridge returns a snapshot (with an `elements` array) on success,
-        // or a typed `{success:false, error}` on failure. The latter is truthy
-        // — assigning it as `dom` would forward a non-snapshot the CLI can't
-        // deserialize, losing the successful action — so discriminate on the
-        // snapshot shape and surface a failure as `capture_error`.
-        if (dom && Array.isArray(dom.elements)) {
-          // Mirror standalone capture: report out-of-scope http iframes, scoped
-          // to the active frame, so the agent's subframe logic works the same
-          // after an action — including while switched into an iframe, where a
-          // main-frame-only gate would drop the count to 0 and hide a nested
-          // iframe. Headless `capture_action_snapshot` is likewise unconditional.
-          const frames = await chrome.webNavigation.getAllFrames({ tabId: t.id }).catch(() => []);
-          dom.subframes = countHttpSubframes(frames, activeFrameId);
-          dom.tab_id = String(t.id);
-          result.dom = dom;
-        } else if (dom && dom.error) {
-          result.capture_error = dom.error.message || JSON.stringify(dom.error);
-        } else {
-          result.capture_error = "no DOM snapshot from content script";
-        }
+        result.dom = await whileDrawing(t.id, () => readPage(t.id));
       } else {
         // The pin landed on a non-http page (a popup that stayed about:blank, a
         // chrome:// destination) — there is nothing to snapshot. Surface it as a
@@ -595,7 +589,8 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
       frameVanished = frames !== null && !frames.some((f) => f.frameId === activeFrameId);
     }
     if (frameVanished) {
-      setActiveFrameId(0);
+      leaveFrame();
+      if (await frameVanishedError(tab.id, activeFrameId)) setActiveFrameId(0);
     }
     if (frameVanished || (activeFrameId === 0 && settledUrl && settledUrl !== urlBefore)) {
       // Re-arm console/network hooks at settle — headless re-installs them the

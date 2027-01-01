@@ -6,7 +6,8 @@ use serde_json::json;
 use webpilot::Action;
 use webpilot::protocol::{Command, ResponseData};
 
-use webpilot::types::{Dialog, DomSnapshot, Download, TabInfo, line_safe, line_safe_clip};
+use webpilot::snapshot::DomSnapshot;
+use webpilot::types::{Dialog, Download, TabInfo, line_safe, line_safe_clip};
 
 use super::{seconds, whole_ms};
 use crate::output::CommandOutput;
@@ -86,7 +87,7 @@ pub async fn run<T: Transport>(transport: &mut T, mut args: ActionArgs) -> Resul
     }];
     lines.extend(effect.lines());
     if let Some(snapshot) = effect.dom {
-        return Ok(snapshot_after(snapshot, fields));
+        return Ok(CommandOutput::dom(snapshot, fields));
     }
     let mut json = fields;
     json.insert("success".into(), true.into());
@@ -182,13 +183,4 @@ impl Effect {
         lines.extend(self.dialogs.iter().map(Dialog::to_line));
         lines
     }
-}
-
-/// The snapshot an action's `--capture` took, with what the action did beside it.
-pub(super) fn snapshot_after(
-    mut snapshot: DomSnapshot,
-    fields: serde_json::Map<String, serde_json::Value>,
-) -> CommandOutput {
-    snapshot.omit_offscreen();
-    CommandOutput::dom(snapshot, fields)
 }
