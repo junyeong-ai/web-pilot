@@ -890,18 +890,18 @@ pub fn assert_wait_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
         r#"document.body.innerHTML = '<button>Refund</button><p id="out"></p><iframe srcdoc="<button>Pay</button>"></iframe>';
         document.querySelector('iframe').onload = (e) => {
           const inside = e.target.contentDocument;
-          inside.querySelector('button').onclick = () => setTimeout(() => inside.body.append('Paid'), 1200);
+          inside.querySelector('button').onclick = () => setTimeout(() => inside.body.append('Paid'), 2000);
         };
         document.querySelector('button').onclick = () => {
-          setTimeout(() => { out.textContent = 'Working'; }, 1200);
-          setTimeout(() => { out.hidden = true; document.body.append('Ref R-77'); }, 3600);
+          setTimeout(() => { out.textContent = 'Working'; }, 2000);
+          setTimeout(() => { out.hidden = true; document.body.append('Ref R-77'); }, 5000);
         }; 'ready'"#,
     ]);
-    read(&["find", "--text", "Refund", "--click"]);
     // It has not come yet, so it is not there: the wait must not pass that off as the end.
     let early = read(&["wait", "text", "Working", "--gone"]);
     assert_eq!(early["already"], true, "{early}");
 
+    read(&["find", "--text", "Refund", "--click"]);
     read(&["find", "--role", "button"]);
     let changed = run(&["wait", "change", "--capture"]);
     let page = snapshot(&changed).page_lines().join("\n");

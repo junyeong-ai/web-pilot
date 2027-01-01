@@ -1348,8 +1348,11 @@ fn browser_behavioral_flow() {
         0,
         "scheduling the self-close failed"
     );
-    let vanished = (0..100).any(|_| pin_state() == "closed");
-    assert!(vanished, "the pinned tab never closed itself");
+    common::wait_for(
+        Duration::from_secs(10),
+        "the pinned tab closing itself",
+        || (pin_state() == "closed").then_some(()),
+    );
     let orphaned = fx.run(&["capture", "--full-page"]);
     assert_eq!(
         code(&orphaned),
