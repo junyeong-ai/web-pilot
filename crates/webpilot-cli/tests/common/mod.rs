@@ -405,13 +405,14 @@ pub fn spawn_server() -> String {
                     let _ = stream.write_all(end.as_bytes());
                     return;
                 }
-                // `localhost` is another site than `127.0.0.1`, so Chrome renders
-                // this child in a process of its own.
+                // `pay.localhost` is another site than `127.0.0.1`, so Chrome renders
+                // this child in a process of its own. Tests hold that process, and a
+                // later iframe of the same site could be put in it.
                 if req.starts_with("GET /crossparent") {
                     let body = format!(
                         "<!doctype html><html><head><title>crossparent</title></head><body>\
                          <button id=\"top\">Top</button><iframe name=\"pay\" \
-                         src=\"http://localhost:{port}/crosschild\" width=\"400\" height=\"200\"></iframe>\
+                         src=\"http://pay.localhost:{port}/crosschild\" width=\"400\" height=\"200\"></iframe>\
                          </body></html>"
                     );
                     let resp = format!(
