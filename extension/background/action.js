@@ -477,11 +477,22 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
   // `sourceTabId` (the navigation initiator — present even for rel=noopener
   // popups, which deliberately carry no opener).
   let openedTabId = null;
+  // Chrome shows the tab a click opens even when the user does not see the page
+  // the click was in. The one they were viewing then comes back.
+  const [inView] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+  const adopt = (id) => {
+    if (openedTabId != null) return;
+    openedTabId = id;
+    if (!inView || inView.id === tab.id) return;
+    chrome.tabs.get(id)
+      .then((opened) => opened.active && opened.windowId === inView.windowId && chrome.tabs.update(inView.id, { active: true }))
+      .catch(() => {});
+  };
   const onCreated = (t) => {
-    if (openedTabId == null && t.openerTabId === tab.id) openedTabId = t.id;
+    if (t.openerTabId === tab.id) adopt(t.id);
   };
   const onNavTarget = (d) => {
-    if (openedTabId == null && d.sourceTabId === tab.id) openedTabId = d.tabId;
+    if (d.sourceTabId === tab.id) adopt(d.tabId);
   };
   chrome.tabs.onCreated.addListener(onCreated);
   chrome.webNavigation.onCreatedNavigationTarget.addListener(onNavTarget);
@@ -600,7 +611,6 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
     if (openedTabId != null) {
       const newTab = await chrome.tabs.get(openedTabId).catch(() => null);
       if (newTab) {
-        if (!inNamedTab) await chrome.tabs.update(newTab.id, { active: true });
         recordOpenedTab(newTab.id);
         // The agent's working tab moved — re-pin so every later command
         // follows it, in the new tab's own (main) frame scope.

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- With `--browser`, a tab the agent opens, navigates or has opened by a click stays
+  behind the one you are viewing. It used to take over the window in the middle of
+  whatever you were doing. `tab switch ID` is the one command that shows a tab.
+
 ## [0.17.0] - 2027-01-01
 
 ### Added

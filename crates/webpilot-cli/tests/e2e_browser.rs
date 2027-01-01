@@ -1243,6 +1243,9 @@ fn browser_behavioral_flow() {
     assert_eq!(code(&deny), 0, "policy set eval deny: {}", stdout(&deny));
     let unhooked = fx.run(&["tab", "new", &format!("{base}/second")]);
     assert_eq!(code(&unhooked), 0, "tab new failed: {}", stdout(&unhooked));
+    let user_tab = tab_id(&pinned_tab().expect("the opened tab is pinned"));
+    let shown = fx.run(&["tab", "switch", &user_tab]);
+    assert_eq!(code(&shown), 0, "tab switch failed: {}", stdout(&shown));
     let opened = fx.run(&["tab", "new", &format!("{base}/frame")]);
     assert_eq!(code(&opened), 0, "tab new failed: {}", stdout(&opened));
     assert_eq!(
@@ -1263,11 +1266,10 @@ fn browser_behavioral_flow() {
         .into_iter()
         .find(|t| t["viewed"] == true)
         .expect("a tab is in view");
-    assert!(
-        in_view["url"]
-            .as_str()
-            .is_some_and(|u| u.ends_with("/second")),
-        "closing the last tab brings the one before it into view: {in_view}"
+    assert_eq!(
+        tab_id(&in_view),
+        user_tab,
+        "only `tab switch` changes the tab the user is viewing: {in_view}"
     );
 
     let unpinned_effect = fx.run(&["action", "key-press", "Escape"]);
@@ -1969,8 +1971,15 @@ fn browser_behavioral_flow() {
         .and_then(|e| e["index"].as_u64())
         .expect("pop index")
         .to_string();
+    let in_view = || tabs_now().into_iter().find(|t| t["viewed"] == true);
+    let seen_before = in_view().expect("a tab is in view")["id"].take();
     let popped = fx.run(&["action", "click", &pop_index]);
     assert_eq!(code(&popped), 0, "popup click failed: {}", stdout(&popped));
+    assert_eq!(
+        in_view().expect("a tab is in view")["id"],
+        seen_before,
+        "a tab that opens from one out of view must not take the view"
+    );
     let popped_json: serde_json::Value =
         serde_json::from_str(&stdout(&popped)).expect("action json");
     assert!(
@@ -2010,11 +2019,15 @@ fn browser_behavioral_flow() {
         "tab new for monitor-follow failed: {}",
         stdout(&mtab)
     );
-    std::thread::sleep(Duration::from_millis(800));
-    assert!(
-        stdout(&fx.run(&["console", "read"])).contains("postnav-monitor-marker"),
-        "an armed console monitor must follow the pin onto a new tab: {}",
-        stdout(&fx.run(&["console", "read"]))
+    // Chrome runs the timers of a tab out of view once a second.
+    wait_for(
+        Duration::from_secs(5),
+        "an armed console monitor must follow the pin onto a new tab",
+        || {
+            stdout(&fx.run(&["console", "read"]))
+                .contains("postnav-monitor-marker")
+                .then_some(())
+        },
     );
 
     // The armed intent is AGENT-level, not per-tab: closing the pinned tab must
