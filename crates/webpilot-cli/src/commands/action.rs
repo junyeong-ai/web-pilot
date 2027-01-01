@@ -91,6 +91,8 @@ fn readable_file(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+pub(crate) const PAGE_WAS_LOADING: &str = "The page was still loading, and its controls may not answer until it has: see whether this did anything";
+
 /// What an action did, beyond having succeeded.
 pub(super) struct Effect {
     tab_id: Option<String>,
@@ -99,6 +101,7 @@ pub(super) struct Effect {
     new_tab: Option<TabInfo>,
     capture_error: Option<String>,
     asks_for_file: bool,
+    page_was_loading: bool,
     downloads: Vec<Download>,
     dialogs: Vec<Dialog>,
 }
@@ -116,6 +119,7 @@ impl Effect {
                 new_tab,
                 capture_error,
                 asks_for_file,
+                page_was_loading,
                 downloads,
                 dialogs,
             } => lift_error(
@@ -128,6 +132,7 @@ impl Effect {
                     new_tab,
                     capture_error,
                     asks_for_file,
+                    page_was_loading,
                     downloads,
                     dialogs,
                 },
@@ -164,6 +169,9 @@ impl Effect {
         if self.asks_for_file {
             put("asks_for_file", json!(true));
         }
+        if self.page_was_loading {
+            put("page_was_loading", json!(true));
+        }
         if !self.downloads.is_empty() {
             put("downloads", json!(self.downloads));
         }
@@ -191,6 +199,9 @@ impl Effect {
             lines.push(
                 "The page asked for a file and got none: upload it to the control that asks".into(),
             );
+        }
+        if self.page_was_loading {
+            lines.push(PAGE_WAS_LOADING.into());
         }
         lines.extend(self.downloads.iter().map(Download::to_line));
         lines.extend(self.dialogs.iter().map(Dialog::to_line));

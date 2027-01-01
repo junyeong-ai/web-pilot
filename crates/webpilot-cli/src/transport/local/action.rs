@@ -197,6 +197,7 @@ impl LocalTransport {
         action: Action,
         capture: bool,
         snapshot_id: Option<&str>,
+        page_was_loading: bool,
     ) -> Result<ResponseData> {
         // Subscribed before anything runs, for every action kind: a reload whose
         // page exports on load, or a drag that a handler turns into a file, is
@@ -207,8 +208,7 @@ impl LocalTransport {
             // A drag between two elements may cross frames, so it enters neither's.
             let mut elements = action.elements();
             let only = elements.next().filter(|_| elements.next().is_none());
-            self.begin_action(only, snapshot_id, action.acts_on_control())
-                .await?;
+            self.begin_action(only, snapshot_id).await?;
         }
         match &action {
             Action::Navigate { url } => {
@@ -350,7 +350,8 @@ impl LocalTransport {
                 return Ok(self.settled_action_result(capture, None, downloads).await);
             }
             Action::Upload { paths, to } => {
-                self.do_upload(*to, paths, snapshot_id).await?;
+                self.do_upload(*to, paths, snapshot_id, page_was_loading)
+                    .await?;
                 let downloads = self.downloads_from(&mut download_events, false).await;
                 return Ok(self.settled_action_result(capture, None, downloads).await);
             }
@@ -581,6 +582,7 @@ impl LocalTransport {
             new_tab,
             capture_error,
             asks_for_file,
+            page_was_loading: false,
             downloads,
             dialogs: self.take_dialogs().await,
         })
@@ -627,6 +629,7 @@ impl LocalTransport {
             new_tab: None,
             capture_error,
             asks_for_file: false,
+            page_was_loading: false,
             downloads,
             dialogs: self.take_dialogs().await,
         }
@@ -773,6 +776,7 @@ impl LocalTransport {
         to: Option<u32>,
         paths: &[std::path::PathBuf],
         snapshot_id: Option<&str>,
+        page_was_loading: bool,
     ) -> Result<()> {
         // File inputs cannot be filled by page JS, so CDP must set the files by
         // node — and the node has to be the EXACT element the index addressed.
@@ -789,7 +793,10 @@ impl LocalTransport {
         let outcome = async {
             let target = Self::parse_bridge_response(self.invoke_bridge(&request).await?)?;
             match to.filter(|_| target["input"] == false) {
-                Some(control) => self.upload_through(control, paths, snapshot_id).await,
+                Some(control) => {
+                    self.upload_through(control, paths, snapshot_id, page_was_loading)
+                        .await
+                }
                 None => {
                     self.set_upload_target_files(to.unwrap_or_default(), paths)
                         .await
@@ -811,6 +818,7 @@ impl LocalTransport {
         control: u32,
         paths: &[std::path::PathBuf],
         snapshot_id: Option<&str>,
+        page_was_loading: bool,
     ) -> Result<()> {
         let host = self.bridge_context_id().await?.host;
         let session = self.require_host_session(&host).await?;
@@ -831,7 +839,11 @@ impl LocalTransport {
             detail: format!("[{control}] was clicked, {what}"),
         };
         let dialog = opened.ok().flatten().ok_or_else(|| {
-            refused("and the page asked for no file: capture it to see what the click did")
+            refused(if page_was_loading {
+                "and the page, which was still loading, asked for no file: capture it, and try again if nothing changed"
+            } else {
+                "and the page asked for no file: capture it to see what the click did"
+            })
         })?;
         let Some(input) = dialog.pointer("/params/backendNodeId") else {
             return Err(refused(

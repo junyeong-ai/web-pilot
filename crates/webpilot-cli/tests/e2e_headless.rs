@@ -4327,6 +4327,12 @@ fn headless_behavioral_flow() {
     common::assert_pointer_contract(|args| fx.run(args), &base);
     common::assert_point_contract(|args| fx.run(args), &base);
     common::assert_app_contract(|args| fx.run(args), &base);
+    // What is done to a page that is still loading after the longest wait says so.
+    fx.run(&["action", "navigate", &format!("{base}/signin")]);
+    let early = ["find", "--text", "Sign in", "--click"];
+    let early = fx.run_env(&early, &[("WEBPILOT_SETTLE_MS", "100")]);
+    let early: serde_json::Value = serde_json::from_str(&stdout(&early)).expect("find json");
+    assert_eq!(early["page_was_loading"], true, "{early}");
     common::assert_console_contract(|args| fx.run(args), &base);
 
     // A control that takes a press is listed whether or not it is painted, and two

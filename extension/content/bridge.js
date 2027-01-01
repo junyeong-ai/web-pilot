@@ -2188,7 +2188,7 @@
       case "textStill":
         return textStill();
       case "ready":
-        return ready(msg).then(() => ({ success: true }));
+        return ready(msg).then(() => ({ success: true, loading: document.readyState !== "complete" }));
       case "framePosition":
         return { position: framePosition(window.parent, window), loading: document.readyState === "loading" };
       case "pressedFrame":

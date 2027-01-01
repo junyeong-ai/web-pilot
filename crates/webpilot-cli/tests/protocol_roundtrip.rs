@@ -520,6 +520,7 @@ fn response_action_carries_typed_error() {
             new_tab: None,
             capture_error: None,
             asks_for_file: false,
+            page_was_loading: false,
             downloads: Vec::new(),
             dialogs: Vec::new(),
         },

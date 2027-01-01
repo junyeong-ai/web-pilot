@@ -502,6 +502,10 @@ pub enum ResponseData {
         /// choose in it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         asks_for_file: bool,
+        /// The action was done to a control of a page that was still loading after the
+        /// longest wait for it: the script that answers may not have run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        page_was_loading: bool,
         /// Files Chrome wrote to disk while this command ran. A navigation that
         /// resolves to an attachment leaves the page where it was, so without
         /// this the agent sees an unchanged snapshot and reads the command as a
