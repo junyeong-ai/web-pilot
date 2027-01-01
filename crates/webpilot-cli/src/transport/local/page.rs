@@ -244,24 +244,26 @@ impl LocalTransport {
         })
     }
 
-    /// Tell the page that an action begins, once it is `ready` to answer if the action
-    /// needs that, and act in the frame that holds element `index` of the snapshot until
-    /// [`Self::load_frame_scope`] returns to the one the agent chose.
+    /// Wait until the controls of the page answer (`ready` in the bridge). Returns
+    /// whether it was still loading after the longest wait.
+    pub(super) async fn await_ready(&self) -> bool {
+        let timeouts = webpilot::settings::timeouts();
+        let limit_ms = timeouts.settle.as_millis() as u64;
+        let request = json!({ "type": "ready", "limit_ms": limit_ms });
+        // A page that goes away meanwhile leaves the action to find that out.
+        self.invoke_bridge_with_timeout(&request, timeouts.settle + timeouts.cdp_send)
+            .await
+            .is_ok_and(|answer| answer["loading"] == true)
+    }
+
+    /// Tell the page that an action begins, and act in the frame that holds element
+    /// `index` of the snapshot until [`Self::load_frame_scope`] returns to the one the
+    /// agent chose.
     pub(super) async fn begin_action(
         &self,
         index: Option<u32>,
         snapshot_id: Option<&str>,
-        ready: bool,
     ) -> Result<()> {
-        let timeouts = webpilot::settings::timeouts();
-        if ready {
-            let limit_ms = timeouts.settle.as_millis() as u64;
-            let request = json!({ "type": "ready", "limit_ms": limit_ms });
-            // A page that goes away meanwhile leaves the action to find that out.
-            let _ = self
-                .invoke_bridge_with_timeout(&request, timeouts.settle + timeouts.cdp_send)
-                .await;
-        }
         match index {
             Some(index) => {
                 let frame = self.frame_holding(index, snapshot_id).await?;

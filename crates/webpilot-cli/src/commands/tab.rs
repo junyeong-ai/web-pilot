@@ -117,6 +117,7 @@ async fn new_tab<T: Transport>(
             url_changed: _,
             capture_error: _,
             asks_for_file: _,
+            page_was_loading: _,
             dialogs: _,
         } => {
             lift_error(success, error, ())?;

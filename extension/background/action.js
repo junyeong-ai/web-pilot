@@ -10,7 +10,7 @@ import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl
 import { whileDrawing } from "./rendering.js";
 import { requestFollower } from "./settle.js";
 import { framePlacement, nodeAt, resolveFrameWorld } from "./query.js";
-import { beginAction, frameHolding, pressedFrame, readPage } from "./page.js";
+import { awaitReady, beginAction, frameHolding, pressedFrame, readPage } from "./page.js";
 import { rearmNetworkMonitor, takeDialogs } from "./state.js";
 
 // ── Action ─────────────────────────────────────────────────────────────────
@@ -56,12 +56,13 @@ async function runAction(command, tab, requests) {
     await installDialogHandler(tab.id, await tabFrames(tab.id), command.accept_dialogs || acceptDialogs());
   }
 
+  let pageWasLoading = false;
   if (!["navigate", "back", "forward", "reload"].includes(action.kind)) {
     try {
       // A drag between two elements may cross frames, so it enters neither's.
       const elements = [action.index, action.source, action.target, action.over, action.to].filter(Number.isInteger);
-      const ready = elements.length > 0 || action.kind === "upload";
-      await beginAction(tab.id, elements.length === 1 ? elements[0] : null, command.snapshot_id, ready);
+      if (elements.length > 0 || action.kind === "upload") pageWasLoading = await awaitReady(tab.id);
+      await beginAction(tab.id, elements.length === 1 ? elements[0] : null, command.snapshot_id);
     } catch (e) {
       return { type: "Action", success: false, error: exceptionErr(e), tab_id: String(tab.id) };
     }
@@ -181,7 +182,7 @@ async function runAction(command, tab, requests) {
     }
 
     case "upload":
-      result = await handleUpload(tab.id, action, command.snapshot_id);
+      result = await handleUpload(tab.id, action, command.snapshot_id, pageWasLoading);
       break;
 
     case "drag":
@@ -207,6 +208,7 @@ async function runAction(command, tab, requests) {
   }
 
   if (ranIn != null) result.tab_id = String(ranIn);
+  if (pageWasLoading) result.page_was_loading = true;
 
   // Auto-capture DOM after success if requested — exactly like the headless
   // transport: the snapshot describes the tab the agent will act on next (a
@@ -702,7 +704,7 @@ async function typeIntoFocus(tabId, frameId, text) {
 }
 
 // Give files to a file input, or to the page when another control asks for them.
-async function handleUpload(tabId, { paths, to }, snapshot_id) {
+async function handleUpload(tabId, { paths, to }, snapshot_id, pageWasLoading) {
   try {
     await ensureBridge(tabId, activeFrameId);
     // Stash the EXACT snapshot element in the content script (object identity;
@@ -715,7 +717,7 @@ async function handleUpload(tabId, { paths, to }, snapshot_id) {
     try {
       const target = await askContent(tabId, { type: "prepareUpload", index: to, snapshot_id, files: paths.length }, activeFrameId);
       if (target.input) await fillFileInput(tabId, paths, to);
-      else await uploadThrough(tabId, to, paths, snapshot_id);
+      else await uploadThrough(tabId, to, paths, snapshot_id, pageWasLoading);
     } finally {
       // Release the stored reference no matter how the attempt ended — even a
       // failed prepare — so a failed upload never pins a detached node.
@@ -752,7 +754,7 @@ async function fillFileInput(tabId, files, index = 0) {
 }
 
 // Click `control`, and answer the file dialog the page opens for it with `files`.
-async function uploadThrough(tabId, control, files, snapshot_id) {
+async function uploadThrough(tabId, control, files, snapshot_id, pageWasLoading) {
   const refused = (what) => thrown(err("InvalidArgument", `[${control}] was clicked, ${what}`));
   await withCdp(tabId, async (tid) => {
     let onDialog;
@@ -765,7 +767,11 @@ async function uploadThrough(tabId, control, files, snapshot_id) {
     try {
       await clickElement(tabId, { target: control }, snapshot_id, { cancel: false });
       const dialog = await Promise.race([opened, sleep(ACTIVATION_MS)]);
-      if (!dialog) throw refused("and the page asked for no file: capture it to see what the click did");
+      if (!dialog) {
+        throw refused(pageWasLoading
+          ? "and the page, which was still loading, asked for no file: capture it, and try again if nothing changed"
+          : "and the page asked for no file: capture it to see what the click did");
+      }
       const { backendNodeId, mode, sessionId } = dialog;
       if (backendNodeId == null) throw refused("and the page asked through showOpenFilePicker, which only a person can answer");
       if (files.length > 1 && mode === "selectSingle") throw refused("and the page takes one file");

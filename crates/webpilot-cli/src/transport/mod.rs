@@ -74,6 +74,7 @@ pub async fn navigate_to<T: Transport>(
             new_tab: _,
             capture_error: _,
             asks_for_file: _,
+            page_was_loading: _,
             dialogs: _,
         } => lift_error(success, error, downloads),
         ResponseData::Error { error } => Err(error.into()),

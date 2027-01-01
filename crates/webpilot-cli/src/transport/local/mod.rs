@@ -1663,11 +1663,18 @@ impl Transport for LocalTransport {
             } => {
                 let restore = self.answer_dialogs_for(accept_dialogs).await;
                 let ran_in = (self.tab != Some(TabRef::New)).then(|| self.target_id.clone());
+                let loading = action.acts_on_control() && self.await_ready().await;
                 let mut result = self
-                    .do_action(action, capture, snapshot_id.as_deref())
+                    .do_action(action, capture, snapshot_id.as_deref(), loading)
                     .await;
-                if let Ok(ResponseData::Action { tab_id, .. }) = &mut result {
+                if let Ok(ResponseData::Action {
+                    tab_id,
+                    page_was_loading,
+                    ..
+                }) = &mut result
+                {
                     *tab_id = Some(ran_in.unwrap_or_else(|| self.target_id.clone()));
+                    *page_was_loading = loading;
                 }
                 self.restore_dialog_answer(restore).await;
                 result
@@ -2279,6 +2286,7 @@ pub(super) fn action_success(dom: Option<DomSnapshot>) -> ResponseData {
         new_tab: None,
         capture_error: None,
         asks_for_file: false,
+        page_was_loading: false,
         downloads: Vec::new(),
         dialogs: Vec::new(),
     }

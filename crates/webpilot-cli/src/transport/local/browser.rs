@@ -321,6 +321,7 @@ impl LocalTransport {
             new_tab: Some(self.bound_tab().await),
             capture_error: None,
             asks_for_file: false,
+            page_was_loading: false,
             downloads,
             dialogs: Vec::new(),
         })
