@@ -143,13 +143,13 @@ impl LocalTransport {
             return Ok(action_success(None));
         }
         self.await_live_bridge_context().await;
-        // Armed monitors follow the agent's working tab, and follow it EARLY:
+        // An armed monitor follows the agent's working tab, and follows it EARLY:
         // `tab new` opens its tab blank and loads into it afterwards, so
-        // registering here — before that load — is what puts the hooks in the new
+        // registering here — before that load — is what puts the hook in the new
         // document ahead of its own scripts. (A popup the PAGE opened is already
         // loading when its target appears, so no session can precede it; the
         // adopted document's own startup output is out of reach.)
-        self.ensure_monitor_hooks().await;
+        self.ensure_network_hook().await;
         Ok(action_success(None))
     }
 
@@ -358,7 +358,7 @@ impl LocalTransport {
         if prev != orphan {
             // Restoring the agent's previous tab is a plain `tab switch` back, so
             // the rollback lands the agent exactly where a `tab switch` would,
-            // monitors included, even if `prev` was navigated out-of-band meanwhile.
+            // monitor included, even if `prev` was navigated out-of-band meanwhile.
             let _ = self.do_tab_switch(prev).await;
         }
     }

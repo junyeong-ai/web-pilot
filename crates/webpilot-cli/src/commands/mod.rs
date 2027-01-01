@@ -60,7 +60,7 @@ pub enum Command {
     Find(find::FindArgs),
     /// Monitor network requests (fetch/XHR)
     Network(network::NetworkArgs),
-    /// Capture JS console output
+    /// Read what the page's console holds
     Console(console::ConsoleArgs),
     /// Export/import session state (cookies, localStorage, sessionStorage)
     Session(session::SessionArgs),

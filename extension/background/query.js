@@ -4,7 +4,7 @@
 import { err, exceptionErr, heldFrameErr, lineSafeClip, noPageErr, otherErr, thrown, timeoutErr } from "./errors.js";
 import { PROBE_MS, activeFrameId, activeTabId, cdpSendMs, observedDocument, pageLimitMs, resolveActiveTab, resolveTabForRead, sleep } from "./session.js";
 import { probeReadyState } from "./navigation.js";
-import { cdpSend, cdpSendEffect, cdpEnableRuntime, cdpReemitContexts, isStaleContext, withCdp } from "./cdp.js";
+import { cdpSend, cdpSendEffect, cdpReemitContexts, isStaleContext, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, sendToContent, sendToContentOnce } from "./content.js";
 import { inject } from "./inject.js";
 import { readText, textHolds } from "./page.js";
@@ -83,7 +83,7 @@ async function resolveFrameWorld(tid, tabId, frameId, world) {
       // announces its contexts. It is not waited for: it may be held.
       for (const sessionId of attached.splice(0)) {
         cdpSend(tid, "Target.setAutoAttach", AUTO_ATTACH, sessionId).catch(() => {});
-        cdpEnableRuntime(tid, sessionId).catch(() => {});
+        cdpSend(tid, "Runtime.enable", {}, sessionId).catch(() => {});
       }
       const matches = [];
       for (const { context: c, sessionId } of contexts) {
@@ -249,7 +249,7 @@ async function handleEval(command) {
 
   try {
     const r = await whileDrawing(tab.id, () => withCdp(tab.id, async (tid) => {
-      await cdpEnableRuntime(tid);
+      await cdpSend(tid, "Runtime.enable");
       // Main world: no switched frame — evaluate against the default context.
       if (activeFrameId === 0) {
         return cdpEval(tid, command.code, undefined);

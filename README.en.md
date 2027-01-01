@@ -124,12 +124,11 @@ When a link leads to a file, the page stays where it is and the result gains a `
 </details>
 
 <details>
-<summary><b>Limits of console and network recording</b></summary>
+<summary><b>Console and network logs</b></summary>
 
-- Only activity after `start` is recorded. To see a page load, run `start` and then `action reload` in headless mode.
-- The console log holds `console.*` calls, uncaught exceptions and rejections; the network log holds `fetch` and XHR. Images and scripts that fail to load are not recorded.
-- In JSON, `covers_load: false` means the load was not recorded, and `truncated: true` means older entries were dropped.
-- The log lives inside the page, so the page can change it. Do not treat it as proof.
+- `console read` shows the last 100 messages since the page loaded. Chrome keeps them, so there is nothing to turn on first, and uncaught exceptions and files that did not load are among them.
+- `network` records `fetch` and XHR, and only after `start`. To see a page load, run `start` and then `action reload` in headless mode.
+- In the JSON of `network`, `covers_load: false` means the load was not recorded. The log lives inside the page, so the page can change it. Do not treat it as proof.
 
 </details>
 

@@ -6,7 +6,7 @@ import { activeDocument, ensureRestored, enterTab, leaveTab, recordObservedDocum
 import { handleAction } from "./action.js";
 import { handleCapture } from "./capture.js";
 import { handleDomGet, handleDomSet, handleEval, handleFetch, handleWait, handleWaitCancel } from "./query.js";
-import { handleConsoleClear, handleConsoleRead, handleConsoleStart, handleCookieDelete, handleCookieList, handleCookieSet, handleNetworkClear, handleNetworkRead, handleNetworkStart, handleSessionExport, handleSessionImport } from "./state.js";
+import { handleConsoleClear, handleConsoleRead, handleCookieDelete, handleCookieList, handleCookieSet, handleNetworkClear, handleNetworkRead, handleNetworkStart, handleSessionExport, handleSessionImport } from "./state.js";
 import { handleFrameList, handleFrameSwitch, handleStatus, handleTabClose, handleTabList, handleTabNew, handleTabSwitch } from "./browser.js";
 
 // ── Command dispatch ───────────────────────────────────────────────────────
@@ -136,10 +136,6 @@ async function runCommand(command) {
 
       case "CookieDelete":
         result = await handleCookieDelete(command);
-        break;
-
-      case "ConsoleStart":
-        result = await handleConsoleStart();
         break;
 
       case "ConsoleRead":

@@ -537,7 +537,7 @@
   // duplicate them. The list is capped so a giant `<select>` (countries,
   // timezones) costs bounded tokens, with `truncated` flagging the cut so the
   // agent never reads the shown slice as the whole list (the same honesty as
-  // `shadow_truncated` and the console/network caps).
+  // `shadow_truncated` and the network monitor's cap).
   const OPTION_CAP = 50;
   function extractOptions(el, tag) {
     if (tag !== "select") return undefined;

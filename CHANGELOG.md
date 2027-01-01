@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `console read` shows what Chrome recorded since the page loaded, files that did not
+  load included, with the line each message comes from and the content of an object.
+
+### Removed
+
+- `console start`, its MCP action and `covers_load` in `console read --json`. There is
+  nothing to start, and reading the console needs no `eval` permission.
+
 ## [0.18.0] - 2027-01-01
 
 ### Added

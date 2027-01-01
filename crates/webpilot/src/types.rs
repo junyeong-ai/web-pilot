@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 // ── Console ──────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ConsoleLevel {
     Log,
@@ -20,44 +20,32 @@ pub enum ConsoleLevel {
 serde_plain::derive_display_from_serialize!(ConsoleLevel);
 serde_plain::derive_fromstr_from_deserialize!(ConsoleLevel);
 
-/// What produced an entry. `Level` is the console API's own taxonomy, so an
-/// uncaught error — which the console shows but no `console.*` call made — needs
-/// its own discriminator rather than being flattened into `error` and told apart
-/// by reading the message. The browser reports each of these to its console and
-/// so does the monitor; `console` is the only one an agent can attribute to a
-/// deliberate `console.*` call.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// Where a message in the console comes from. The level alone would not tell a page that
+/// logged an error from one that broke.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ConsoleSource {
+    /// The page called `console`.
     Console,
     /// An exception that reached the top of the stack.
     Exception,
     /// A promise rejection nothing handled.
     Rejection,
+    /// Chrome itself, such as on a file that did not load.
+    Browser,
 }
 
 serde_plain::derive_display_from_serialize!(ConsoleSource);
-serde_plain::derive_fromstr_from_deserialize!(ConsoleSource);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ConsoleEntry {
     pub source: ConsoleSource,
     pub level: ConsoleLevel,
     pub message: String,
+    /// The line of the script it comes from, or the address it is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     pub timestamp: u64,
-}
-
-impl ConsoleEntry {
-    /// The row's label: the source when it names something more specific than a
-    /// `console.*` call, otherwise the level. An uncaught error and a
-    /// `console.error` are both `error`-level, and only this tells them apart in
-    /// the text an agent reads.
-    pub fn label(&self) -> String {
-        match self.source {
-            ConsoleSource::Console => self.level.to_string(),
-            other => other.to_string(),
-        }
-    }
 }
 
 // ── Cookies ──────────────────────────────────────────────────────────────────
@@ -135,9 +123,9 @@ serde_plain::derive_fromstr_from_deserialize!(PolicyVerdict);
 /// every surface that produces the effect is gated by one key. Superset of
 /// [`ActionKind`] plus:
 /// - `eval` — run code in the page's MAIN world. Covers caller-supplied script
-///   (`eval`, the `frame switch` predicate) *and* the fixed monitoring hooks
-///   `console start` / `network start` install, since both execute
-///   agent-initiated JS in the page exactly as `eval=deny` means to forbid.
+///   (`eval`, the `frame switch` predicate) *and* the hook `network start`
+///   installs, since both execute agent-initiated JS in the page exactly as
+///   `eval=deny` means to forbid.
 /// - `fetch` — issue a credentialed page-context request.
 /// - `navigate` — load a URL into a browsing context: the `navigate` action,
 ///   `capture --url`, and `tab new URL` all sit behind this one key.
@@ -149,8 +137,8 @@ serde_plain::derive_fromstr_from_deserialize!(PolicyVerdict);
 /// - `session_export` / `session_import` — credential egress / ingress.
 ///
 /// Read-only observation of non-secret page state (capture without a URL, find,
-/// `dom get`) and bookkeeping on WebPilot's own capture buffers (console /
-/// network read & clear) are intentionally ungated. Shares the snake_case wire
+/// `dom get`) and what the console and the network monitor recorded are
+/// intentionally ungated. Shares the snake_case wire
 /// string space of `ActionKind`, so every key is looked up identically in both
 /// transport modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

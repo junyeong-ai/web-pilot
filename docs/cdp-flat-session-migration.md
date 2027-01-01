@@ -77,15 +77,22 @@ another one, a full-page screenshot ends the emulation.
 - A process of WebPilot's own holding the connection would need its own start,
   version and crash handling. The page has Chrome's.
 
-## Console and network monitors stay in the page (decided)
+## The console is Chrome's record, the network monitor stays in the page (decided)
 
-`Network.enable` events reach only the connection that enabled them, while the
-armed-monitor contract spans processes: `network start` in one CLI invocation,
-the navigation in a second, `network read` in a third. No headless process
-lives across those boundaries to collect CDP events, so the in-page buffer
-(`window.__webpilot_network`, `window.__webpilot_console`) is the persistence.
-The cost is accepted: subresource loads, service-worker fetches and WebSockets
-are not recorded. Revisit only if a persistent per-context collector exists.
+Chrome keeps the last 1000 console calls and the last 1000 log entries of a
+document, with nobody attached, and tells them to every session that enables
+`Runtime` and `Log` (measured on Chrome 159.0.8154.112: 10 MB at most, in
+80 ms). `console read` is that replay. It comes with every `Runtime.enable`,
+which each command needs, so `CdpClient` keeps such reports apart from the
+events a command waits for.
+
+It keeps no requests. `Network.enable` events reach only the connection that
+enabled them, while the armed-monitor contract spans processes: `network start`
+in one CLI invocation, the navigation in a second, `network read` in a third. No
+headless process lives across those boundaries to collect CDP events, so the
+in-page buffer (`window.__webpilot_network`) is the persistence. The cost is
+accepted: subresource loads, service-worker fetches and WebSockets are not
+recorded. Revisit only if a persistent per-context collector exists.
 
 ## WebDriver BiDi (rejected)
 

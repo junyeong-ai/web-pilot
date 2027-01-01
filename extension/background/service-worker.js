@@ -10,7 +10,7 @@ console.log("[WebPilot] Service Worker loaded");
 import { injectBridgeOnly, installDialogHandler } from "./content.js";
 import { connectToHost, isHostConnected } from "./host.js";
 import { ensureRestored, forgetTab, isAgentTab } from "./session.js";
-import { rearmMonitors } from "./state.js";
+import { rearmNetworkMonitor } from "./state.js";
 
 // Every chrome.* event listener is registered HERE, synchronously, at the top
 // of the module graph — MV3 requires listener registration to complete during
@@ -85,10 +85,10 @@ chrome.webNavigation.onCompleted.addListener(async (details) => {
   // forward / reload / click-nav / `capture --url`) re-arm at settle, earlier
   // than this `load`-time event, so a fetch the new page fires before `load`
   // is still caught. Scoped to the agents' tabs: the armed intent is agent-level,
-  // and a monitor must never inject MAIN-world hooks into an unrelated tab the
+  // and a monitor must never inject a MAIN-world hook into an unrelated tab the
   // user is browsing.
   if (isAgentTab(tabId)) {
-    await rearmMonitors(tabId);
+    await rearmNetworkMonitor(tabId);
   }
 });
 

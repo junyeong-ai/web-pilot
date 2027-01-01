@@ -316,15 +316,8 @@ fn browser_behavioral_flow() {
         stdout(&fx.run(&["wait", "--timeout", "3", "text", "SHADOWONLYPROSE"]))
     );
 
-    // Browser parity: `console read` / `network read` before the corresponding
-    // `start` is a typed not-active error (exit 7), not an empty success — runs
-    // before any `console start`/`network start` below.
-    assert_eq!(
-        code(&fx.run(&["console", "read"])),
-        7,
-        "browser console read before start must be a typed not-active error (exit 7): {}",
-        stdout(&fx.run(&["console", "read"]))
-    );
+    // Browser parity: `network read` before `network start` is a typed not-active
+    // error (exit 7), not an empty success.
     assert_eq!(
         code(&fx.run(&["network", "read"])),
         7,
@@ -699,141 +692,6 @@ fn browser_behavioral_flow() {
     let clear = fx.run(&["policy", "clear"]);
     assert_eq!(code(&clear), 0);
 
-    // 4b. State-keeping commands (the state.js module): a console monitor
-    //     records entries the agent produces, and a cookie set is readable
-    //     back — covering the monitor-injection and cookie paths end to end.
-    let started = fx.run(&["console", "start"]);
-    assert_eq!(
-        code(&started),
-        0,
-        "console start failed: {}",
-        stdout(&started)
-    );
-    let logged = fx.run(&["eval", "console.log('e2e-browser-console-marker')"]);
-    assert_eq!(code(&logged), 0);
-    let logs = fx.run(&["console", "read"]);
-    assert!(
-        stdout(&logs).contains("e2e-browser-console-marker"),
-        "console monitor must record entries: {}",
-        stdout(&logs)
-    );
-    // Browser mode injects the recorder at navigation settle — it drives the
-    // user's own Chrome, where a document-start MAIN-world injection is either a
-    // registered content script reaching every tab they browse or a debugger
-    // attach that leaves Chrome's banner up for the session. So it cannot cover a
-    // document's load window, and every read must SAY that rather than letting an
-    // empty buffer read as a quiet page. This is the mode difference stated as a
-    // value, so it cannot drift into silence.
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&stdout(&logs)).expect("console read json")["covers_load"],
-        serde_json::Value::Bool(false),
-        "browser mode injects at settle, so a read must not claim it covered the load: {}",
-        stdout(&logs)
-    );
-
-    // 4b-error. The exception and rejection sources reach the agent through
-    //           browser mode's OWN read projection, which drops any entry whose
-    //           `source` is not one it knows — a value missing from that list
-    //           would make every such entry vanish silently, and the
-    //           `console.log` marker above would not notice. Scheduled rather
-    //           than thrown inline: an `eval` exception is returned to the
-    //           caller, never dispatched as the page's own uncaught error.
-    let _ = fx.run(&["console", "clear"]);
-    let scheduled = fx.run(&[
-        "eval",
-        "setTimeout(function () { null.browserExceptionMarker; }, 0); \
-         setTimeout(function () { Promise.reject(new Error('browser-rejection-marker')); }, 0); \
-         'scheduled'",
-    ]);
-    assert_eq!(
-        code(&scheduled),
-        0,
-        "scheduling the page error failed: {}",
-        stdout(&scheduled)
-    );
-    let reported = wait_for(
-        Duration::from_secs(10),
-        "the page's uncaught error and rejection to reach the console buffer",
-        || {
-            let read = fx.run(&["console", "read"]);
-            let parsed: serde_json::Value = serde_json::from_str(&stdout(&read)).ok()?;
-            let entries = parsed["entries"].as_array()?;
-            let carries = |source: &str| entries.iter().any(|e| e["source"] == source);
-            (carries("exception") && carries("rejection")).then(|| stdout(&read))
-        },
-    );
-    assert!(
-        reported.contains("browserExceptionMarker"),
-        "the exception must carry the browser's own text: {reported}"
-    );
-    assert!(
-        reported.contains("browser-rejection-marker"),
-        "the rejection must carry its reason: {reported}"
-    );
-
-    // 4b-shape. A buffer whose entries this build cannot read must not leave
-    //           through browser mode's own projection as the empty list either —
-    //           that is the shape a quiet page gives, and the projection drops
-    //           unreadable entries one at a time on its way to the CLI. Headless
-    //           mirror in e2e_headless.
-    let _ = fx.run(&["console", "clear"]);
-    let _ = fx.run(&["eval", "window.__webpilot_console_shape = 0; 'aged'"]);
-    let stale = fx.run(&["console", "read"]);
-    assert_eq!(
-        code(&stale),
-        7,
-        "a document whose recorder writes another shape must be a typed error in \
-         browser mode too, not an empty success: {}",
-        stdout(&stale)
-    );
-    assert!(
-        stdout(&stale).contains("not written by this build's recorder"),
-        "the error must name the cause: {}",
-        stdout(&stale)
-    );
-    let _ = fx.run(&["action", "reload"]);
-    let _ = fx.run(&["console", "clear"]);
-
-    // 4b-clip. A runaway log is clipped (headless parity): a 10000-char arg comes
-    //          back capped with a marker, never stored/shipped whole.
-    let _ = fx.run(&["console", "clear"]);
-    let _ = fx.run(&["eval", "console.log('Z'.repeat(10000)); 'x'"]);
-    let clip_read = fx.run(&["console", "read"]);
-    let cr: serde_json::Value =
-        serde_json::from_str(&stdout(&clip_read)).expect("browser clip read json");
-    let clipped = cr["entries"]
-        .as_array()
-        .and_then(|a| {
-            a.iter()
-                .find(|e| e["message"].as_str().is_some_and(|m| m.starts_with('Z')))
-        })
-        .and_then(|e| e["message"].as_str())
-        .expect("clipped entry");
-    assert!(
-        clipped.chars().count() < 5000 && clipped.contains("chars]"),
-        "a 10000-char log must be clipped with a marker in browser mode too: len={}",
-        clipped.chars().count()
-    );
-
-    // 4b-safe. A throwing Array.prototype.push must not break the page's own
-    //          console.log (headless parity): the hook wraps recording in
-    //          try/catch and calls the original unconditionally.
-    let safe = fx.run(&[
-        "eval",
-        "const op = Array.prototype.push; Array.prototype.push = function(){ throw new Error('x'); }; \
-         let ok = false; try { console.log('safe-probe'); ok = true; } catch (e) {} \
-         Array.prototype.push = op; ok",
-    ]);
-    let sj: serde_json::Value =
-        serde_json::from_str(&stdout(&safe)).expect("browser safe eval json");
-    assert_eq!(
-        sj["result"].as_str(),
-        Some("true"),
-        "a throwing push must not break the page's console.log in browser mode: {}",
-        stdout(&safe)
-    );
-    let _ = fx.run(&["console", "clear"]);
-
     // 4b-net. A tampered/malformed entry in the page-reachable MAIN-world network
     //         buffer must NOT break `network read`: the optional `status`/`error`
     //         are type-checked and a bad entry is DROPPED (matching headless's
@@ -846,6 +704,20 @@ fn browser_behavioral_flow() {
         0,
         "network start failed: {}",
         stdout(&nstart)
+    );
+    // Browser mode injects the recorder at navigation settle — it drives the
+    // user's own Chrome, where a document-start MAIN-world injection is either a
+    // registered content script reaching every tab they browse or a debugger
+    // attach that leaves Chrome's banner up for the session. So it cannot cover a
+    // document's load window, and every read must SAY that rather than letting an
+    // empty buffer read as a quiet page. This is the mode difference stated as a
+    // value, so it cannot drift into silence.
+    let quiet = fx.run(&["network", "read"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout(&quiet)).expect("network read json")["covers_load"],
+        serde_json::Value::Bool(false),
+        "browser mode injects at settle, so a read must not claim it covered the load: {}",
+        stdout(&quiet)
     );
     let _ = fx.run(&[
         "eval",
@@ -866,8 +738,7 @@ fn browser_behavioral_flow() {
         stdout(&nread)
     );
 
-    // …and a recorder from another build is named rather than emptied, the same
-    // way the console read names it — one mechanism, both buffers, both modes.
+    // …and a recorder from another build is named rather than emptied, in both modes.
     let _ = fx.run(&["eval", "window.__webpilot_network_shape = 0; 'aged'"]);
     let stale_net = fx.run(&["network", "read"]);
     assert_eq!(
@@ -886,56 +757,30 @@ fn browser_behavioral_flow() {
     let _ = fx.run(&["network", "clear"]);
 
     // 4c. The eval gate covers monitor RE-injection in browser mode too: a deny
-    //     landing after `console start` must stop the service worker re-arming the
-    //     MAIN-world hooks on the next document (the host attaches the verdict;
-    //     `rearmMonitors` honours it), matching headless `ensure_monitor_hooks`.
-    //     Confirm a log IS captured while allowed first, so the deny case can't
-    //     pass on a timing miss. `navigate` awaits `rearmMonitors`, so once it
-    //     returns the armed hook is in place; drive the log via `eval` (not a
-    //     page startup timer) so the check can't race the re-arm — browser mode
-    //     injects at settle, so a log a page fires during its own startup is not
-    //     captured here (extension.md), and timing it against a fixed sleep is
-    //     flaky. Headless mirror in e2e_headless.
-    let _ = fx.run(&["console", "clear"]);
+    //     landing after `network start` must stop the service worker re-arming the
+    //     MAIN-world hook on the next document (the host attaches the verdict;
+    //     `rearmNetworkMonitor` honours it), matching headless `ensure_network_hook`.
+    //     Confirm a request IS captured while allowed first, so the deny case can't
+    //     pass on a timing miss. `navigate` awaits the re-arm, so once it returns the
+    //     hook is in place; drive the request via `eval` (not a page startup timer)
+    //     so the check can't race it. Headless mirror in e2e_headless.
     assert_eq!(code(&fx.run(&["action", "navigate", &base])), 0);
-    let _ = fx.run(&["eval", "console.log('postnav-monitor-marker')"]);
+    let _ = fx.run(&["eval", "fetch('/postnav').then(() => 1)"]);
     assert!(
-        stdout(&fx.run(&["console", "read"])).contains("postnav-monitor-marker"),
-        "an armed monitor must capture a log on the document navigated to"
-    );
-    let _ = fx.run(&["console", "clear"]);
-    // Arm the network monitor too, so the suppressed-read signal below is
-    // pinned for BOTH monitors (headless parity).
-    assert_eq!(
-        code(&fx.run(&["network", "start"])),
-        0,
-        "network start (deny setup) failed"
+        stdout(&fx.run(&["network", "read"])).contains("/postnav"),
+        "an armed monitor must capture a request of the document navigated to"
     );
     let bdeny = fx.run(&["policy", "set", "--operation", "eval", "--verdict", "deny"]);
     assert_eq!(code(&bdeny), 0, "policy set eval deny: {}", stdout(&bdeny));
     let _ = fx.run(&["action", "navigate", &base]);
     assert_eq!(
-        code(&fx.run(&["action", "navigate", &format!("{base}/log")])),
+        code(&fx.run(&["action", "navigate", &format!("{base}/loadlog")])),
         0,
         "navigate is allowed (only eval was denied)"
     );
-    std::thread::sleep(std::time::Duration::from_millis(700));
     // The suppression is EXPLICIT (headless parity): the armed flag survived
     // but this document carries no hook, so the read is a typed
     // InvalidArgument naming it — never an empty success.
-    let suppressed_read = fx.run(&["console", "read"]);
-    assert_eq!(
-        code(&suppressed_read),
-        7,
-        "console read on an eval-deny-suppressed monitor must be InvalidArgument (7) in browser mode too: {}",
-        stdout(&suppressed_read)
-    );
-    assert!(
-        stdout(&suppressed_read).contains("not installed"),
-        "the suppressed-monitor error must name the cause: {}",
-        stdout(&suppressed_read)
-    );
-    // The network monitor's read path carries the same explicit signal.
     let suppressed_net = fx.run(&["network", "read"]);
     assert_eq!(
         code(&suppressed_net),
@@ -1227,7 +1072,7 @@ fn browser_behavioral_flow() {
     let pinned_tab = || tabs_now().into_iter().find(|t| t["pinned"] == true);
 
     // The tab left in view loads while an `eval` deny suppresses the monitor
-    // re-arm, so a console read after borrowing it passes only if the armed
+    // re-arm, so a network read after borrowing it passes only if the armed
     // monitor follows the pin.
     let deny = fx.run(&["policy", "set", "--operation", "eval", "--verdict", "deny"]);
     assert_eq!(code(&deny), 0, "policy set eval deny: {}", stdout(&deny));
@@ -1283,11 +1128,11 @@ fn browser_behavioral_flow() {
         stdout(&borrowed_read)
     );
     assert_eq!(pin_state(), "borrowed");
-    let followed = fx.run(&["console", "read"]);
+    let followed = fx.run(&["network", "read"]);
     assert_eq!(
         code(&followed),
         0,
-        "the armed console monitor must follow the pin onto the borrowed tab: {}",
+        "the armed network monitor must follow the pin onto the borrowed tab: {}",
         stdout(&followed)
     );
     let borrowed = pinned_tab().expect("the borrowed tab is pinned");
@@ -1979,39 +1824,26 @@ fn browser_behavioral_flow() {
         stdout(&pop_status)
     );
 
-    // Armed monitors follow the working tab across a pin MOVE (here `tab new`),
+    // An armed monitor follows the working tab across a pin MOVE (here `tab new`),
     // not just a same-tab navigation — headless follows the pin the same way, so
-    // browser must too or `console read` on the new tab silently misses its logs.
-    // The /log page self-logs on load, so a read after `tab new /log` must see
-    // it. Last step in the flow, so the extra tab it leaves is harmless.
-    let cstart = fx.run(&["console", "start"]);
-    assert_eq!(
-        code(&cstart),
-        0,
-        "console start failed: {}",
-        stdout(&cstart)
-    );
-    let mtab = fx.run(&["tab", "new", &format!("{base}/log")]);
+    // browser must too or `network read` on the new tab silently misses its requests.
+    // Last step in the flow, so the extra tab it leaves is harmless.
+    let mtab = fx.run(&["tab", "new", &format!("{base}/second")]);
     assert_eq!(
         code(&mtab),
         0,
         "tab new for monitor-follow failed: {}",
         stdout(&mtab)
     );
-    // Chrome runs the timers of a tab out of view once a second.
-    wait_for(
-        Duration::from_secs(5),
-        "an armed console monitor must follow the pin onto a new tab",
-        || {
-            stdout(&fx.run(&["console", "read"]))
-                .contains("postnav-monitor-marker")
-                .then_some(())
-        },
+    let _ = fx.run(&["eval", "fetch('/newtab').then(() => 1)"]);
+    assert!(
+        stdout(&fx.run(&["network", "read"])).contains("/newtab"),
+        "an armed network monitor must follow the pin onto a new tab"
     );
 
     // The armed intent is AGENT-level, not per-tab: closing the pinned tab must
     // not disarm a monitor the agent started and never stopped. Close the
-    // pinned tab, re-pin, and the monitor must still be active — `console read`
+    // pinned tab, re-pin, and the monitor must still be active — `network read`
     // succeeds (headless persists its armed flag the same way) instead of an
     // InvalidArgument claiming monitoring was never started.
     let tabs = fx.run(&["tab"]);
@@ -2038,7 +1870,7 @@ fn browser_behavioral_flow() {
         0,
         "re-pin after closing the monitored tab failed"
     );
-    let survived = fx.run(&["console", "read"]);
+    let survived = fx.run(&["network", "read"]);
     assert_eq!(
         code(&survived),
         0,
@@ -2061,6 +1893,7 @@ fn browser_behavioral_flow() {
     common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_pointer_contract(|args| fx.run(args), &base);
     common::assert_point_contract(|args| fx.run(args), &base);
+    common::assert_console_contract(|args| fx.run(args), &base);
     common::assert_navigation_wait_contract(|args| fx.run(args), &base);
     common::assert_observation_contract(|args| fx.run(args), &base);
     drop(fx);

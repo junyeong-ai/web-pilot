@@ -10,7 +10,7 @@ import { adoptedDocumentReady, documentReady, navigateBoundTab, settledActionUrl
 import { whileDrawing } from "./rendering.js";
 import { framePlacement, nodeAt, resolveFrameWorld } from "./query.js";
 import { beginAction, frameHolding, readPage } from "./page.js";
-import { rearmMonitors, takeDialogs } from "./state.js";
+import { rearmNetworkMonitor, takeDialogs } from "./state.js";
 
 // ── Action ─────────────────────────────────────────────────────────────────
 
@@ -66,7 +66,7 @@ async function runAction(command, tab) {
   switch (action.kind) {
     case "navigate": {
       // navigateBoundTab resolves-or-creates the target, settles, resets the
-      // frame scope, and re-arms monitors — the same path `capture --url` uses.
+      // frame scope, and re-arms the monitor — the same path `capture --url` uses.
       // A typed failure (TabNotFound for a vanished pin) keeps its code; a raw
       // navigation error becomes NavigationFailed. A tab it opened is reported
       // as `new_tab`, so the agent learns its work moved to a new tab.
@@ -154,7 +154,7 @@ async function runAction(command, tab) {
       // that already happened (headless parity).
       await waitNavigationSettled(tab.id, before, watch, `history.${dir}()`).catch(() => {});
       setActiveFrameId(0);
-      await rearmMonitors(tab.id);
+      await rearmNetworkMonitor(tab.id);
       result = { type: "Action", success: true };
       break;
     }
@@ -167,7 +167,7 @@ async function runAction(command, tab) {
       await chrome.tabs.reload(tab.id);
       await waitNavigationSettled(tab.id, tab.url || "", watch, "reload").catch(() => {});
       setActiveFrameId(0);
-      await rearmMonitors(tab.id);
+      await rearmNetworkMonitor(tab.id);
       result = { type: "Action", success: true };
       break;
     }
@@ -641,9 +641,9 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
       if (await frameVanishedError(tab.id, activeFrameId)) setActiveFrameId(0);
     }
     if (frameVanished || (activeFrameId === 0 && settledUrl && settledUrl !== urlBefore)) {
-      // Re-arm console/network hooks at settle — headless re-installs them the
+      // Re-arm the network monitor at settle — headless re-installs its hook the
       // instant the navigation settles, not at the later `load` event.
-      await rearmMonitors(tab.id);
+      await rearmNetworkMonitor(tab.id);
     } else if (activeFrameId !== 0 && frameNavigates) {
       // A click inside the switched iframe that navigated THAT iframe built a new
       // document without touching the top URL — invisible to the main settle. Wait
@@ -664,10 +664,10 @@ async function dispatchActionToPage(tab, action, snapshot_id) {
         // describe the agent's newly pinned tab as a page it is not. (The caller's
         // pre-capture settle then no-ops on the already-ready tab.)
         await adoptedDocumentReady(newTab.id, PROBE_MS);
-        // Armed monitors follow the agent's working tab onto the adopted popup
-        // (headless follows the pin the same way) — after it settles so the hooks
-        // land on the real document.
-        await rearmMonitors(newTab.id);
+        // An armed monitor follows the agent's working tab onto the adopted popup
+        // (headless follows the pin the same way) — after it settles so the hook
+        // lands on the real document.
+        await rearmNetworkMonitor(newTab.id);
         const settled = (await chrome.tabs.get(newTab.id).catch(() => null)) || newTab;
         const viewed = await viewedTab();
         result.new_tab = {

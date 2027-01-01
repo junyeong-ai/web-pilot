@@ -1,18 +1,16 @@
-//! State-keeping commands: cookies, console + network monitoring,
-//! session export/import.
+//! State-keeping commands: cookies, console, network monitoring, session
+//! export/import.
 
 use anyhow::Result;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::error::TryRecvError;
 use webpilot::WebPilotError;
-use webpilot::protocol::ResponseData;
-use webpilot::types::{
-    ConsoleEntry, ConsoleLevel, ConsoleSource, CookieInfo, Dialog, DialogKind, NetworkEntry,
-    PartitionKey, SameSite,
-};
+use webpilot::protocol::{Command, ResponseData};
+use webpilot::types::{CookieInfo, Dialog, DialogKind, NetworkEntry, PartitionKey, SameSite};
 
 use crate::cdp::CdpSession;
 
-use super::{LocalTransport, Monitor, epoch_ms};
+use super::{LocalTransport, epoch_ms};
 
 /// Schema version stamped into a session export and enforced on import: a file
 /// claiming a higher version may carry fields this binary can't apply, so import
@@ -150,183 +148,123 @@ impl LocalTransport {
         })
     }
 
-    // ── Console / network monitoring ─────────────────────────────────────
+    // ── Console ──────────────────────────────────────────────────────────
 
-    pub(super) async fn do_console_start(&self) -> Result<ResponseData> {
+    /// What the page's console holds: enabling a domain makes Chrome tell a session
+    /// everything it has recorded of the document.
+    pub(super) async fn do_console_read(&self, since: Option<u64>) -> Result<ResponseData> {
+        let mut reports = self.page.subscribe_reports();
+        super::reemit_execution_contexts(&self.page).await;
+        self.page.send("Log.enable", None).await?;
+        self.page.send("Log.disable", None).await?;
+        let mut events = Vec::new();
+        loop {
+            match reports.try_recv() {
+                Ok(event) => events.push(event),
+                Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        events.retain(|event| {
+            let params = &event["params"];
+            let time = params["timestamp"].as_f64();
+            time.or_else(|| params["entry"]["timestamp"].as_f64())
+                .is_none_or(|time| time >= since.unwrap_or(0) as f64)
+        });
+        let values = events.iter_mut().flat_map(|event| {
+            let params = &mut event["params"];
+            match params.get("exceptionDetails") {
+                Some(_) => params["exceptionDetails"]
+                    .get_mut("exception")
+                    .map(std::slice::from_mut),
+                None => params["args"].as_array_mut().map(Vec::as_mut_slice),
+            }
+            .unwrap_or_default()
+        });
+        futures_util::future::join_all(values.map(|value| self.describe(value))).await;
+        Ok(ResponseData::ConsoleEvents { events })
+    }
+
+    /// Make the description of a plain object or an array its content, unless telling it
+    /// would run code of the page.
+    async fn describe(&self, value: &mut Value) {
+        let plain = match value["subtype"].as_str() {
+            None => value["type"] == "object",
+            Some(subtype) => subtype == "array",
+        };
+        let (true, Some(id)) = (plain, value["objectId"].as_str()) else {
+            return;
+        };
+        let request = json!({
+            "objectId": id,
+            "functionDeclaration": "function () { return JSON.stringify(this).slice(0, 4000) }",
+            "returnByValue": true,
+            "throwOnSideEffect": true,
+        });
+        if let Ok(answer) = self
+            .page
+            .send("Runtime.callFunctionOn", Some(request))
+            .await
+            && let Value::String(content) = &answer["result"]["value"]
+        {
+            value["description"] = content.as_str().into();
+        }
+    }
+
+    pub(super) async fn do_console_clear(&self) -> Result<ResponseData> {
+        self.page
+            .send("Runtime.discardConsoleEntries", None)
+            .await?;
+        self.page.send("Log.clear", None).await?;
+        Ok(ok_command_result())
+    }
+
+    // ── Network monitoring ───────────────────────────────────────────────
+
+    pub(super) async fn do_network_start(&self) -> Result<ResponseData> {
         // Install BEFORE arming: an install that fails must leave nothing behind,
         // or the marker would arm every later process while no hook exists — and
         // a read there passes the not-active guard and answers with the empty
         // buffer the reconcile just created, which is the "the page was quiet"
         // misreading every guard in this file exists to prevent.
-        self.register_monitor(Monitor::Console).await?;
-        self.console_monitoring
-            .store(true, std::sync::atomic::Ordering::Release);
-        super::persist_monitor_armed(Monitor::Console, self.persisted_context_key())?;
-        Ok(ok_command_result())
-    }
-
-    pub(super) async fn do_console_read(&self, since: Option<u64>) -> Result<ResponseData> {
-        // Reading before `console start` would return an empty buffer (exit 0) —
-        // indistinguishable from "the page logged nothing" — so an agent could
-        // conclude there were no console messages when the monitor was simply
-        // never armed. Fail loud instead, so the absence of a hook is never read
-        // as the absence of output.
-        if !self
-            .console_monitoring
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(WebPilotError::InvalidArgument {
-                detail: "console monitoring is not active — start the console monitor first".into(),
-            }
-            .into());
-        }
-        // Read the entries AND whether any were EVICTED in one round-trip —
-        // `truncated` is driven by the eviction flag the hook sets on a real
-        // `shift()`, not by `length >= cap`: a buffer sitting at exactly the cap
-        // with nothing dropped yet must not read as truncated (a false "some
-        // entries are missing"). `undefined` (no hook in THIS document) is
-        // distinct from an empty buffer: the armed flag outlives an `eval` policy
-        // deny that removed the monitor's injection, and an empty success there
-        // would read as "the page logged nothing" while the monitor was in fact
-        // off.
-        let result = self
-            .page
-            .evaluate(&format!(
-                "(()=>{{const a=window.__webpilot_console;if(a===undefined)return null;\
-                  if(window.__webpilot_console_shape!=={shape})return{{stale:true}};\
-                  return{{entries:a.filter(e=>e&&e.timestamp>={since}).map(e=>({{source:String(e.source),\
-                  level:String(e.level),message:String(e.message),timestamp:e.timestamp}})),\
-                  truncated:window.__webpilot_console_dropped===true,\
-                  covers_load:window.__webpilot_console_from_start===true}};}})()",
-                since = since.unwrap_or(0),
-                shape = MONITOR_SHAPE,
-            ))
-            .await?;
-        if result.is_null() {
-            return Err(WebPilotError::InvalidArgument {
-                detail: MONITOR_NOT_INSTALLED_CONSOLE.into(),
-            }
-            .into());
-        }
-        if result.get("stale").and_then(|v| v.as_bool()) == Some(true) {
-            return Err(WebPilotError::InvalidArgument {
-                detail: MONITOR_SHAPE_CONSOLE.into(),
-            }
-            .into());
-        }
-        let truncated = result
-            .get("truncated")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let covers_load = result
-            .get("covers_load")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let entries: Vec<ConsoleEntry> = result
-            .get("entries")
-            .and_then(|v| v.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|v| {
-                let typed = |field: &str| v.get(field).and_then(|v| v.as_str());
-                let source = typed("source")?.parse::<ConsoleSource>().ok()?;
-                let level = typed("level")?.parse::<ConsoleLevel>().ok()?;
-                let message = typed("message").unwrap_or_default().to_string();
-                let timestamp = v.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
-                Some(ConsoleEntry {
-                    source,
-                    level,
-                    message,
-                    timestamp,
-                })
-            })
-            .collect();
-        Ok(ResponseData::ConsoleEntries {
-            entries,
-            truncated,
-            covers_load,
-        })
-    }
-
-    pub(super) async fn do_console_clear(&self) -> Result<ResponseData> {
-        // Sentinel-preserving: an unconditional `= []` would CREATE the buffer
-        // in a document whose hook was never installed (an `eval` deny removed
-        // the injection), and the read's hook-absent guard — which keys on
-        // `undefined` — would then report an empty success while the monitor is
-        // in fact off. Clear only what exists; absent is the same typed signal
-        // the read gives.
-        let result = self
-            .page
-            .evaluate(
-                "(()=>{const a=window.__webpilot_console;if(a===undefined)return null;window.__webpilot_console=[];window.__webpilot_console_dropped=false;return true;})()",
-            )
-            .await?;
-        if result.is_null() {
-            return Err(WebPilotError::InvalidArgument {
-                detail: MONITOR_NOT_INSTALLED_CONSOLE.into(),
-            }
-            .into());
-        }
-        Ok(ok_command_result())
-    }
-
-    pub(super) async fn do_network_start(&self) -> Result<ResponseData> {
-        // Install before arming — see `do_console_start`.
-        self.register_monitor(Monitor::Network).await?;
+        self.register_network_hook().await?;
         self.network_monitoring
             .store(true, std::sync::atomic::Ordering::Release);
-        super::persist_monitor_armed(Monitor::Network, self.persisted_context_key())?;
+        super::persist_network_monitoring(self.persisted_context_key())?;
         Ok(ok_command_result())
     }
 
-    /// Reconcile every monitor, best-effort: a command that has nothing to do
-    /// with monitoring must not fail because a registration could not be placed,
-    /// and the failure is not lost — the record stays unchanged so the next
-    /// command retries, and until one succeeds a read reports the hook as absent
-    /// rather than returning an empty buffer. `console start` / `network start`
-    /// reconcile their own monitor directly, where the failure IS the answer.
-    pub(super) async fn ensure_monitor_hooks(&self) {
-        for kind in [Monitor::Console, Monitor::Network] {
-            let _ = self.ensure_monitor_hook(kind).await;
-        }
-    }
-
-    /// Bring one monitor's on-new-document registration in line with what it is
-    /// currently allowed to do: registered while armed and permitted, withdrawn
-    /// otherwise. Registering — rather than injecting once a navigation settles —
-    /// is what puts the hook in a document ahead of the document's own scripts,
-    /// so a page's startup `console.log` / `fetch` lands in the buffer instead of
-    /// in the gap before the monitor arrives.
+    /// Bring the hook's on-new-document registration in line with what it is currently
+    /// allowed to do: registered while armed and permitted, withdrawn otherwise.
+    /// Registering — rather than injecting once a navigation settles — is what puts the
+    /// hook in a document ahead of the document's own scripts, so a page's startup
+    /// `fetch` lands in the buffer instead of in the gap before the monitor arrives.
     ///
-    /// The verdict is re-read here rather than carried from `start`: an `eval`
-    /// deny that lands mid-session must stop the injection, not ride a grant the
-    /// arming command made.
-    pub(super) async fn ensure_monitor_hook(&self, kind: Monitor) -> Result<()> {
-        let armed = match kind {
-            Monitor::Console => &self.console_monitoring,
-            Monitor::Network => &self.network_monitoring,
-        };
-        if armed.load(std::sync::atomic::Ordering::Acquire)
-            && crate::policy::enforce(&kind.start_command()).is_ok()
-        {
-            self.register_monitor(kind).await
+    /// The verdict is re-read here rather than carried from `start`: an `eval` deny that
+    /// lands mid-session must stop the injection, not ride a grant the arming command
+    /// made.
+    ///
+    /// Best-effort: a command that has nothing to do with monitoring must not fail
+    /// because a registration could not be placed, and the failure is not lost — the
+    /// record stays unchanged so the next command retries, and until one succeeds a
+    /// read reports the hook as absent rather than returning an empty buffer.
+    pub(super) async fn ensure_network_hook(&self) {
+        let armed = self
+            .network_monitoring
+            .load(std::sync::atomic::Ordering::Acquire);
+        let _ = if armed && crate::policy::enforce(&Command::NetworkStart).is_ok() {
+            self.register_network_hook().await
         } else {
-            self.withdraw_monitor(kind).await
-        }
+            self.withdraw_network_hook().await
+        };
     }
 
-    /// Register `kind`'s recorder on this session, unless it already carries it.
-    /// `start` calls this on its own so an install that fails leaves nothing
-    /// behind — the arming that follows is what makes later processes believe a
-    /// hook exists.
-    pub(super) async fn register_monitor(&self, kind: Monitor) -> Result<()> {
-        use std::collections::hash_map::Entry;
-        let install_js = monitor_install_js(kind);
-        let mut hooks = self.monitor_hooks.lock().await;
-        if let Entry::Vacant(slot) = hooks.entry(kind) {
-            slot.insert(install_monitor_hook(&self.page, install_js).await?);
-            // `runImmediately` already ran it against the document that is open.
+    /// Register the recorder on this session, unless it already carries it.
+    async fn register_network_hook(&self) -> Result<()> {
+        let mut hook = self.network_hook.lock().await;
+        if hook.is_none() {
+            // `runImmediately` also runs it against the document that is open.
+            *hook = Some(install_network_hook(&self.page).await?);
             return Ok(());
         }
         // A registration reaches documents BUILT after it, and the open document
@@ -338,17 +276,14 @@ impl LocalTransport {
         //
         // Unlike a failed withdrawal, a failure here needs no warning of its own:
         // it leaves the document without the hook, which the read already reports
-        // as `MONITOR_NOT_INSTALLED`. A withdrawal that fails has no such reader —
+        // as `HOOK_MISSING`. A withdrawal that fails has no such reader —
         // nothing else would ever say the injection outlived its deny.
         let installed = self
             .page
-            .evaluate(&format!(
-                "window.__webpilot_{}_patched === true",
-                kind.name()
-            ))
+            .evaluate("window.__webpilot_network_patched === true")
             .await?;
         if installed.as_bool() != Some(true) {
-            self.page.evaluate(install_js).await?;
+            self.page.evaluate(NETWORK_INSTALL_JS).await?;
         }
         Ok(())
     }
@@ -357,10 +292,10 @@ impl LocalTransport {
     /// one failure here that must not pass in silence: the registration keeps
     /// entering documents the `eval` deny was supposed to stop it reaching, and
     /// no command reports that. The record is kept so every later command
-    /// retries, and the agent is told which monitor is still live meanwhile.
-    async fn withdraw_monitor(&self, kind: Monitor) -> Result<()> {
-        let mut hooks = self.monitor_hooks.lock().await;
-        let Some(identifier) = hooks.get(&kind).cloned() else {
+    /// retries, and the agent is told meanwhile.
+    async fn withdraw_network_hook(&self) -> Result<()> {
+        let mut hook = self.network_hook.lock().await;
+        let Some(identifier) = hook.as_deref() else {
             return Ok(());
         };
         self.page
@@ -371,19 +306,18 @@ impl LocalTransport {
             .await
             .inspect_err(|e| {
                 tracing::warn!(
-                    "the {} monitor's injection could not be withdrawn after an `eval` \
+                    "the network monitor's injection could not be withdrawn after an `eval` \
                      deny: {e} — it keeps entering new documents until a later command \
-                     withdraws it",
-                    kind.name()
+                     withdraws it"
                 );
             })?;
-        hooks.remove(&kind);
+        *hook = None;
         Ok(())
     }
 
     pub(super) async fn do_network_read(&self, since: Option<u64>) -> Result<ResponseData> {
-        // See `do_console_read`: an empty read before `network start` would read
-        // as "no requests" rather than "monitor not armed". Fail loud.
+        // An empty read before `network start` would read as "the page requested
+        // nothing" rather than "nothing was watching". Fail loud.
         if !self
             .network_monitoring
             .load(std::sync::atomic::Ordering::Acquire)
@@ -393,9 +327,15 @@ impl LocalTransport {
             }
             .into());
         }
-        // `undefined` (no hook in THIS document) is distinct from an empty
-        // buffer — see `do_console_read`. `truncated` is the eviction flag, not
-        // `length >= cap` (also see `do_console_read`).
+        // Read the entries AND whether any were EVICTED in one round-trip —
+        // `truncated` is driven by the eviction flag the hook sets on a real
+        // `shift()`, not by `length >= cap`: a buffer sitting at exactly the cap
+        // with nothing dropped yet must not read as truncated (a false "some
+        // entries are missing"). `undefined` (no hook in THIS document) is
+        // distinct from an empty buffer: the armed flag outlives an `eval` policy
+        // deny that removed the monitor's injection, and an empty success there
+        // would read as "the page requested nothing" while the monitor was in fact
+        // off.
         let js = format!(
             "(()=>{{const a=window.__webpilot_network;if(a===undefined)return null;\
               if(window.__webpilot_network_shape!=={shape})return{{stale:true}};\
@@ -405,18 +345,18 @@ impl LocalTransport {
               truncated:window.__webpilot_network_dropped===true,\
               covers_load:window.__webpilot_network_from_start===true}};}})()",
             since = since.unwrap_or(0),
-            shape = MONITOR_SHAPE,
+            shape = HOOK_SHAPE,
         );
         let result = self.page.evaluate(&js).await?;
         if result.is_null() {
             return Err(WebPilotError::InvalidArgument {
-                detail: MONITOR_NOT_INSTALLED_NETWORK.into(),
+                detail: HOOK_MISSING.into(),
             }
             .into());
         }
         if result.get("stale").and_then(|v| v.as_bool()) == Some(true) {
             return Err(WebPilotError::InvalidArgument {
-                detail: MONITOR_SHAPE_NETWORK.into(),
+                detail: HOOK_OF_OTHER_BUILD.into(),
             }
             .into());
         }
@@ -445,7 +385,12 @@ impl LocalTransport {
     }
 
     pub(super) async fn do_network_clear(&self) -> Result<ResponseData> {
-        // Sentinel-preserving — see do_console_clear.
+        // Sentinel-preserving: an unconditional `= []` would CREATE the buffer
+        // in a document whose hook was never installed (an `eval` deny removed
+        // the injection), and the read's hook-absent guard — which keys on
+        // `undefined` — would then report an empty success while the monitor is
+        // in fact off. Clear only what exists; absent is the same typed signal
+        // the read gives.
         let result = self
             .page
             .evaluate(
@@ -454,7 +399,7 @@ impl LocalTransport {
             .await?;
         if result.is_null() {
             return Err(WebPilotError::InvalidArgument {
-                detail: MONITOR_NOT_INSTALLED_NETWORK.into(),
+                detail: HOOK_MISSING.into(),
             }
             .into());
         }
@@ -825,44 +770,35 @@ fn parse_cdp_cookie(c: Value) -> CookieInfo {
 }
 
 /// The recorder contract this build reads — the shape of the entries AND the
-/// globals a read expects beside them. The recorders stamp it on the document
-/// (`window.__webpilot_<kind>_shape`) and every read path checks it; bumping it
-/// means bumping both recorders too, which `monitor_shape_stamp_is_in_step` holds.
-const MONITOR_SHAPE: u32 = 2;
+/// globals a read expects beside them. The recorder stamps it on the document
+/// (`window.__webpilot_network_shape`) and every read path checks it; bumping it
+/// means bumping the recorder too, which `hook_shape_stamp_is_in_step` holds.
+const HOOK_SHAPE: u32 = 2;
 
 /// This document's recorder does not write the shape this build reads: the
 /// document was hooked by an older WebPilot, and Chrome outlives the process that
 /// installed it. Its entries would be dropped one by one and the read would
 /// answer with the empty list — "the page was quiet", from a recorder that is
 /// simply the wrong one.
-const MONITOR_SHAPE_CONSOLE: &str = "this document's console entries were not written by this build's recorder — reload the page (or navigate) so it carries a current one, then start the console monitor";
-const MONITOR_SHAPE_NETWORK: &str = "this document's network entries were not written by this build's recorder — reload the page (or navigate) so it carries a current one, then start the network monitor";
+const HOOK_OF_OTHER_BUILD: &str = "this document's network entries were not written by this build's recorder — reload the page (or navigate) so it carries a current one, then start the network monitor";
 
 /// The armed flag is set but THIS document carries no hook: an `eval` policy deny
 /// removed the monitor's registration, so documents built after it carry nothing.
 /// An empty success here would read as "the page was quiet" while the monitor was
 /// in fact off.
-const MONITOR_NOT_INSTALLED_CONSOLE: &str = "the console monitor is not installed in this document — an `eval` policy deny stops it being installed in a new document; check `webpilot policy list`, then start the console monitor";
-const MONITOR_NOT_INSTALLED_NETWORK: &str = "the network monitor is not installed in this document — an `eval` policy deny stops it being installed in a new document; check `webpilot policy list`, then start the network monitor";
+const HOOK_MISSING: &str = "the network monitor is not installed in this document — an `eval` policy deny stops it being installed in a new document; check `webpilot policy list`, then start the network monitor";
 
-fn monitor_install_js(kind: Monitor) -> &'static str {
-    match kind {
-        Monitor::Console => CONSOLE_INSTALL_JS,
-        Monitor::Network => NETWORK_INSTALL_JS,
-    }
-}
-
-/// Register a monitor's install script to run in the MAIN world of every document
-/// this page builds, the one already open included (`runImmediately`, so arming
-/// needs no navigation). The MAIN world is where the page's own `console`/`fetch`
-/// live — the bridge's isolated world would never observe them. Returns Chrome's
-/// identifier for the registration, the handle a later policy deny removes it by.
-async fn install_monitor_hook(page: &CdpSession, install_js: &str) -> Result<String> {
+/// Register the recorder to run in the MAIN world of every document this page
+/// builds, the one already open included (`runImmediately`, so arming needs no
+/// navigation). The MAIN world is where the page's own `fetch` lives — the bridge's
+/// isolated world would never observe it. Returns Chrome's identifier for the
+/// registration, the handle a later policy deny removes it by.
+async fn install_network_hook(page: &CdpSession) -> Result<String> {
     let registered = page
         .send(
             "Page.addScriptToEvaluateOnNewDocument",
             Some(json!({
-                "source": install_js,
+                "source": NETWORK_INSTALL_JS,
                 "runImmediately": true,
             })),
         )
@@ -1026,11 +962,9 @@ pub(super) fn leave_refused(url: &str) -> WebPilotError {
     }
 }
 
-/// The recorders both modes install, embedded from the extension that also
-/// injects them — one source, so a change to what a monitor records cannot land
-/// in one mode and miss the other.
-const CONSOLE_INSTALL_JS: &str =
-    include_str!("../../../../../extension/content/monitor-console.js");
+/// The recorder both modes install, embedded from the extension that also
+/// injects it — one source, so a change to what it records cannot land in one mode
+/// and miss the other.
 const NETWORK_INSTALL_JS: &str =
     include_str!("../../../../../extension/content/monitor-network.js");
 
@@ -1039,33 +973,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn monitor_shape_stamp_is_in_step() {
-        // The stamp is written by the recorders and checked by four read paths —
-        // two here, two in the service worker. A build that bumped one and not
-        // the others would read EVERY document as another build's, including the
-        // ones it hooked itself, so the value is pinned here and every site is
-        // held against it.
-        for (kind, install_js) in [
-            ("console", CONSOLE_INSTALL_JS),
-            ("network", NETWORK_INSTALL_JS),
-        ] {
-            let written = format!("window.__webpilot_{kind}_shape = {MONITOR_SHAPE};");
-            assert!(
-                install_js.contains(&written),
-                "monitor-{kind}.js must stamp `{written}`"
-            );
-        }
+    fn hook_shape_stamp_is_in_step() {
+        // The stamp is written by the recorder and checked by two read paths, here and
+        // in the service worker. A build that bumped one and not the others would read
+        // EVERY document as another build's, including the ones it hooked itself.
+        let written = format!("window.__webpilot_network_shape = {HOOK_SHAPE};");
+        assert!(NETWORK_INSTALL_JS.contains(&written), "{written}");
         let worker = crate::assets::EXTENSION
             .get_file("background/state.js")
             .and_then(|f| f.contents_utf8())
             .expect("the packaged extension carries background/state.js");
-        for kind in ["console", "network"] {
-            let checked = format!("window.__webpilot_{kind}_shape !== {MONITOR_SHAPE}");
-            assert!(
-                worker.contains(&checked),
-                "the service worker's {kind} read must check `{checked}`"
-            );
-        }
+        let checked = format!("window.__webpilot_network_shape !== {HOOK_SHAPE}");
+        assert!(worker.contains(&checked), "{checked}");
     }
 
     fn base() -> CookieInfo {

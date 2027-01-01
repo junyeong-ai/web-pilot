@@ -29,6 +29,12 @@ fn network_row(e: &NetworkEntry) -> String {
     )
 }
 
+/// The note a read carries when the recorder was not in place before the document's
+/// first script: no requests then means nothing was watching, not that the page made
+/// none. It names no remedy: in headless a load WebPilot drives carries the recorder
+/// from the start, while browser mode injects at navigation settle and cannot.
+const PARTIAL_NOTE: &str = "--- recorder installed after this document started — anything requested before then is not in this buffer ---";
+
 #[derive(Args)]
 pub struct NetworkArgs {
     #[command(subcommand)]
@@ -74,10 +80,10 @@ pub async fn run<T: Transport>(transport: &mut T, args: NetworkArgs) -> Result<C
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            // Both limits ride in the JSON and the human text — see `console read`:
-            // `truncated` for what the cap dropped, `covers_load` for the window
-            // before the recorder existed, where no requests means nothing was
-            // watching rather than a page that made none.
+            // Both limits ride in the JSON and the human text: `truncated` for what
+            // the cap dropped, `covers_load` for the window before the recorder
+            // existed, where no requests means nothing was watching rather than a page
+            // that made none.
             if truncated {
                 crate::output::push_note(
                     &mut human,
@@ -85,7 +91,7 @@ pub async fn run<T: Transport>(transport: &mut T, args: NetworkArgs) -> Result<C
                 );
             }
             if !covers_load {
-                crate::output::push_note(&mut human, crate::output::MONITOR_PARTIAL_NOTE);
+                crate::output::push_note(&mut human, PARTIAL_NOTE);
             }
             Ok(CommandOutput::Data {
                 json: serde_json::json!({

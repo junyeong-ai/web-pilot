@@ -124,12 +124,11 @@ webpilot capture --tab ID --browser
 </details>
 
 <details>
-<summary><b>콘솔과 네트워크 기록의 한계</b></summary>
+<summary><b>콘솔과 네트워크 기록</b></summary>
 
-- `start` 이후의 활동만 기록합니다. 로드 과정까지 보려면 헤드리스에서 `start` 후 `action reload`를 실행하세요.
-- 콘솔은 `console.*` 호출과 처리되지 않은 예외·rejection을, 네트워크는 `fetch`와 XHR을 기록합니다. 이미지나 스크립트의 로드 실패는 기록하지 않습니다.
-- JSON의 `covers_load: false`는 로드 시점 기록이 없다는 뜻이고, `truncated: true`는 오래된 항목이 지워졌다는 뜻입니다.
-- 기록은 페이지 안에 있어 페이지가 조작할 수 있습니다. 증거로 쓰지 마세요.
+- `console read`는 페이지를 연 뒤의 콘솔을 최근 100건까지 보여 줍니다. Chrome이 보관하는 기록이라 미리 켤 필요가 없고, 처리되지 않은 예외와 파일 로드 실패도 들어 있습니다.
+- `network`는 `start` 이후의 `fetch`와 XHR만 기록합니다. 로드 과정까지 보려면 헤드리스에서 `start` 후 `action reload`를 실행하세요.
+- `network`의 JSON에서 `covers_load: false`는 로드 시점 기록이 없다는 뜻입니다. 기록이 페이지 안에 있어 페이지가 조작할 수 있으니 증거로 쓰지 마세요.
 
 </details>
 

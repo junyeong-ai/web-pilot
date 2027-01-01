@@ -224,7 +224,6 @@ fn command_policy_key_gates_by_effect() {
     );
     // Monitoring hooks inject MAIN-world JS → gated as eval; their buffer
     // read/clear is bookkeeping and stays ungated.
-    assert_eq!(Command::ConsoleStart.policy_key(), Some(PolicyKey::Eval));
     assert_eq!(Command::NetworkStart.policy_key(), Some(PolicyKey::Eval));
     // `set-html` assigns innerHTML — agent-supplied markup whose inline event
     // handlers (`<img src=x onerror=…>`) run JS immediately, the same effect as
@@ -433,7 +432,6 @@ fn every_command_round_trips_with_a_stable_wire_shape_and_gate() {
             url: "http://x/".into(),
             name: "n".into(),
         },
-        Command::ConsoleStart,
         Command::ConsoleRead { since: Some(5) },
         Command::ConsoleClear,
         Command::NetworkStart,
@@ -466,7 +464,6 @@ fn every_command_round_trips_with_a_stable_wire_shape_and_gate() {
             | Command::CookieList { .. }
             | Command::CookieSet { .. }
             | Command::CookieDelete { .. }
-            | Command::ConsoleStart
             | Command::ConsoleRead { .. }
             | Command::ConsoleClear
             | Command::NetworkStart
@@ -478,7 +475,7 @@ fn every_command_round_trips_with_a_stable_wire_shape_and_gate() {
         }
     }
 
-    assert_eq!(commands.len(), 27, "one instance per Command variant");
+    assert_eq!(commands.len(), 26, "one instance per Command variant");
     for c in &commands {
         assert_exhaustive(c);
         let json = serde_json::to_value(c).expect("serialize");

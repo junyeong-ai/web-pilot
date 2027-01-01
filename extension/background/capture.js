@@ -34,7 +34,7 @@ async function handleCapture(command) {
     if (command.url) {
       // Navigate the bound tab (or pin a fresh one) to the requested URL via the
       // shared path `action navigate` also uses — never whatever tab the user
-      // happens to be looking at. It resets the frame scope and re-arms monitors
+      // happens to be looking at. It resets the frame scope and re-arms the monitor
       // at settle, so a capture after `frame switch` + `--url` is main-frame
       // scoped, exactly as headless `navigate_reconnect`.
       ({ tabId } = await navigateBoundTab(command.url));

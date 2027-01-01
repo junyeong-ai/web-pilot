@@ -3,11 +3,11 @@
 
 import { err, exceptionErr, heldFrameErr, lineSafeClip, noPageErr, topErr } from "./errors.js";
 import { PROBE_MS, activeFrameId, ensureRestored, pin, pinTab, resolveActiveTab, resolveTabForRead, setActiveFrameId, unpinTab, viewedTab } from "./session.js";
-import { cdpEnableRuntime, withCdp } from "./cdp.js";
+import { cdpSend, withCdp } from "./cdp.js";
 import { askFrames } from "./inject.js";
 import { cdpEval, resolveFrameWorld } from "./query.js";
 import { navigateBoundTab } from "./navigation.js";
-import { rearmMonitors } from "./state.js";
+import { rearmNetworkMonitor } from "./state.js";
 import { isHostConnected } from "./host.js";
 
 // Match a `frame url` pattern against a frame URL: every non-`*` run of the
@@ -116,10 +116,10 @@ async function handleTabSwitch(tabId) {
     // take the focus from whatever application the user is in.
     await chrome.tabs.update(target, { active: true });
     pinTab(target);
-    // Armed console/network monitors follow the working tab, as headless does on
-    // every pin move — otherwise `console read` on the switched-to tab would
-    // silently miss its logs.
-    await rearmMonitors(target);
+    // An armed network monitor follows the working tab, as headless does on every
+    // pin move — otherwise `network read` on the switched-to tab would silently miss
+    // its requests.
+    await rearmNetworkMonitor(target);
     return { type: "Action", success: true };
   } catch (e) {
     return { type: "Action", success: false, error: err("TabNotFound", e.message, { tab_id: tabId }) };
@@ -324,7 +324,7 @@ async function handleFrameSwitch(selector) {
     // through the router; a predicate that THREW is remembered and surfaced
     // below, never disguised as FrameNotFound.
     const probe = await withCdp(tab.id, async (tid) => {
-      await cdpEnableRuntime(tid);
+      await cdpSend(tid, "Runtime.enable");
       let error = null;
       const frames = [];
       for (const f of httpFrames) {
@@ -375,7 +375,7 @@ async function handleFrameSwitch(selector) {
     // match, so it is exempt). Headless does the same via its frame-context map.
     if (selector.by !== "predicate") {
       const resolvable = await withCdp(tab.id, async (tid) => {
-        await cdpEnableRuntime(tid);
+        await cdpSend(tid, "Runtime.enable");
         return (await resolveFrameWorld(tid, tab.id, matched.frameId, "MAIN")) != null;
       }).catch((e) => {
         if (e?.code === "Timeout") throw e;

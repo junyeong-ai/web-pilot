@@ -71,7 +71,7 @@ target site is not. The runtime keeps these invariants:
   starts, `webpilot policy` edits a store browser mode never reads.
 - Keys gate by *effect*, not command name. `navigate` covers URL loads
   through actions, `capture --url`, and `tab new`; `eval` covers page-world
-  evaluation, `frame find`, monitor installation, and `dom set-html`.
+  evaluation, `frame find`, installing the network monitor, and `dom set-html`.
   Cookie and session keys gate their dedicated credential APIs. Device
   emulation and context disposal use `device` and `context_close`.
   The exhaustive `Command::policy_key()` and headless command handlers are
@@ -98,7 +98,7 @@ process that can edit the policy store or reach headless Chrome's local CDP
 endpoint. Use `policy default deny` and allow only required effects. Allowing
 `eval` permits page code to reproduce narrower denied effects; denying cookie
 and session keys alone does not prevent all credential access or exfiltration.
-Page content and MAIN-world monitoring buffers remain untrusted.
+Page content, its console and the MAIN-world network buffer remain untrusted.
 
 The `download` gate and command-scoped download reports are headless-only.
 Browser mode follows the user's download rules and does not gate or report
