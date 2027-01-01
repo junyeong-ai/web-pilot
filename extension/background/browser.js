@@ -224,7 +224,7 @@ async function handleFrameList() {
     is_main: f.frameId === 0,
   }));
 
-  const named = all.filter((f) => f.frameId !== 0 && f.url?.startsWith("http"));
+  const named = all.filter((f) => f.frameId !== 0);
   const names = await askFrames(tab.id, named, [FRAME_NAME]);
   named.forEach((f, i) => {
     frames[all.indexOf(f)].name = names[i].result || null;
@@ -263,7 +263,7 @@ function ambiguousFrameSwitch(hits, what) {
     frame_id: activeFrameIdWire(),
     error: err(
       "InvalidArgument",
-      `${hits.length} frames match ${what} — refine it or use \`frame predicate\` to pick one: ${urls}`,
+      `${hits.length} frames match ${what} — refine it or pick one by a predicate: ${urls}`,
     ),
   };
 }
@@ -294,16 +294,16 @@ async function handleFrameSwitch(selector) {
       error: err("TabNotFound", `Tab not found: ${tab.id}`, { tab_id: String(tab.id) }),
     };
   }
-  const httpFrames = frames.filter((f) => f.frameId !== 0 && f.url?.startsWith("http"));
+  const subframes = frames.filter((f) => f.frameId !== 0);
 
   let matched = null;
   // Why a frame could not be judged, reported when no other matched.
   let unjudged = null;
 
   if (selector.by === "name") {
-    const names = await askFrames(tab.id, httpFrames, [FRAME_NAME]);
-    const hits = httpFrames.filter((_, i) => names[i].result === selector.value);
-    const held = httpFrames.find((_, i) => !names[i].answered);
+    const names = await askFrames(tab.id, subframes, [FRAME_NAME]);
+    const hits = subframes.filter((_, i) => names[i].result === selector.value);
+    const held = subframes.find((_, i) => !names[i].answered);
     if (held) unjudged = heldFrameErr(tab.id, held.frameId, PROBE_MS);
     // The frame name is page-controlled — sanitize/cap it via lineSafeClip (the
     // line_safe twin) so a hostile name can't spoof or flood this error.
@@ -311,7 +311,7 @@ async function handleFrameSwitch(selector) {
     if (ambiguous) return ambiguous;
     matched = hits[0] ?? null;
   } else if (selector.by === "url") {
-    const hits = httpFrames.filter((f) => f.url && urlGlobMatch(selector.pattern || "", f.url));
+    const hits = subframes.filter((f) => f.url && urlGlobMatch(selector.pattern || "", f.url));
     const ambiguous = ambiguousFrameSwitch(hits, `url pattern "${selector.pattern}"`);
     if (ambiguous) return ambiguous;
     matched = hits[0] ?? null;
@@ -327,7 +327,7 @@ async function handleFrameSwitch(selector) {
       await cdpSend(tid, "Runtime.enable");
       let error = null;
       const frames = [];
-      for (const f of httpFrames) {
+      for (const f of subframes) {
         let r;
         try {
           const frame = await resolveFrameWorld(tid, tab.id, f.frameId, "MAIN");
