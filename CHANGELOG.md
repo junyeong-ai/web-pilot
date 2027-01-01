@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] - 2027-01-01
+
 ### Fixed
 
-- An action on a control of a page that has not loaded within those 5 seconds, as on a
+- An action on a control of a page that has not loaded within 5 seconds, as on a
   slow connection, was reported as done like any other, although the page may not have
   answered it. It says that the page was still loading, in JSON as `page_was_loading`.
 
