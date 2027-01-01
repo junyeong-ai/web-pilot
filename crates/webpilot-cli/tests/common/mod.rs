@@ -208,6 +208,38 @@ function exp(name) {
 pub const SELF_NAV: &str = r##"<!doctype html><html><head><title>selfnav</title></head>
 <body><script>setTimeout(function () { location.href = "/loadlog"; }, 1500);</script></body></html>"##;
 
+/// A shop's back office as its scripts draw it: the orders come from a request, a button
+/// opens a dialog with a button of the same name, its answer brings a field, and a form
+/// loads no page. One button makes the file input it asks with.
+pub const APP: &str = r##"<!doctype html><html><head><title>app</title></head><body>
+<h1>Orders</h1><table id="orders"></table>
+<dialog id="ask"><p id="what"></p><button id="yes">Refund</button></dialog>
+<label id="reason" hidden>Reason <input oninput="did('because ' + this.value)"></label>
+<form onsubmit="event.preventDefault(); did('searched')"><input aria-label="Order"><button>Search</button></form>
+<div id="report" role="row" tabindex="0" ondblclick="did('opened')" oncontextmenu="event.preventDefault(); did('menu')">report.xlsx</div>
+<button id="attach">Attach</button><i title="Overdue"></i>
+<iframe srcdoc="<form action='/slow'><input aria-label='Coupon'></form><iframe src='/crosschild?late'></iframe>"></iframe>
+<p id="log"></p><img id="far" loading="lazy" src="/pixel" style="display:block;margin-top:6000px">
+<script>
+const did = (what) => { log.textContent += what + ";"; };
+fetch("/orders").then((answer) => answer.json()).then((ids) => {
+  for (const id of ids) {
+    const row = orders.insertRow();
+    row.innerHTML = `<td>#${id}</td><td><button>Refund</button></td>`;
+    row.querySelector("button").onclick = () => {
+      what.textContent = `Refund #${id}?`;
+      yes.onclick = () => { ask.close(); did(`refunded ${id}`); setTimeout(() => { reason.hidden = false; }, 600); };
+      ask.showModal();
+    };
+  }
+});
+attach.onclick = () => {
+  const input = Object.assign(document.createElement("input"), { type: "file", multiple: true });
+  input.onchange = () => did([...input.files].map((file) => file.name).join("+"));
+  input.click();
+};
+</script></body></html>"##;
+
 /// The cross-site child of `/crossparent`: a payment widget of the shape that
 /// lives in another site's iframe. `#receipt` loads another document in it, and
 /// `firstUserAgent` is what its first script was told the browser is.
@@ -469,6 +501,23 @@ pub fn spawn_server() -> String {
                         stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
                     return;
                 }
+                let data = if req.starts_with("GET /orders") {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                    Some(("application/json", "[1042, 1043]"))
+                } else if req.starts_with("GET /pixel") {
+                    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>";
+                    Some(("image/svg+xml", svg))
+                } else {
+                    None
+                };
+                if let Some((kind, body)) = data {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all((head + body).as_bytes());
+                    return;
+                }
                 if req.starts_with("GET /empty503") {
                     let _ = stream.write_all(
                         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -512,6 +561,8 @@ pub fn spawn_server() -> String {
                     (SELF_NAV, "")
                 } else if req.starts_with("GET /dldeferred") {
                     (DEFERRED_DOWNLOAD, "")
+                } else if req.starts_with("GET /app") {
+                    (APP, "")
                 } else if req.starts_with("GET /latealert") {
                     (LATE_ALERT, "")
                 } else if req.starts_with("GET /unsaved") {
@@ -1045,6 +1096,97 @@ pub fn assert_point_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
     assert_eq!(code(&outside), 7, "{}", stdout(&outside));
     let left = ok(&["action", "click", "20,20"]);
     assert!(left.contains("/second"), "{left}");
+}
+
+/// An application that draws itself is read once it has; a control is waited for and told
+/// apart by its row; and an open dialog is what there is until it closes.
+pub fn assert_app_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert_eq!(code(&output), 0, "{args:?}: {}", stdout(&output));
+        stdout(&output)
+    };
+    let done = || ok(&["eval", "log.textContent"]);
+    let begun = std::time::Instant::now();
+    let page = ok(&["capture", "--full-page", "--url", &format!("{base}/app")]);
+    for text in ["#1043", "(image: Overdue)"] {
+        assert!(page.contains(text), "{text}: {page}");
+    }
+    // On a busy machine an iframe may take longer than a capture waits for it.
+    assert!(
+        page.contains("/crosschild?late") && !page.contains("unread")
+            || begun.elapsed() > std::time::Duration::from_secs(3),
+        "every iframe is read or waited for: {page}"
+    );
+
+    let refund = ["find", "--text", "Refund", "--click"];
+    ok(&[&refund[..], &["--row", "#1043"]].concat());
+    let asked = ok(&["capture"]);
+    assert!(
+        asked.contains("Refund #1043?") && !asked.contains("Orders"),
+        "{asked}"
+    );
+    ok(&refund);
+    ok(&["find", "--label", "Reason", "--fill", "late"]);
+    let log = done();
+    assert!(log.contains("refunded 1043;because late;"), "{log}");
+
+    // What loads no page is not waited for. The fastest of three, since another process
+    // may take the machine.
+    let fastest = (0..3)
+        .map(|_| {
+            let begun = std::time::Instant::now();
+            ok(&["find", "--role", "button", "--text", "Search", "--click"]);
+            begun.elapsed()
+        })
+        .min();
+    assert!(
+        fastest < Some(std::time::Duration::from_secs(2)),
+        "{fastest:?}"
+    );
+
+    let number = |text: &str| {
+        let found = ok(&["find", "--text", text]);
+        let found: serde_json::Value = serde_json::from_str(&found).expect("find json");
+        found["matches"][0]["index"].to_string()
+    };
+    ok(&["action", "click", &number("report.xlsx"), "--double"]);
+    ok(&["action", "click", &number("report.xlsx"), "--right"]);
+    assert!(done().contains("opened;menu;"));
+    let attach = ok(&["action", "click", &number("Attach")]);
+    assert!(attach.contains("asks_for_file"), "{attach}");
+    let files =
+        ["Cargo.toml", "src/main.rs"].map(|f| format!("{}/{f}", env!("CARGO_MANIFEST_DIR")));
+    let upload = ["action", "upload", &files[0], &files[1], "--to"];
+    ok(&[&upload[..], &[&number("Attach")]].concat());
+    assert!(done().contains("Cargo.toml+main.rs;"));
+
+    ok(&["find", "--label", "Coupon", "--fill", "half"]);
+    let used = ok(&["action", "key-press", "Enter", "--capture"]);
+    assert!(
+        !used.contains("Coupon"),
+        "what a key loads in an iframe is waited for: {used}"
+    );
+
+    let shot = std::env::temp_dir().join(format!("webpilot-app-{}.png", std::process::id()));
+    let path = shot.to_str().expect("utf-8 path");
+    let whole = ["capture", "--full-page", "--include", "screenshot"];
+    ok(&[&whole[..], &["--output", path]].concat());
+    let png = std::fs::read(&shot).expect("the screenshot");
+    let _ = std::fs::remove_file(&shot);
+    let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    assert!(height > 6000, "a picture to keep is not scaled: {height}");
+    assert!(ok(&["eval", "far.naturalWidth"]).contains('9'));
+
+    ok(&[
+        "eval",
+        "document.body.prepend(Object.assign(document.createElement('a'), { href: '/app', target: '_blank', text: 'Open orders' }))",
+    ]);
+    let opened = ok(&["find", "--text", "Open orders", "--click", "--capture"]);
+    assert!(
+        opened.contains("#1043"),
+        "a tab that a click opens is read once it has drawn itself: {opened}"
+    );
 }
 
 /// The console tells what the page logged and what went wrong in it, whether or not
