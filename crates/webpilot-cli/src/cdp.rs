@@ -84,6 +84,27 @@ pub enum ShotArea {
     Element(ElementBox),
 }
 
+impl ShotArea {
+    /// `Page.captureScreenshot` parameters. `captureBeyondViewport` takes what lies
+    /// outside the viewport in one call, but the page sees a `resize`, so an
+    /// element that fits goes without it.
+    pub fn capture_params(&self) -> Value {
+        let mut params = serde_json::json!({"format": "png"});
+        match self {
+            Self::Viewport => {}
+            Self::FullPage => params["captureBeyondViewport"] = true.into(),
+            Self::Element(element) => {
+                params["captureBeyondViewport"] = element.exceeds_viewport.into();
+                params["clip"] = serde_json::json!({
+                    "x": element.x, "y": element.y,
+                    "width": element.width, "height": element.height, "scale": 1,
+                });
+            }
+        }
+        params
+    }
+}
+
 /// An element's box in document coordinates, which `Page.captureScreenshot`
 /// clips in whether or not the page is scrolled.
 #[derive(serde::Deserialize)]
@@ -299,19 +320,6 @@ impl CdpClient {
             webpilot::settings::timeouts().cdp_send,
         )
         .await
-    }
-
-    /// Send one CDP command to the session with this id, for a session Chrome
-    /// attached by itself: it has no [`CdpSession`], whose end would detach it.
-    pub async fn send_to(
-        &self,
-        session_id: &str,
-        method: &str,
-        params: Option<Value>,
-    ) -> Result<Value> {
-        let timeout = webpilot::settings::timeouts().cdp_send;
-        self.send_on(Some(session_id), None, method, params, timeout)
-            .await
     }
 
     /// Send one CDP command, optionally scoped to a flat-protocol session, and
@@ -750,10 +758,6 @@ impl CdpSession {
             .await
     }
 
-    pub fn id(&self) -> &str {
-        &self.session_id
-    }
-
     /// Whether Chrome still holds this session: false once it announced the
     /// detach, or the session was dropped.
     pub fn is_alive(&self) -> bool {
@@ -960,28 +964,10 @@ impl CdpSession {
         }
     }
 
-    /// Screenshot (PNG, base64). `captureBeyondViewport` takes what lies outside
-    /// the viewport in one call, but the page sees a `resize`, so an element that
-    /// fits goes without it.
+    /// A PNG of `area`, in base64.
     pub async fn screenshot(&self, area: &ShotArea) -> Result<String> {
-        let mut params = serde_json::json!({"format": "png"});
-        match area {
-            ShotArea::Viewport => {}
-            ShotArea::FullPage => params["captureBeyondViewport"] = true.into(),
-            ShotArea::Element(element) => {
-                params["captureBeyondViewport"] = element.exceeds_viewport.into();
-                params["clip"] = serde_json::json!({
-                    "x": element.x, "y": element.y,
-                    "width": element.width, "height": element.height, "scale": 1,
-                });
-            }
-        }
         let result = self
-            .send_with_timeout(
-                "Page.captureScreenshot",
-                Some(params),
-                std::time::Duration::from_secs(30),
-            )
+            .send("Page.captureScreenshot", Some(area.capture_params()))
             .await?;
         result
             .get("data")

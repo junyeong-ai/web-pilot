@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 
 use crate::output::CommandOutput;
 use crate::transport::LocalTransport;
-use crate::transport::local::{DeviceState, clear_persisted_device, write_persisted_device};
+use crate::transport::local::device::Device;
 
 #[derive(Args)]
 pub struct DeviceArgs {
@@ -40,7 +40,6 @@ pub async fn run(local: &mut LocalTransport, args: DeviceArgs) -> Result<Command
     // policy sink), so gate it here: every subcommand changes emulation — the user
     // agent especially is a spoofing effect a `default deny` policy must forbid.
     crate::policy::enforce_key(webpilot::types::PolicyKey::Device)?;
-    let ctx = local.persisted_context_key().map(str::to_string);
     match args.command {
         DeviceCommand::Set {
             width,
@@ -71,32 +70,24 @@ pub async fn run(local: &mut LocalTransport, args: DeviceArgs) -> Result<Command
                 }
                 .into());
             }
-            let state = DeviceState {
+            let device = Device {
                 width,
                 height,
                 mobile,
                 scale,
                 user_agent,
             };
-            state.apply(local.page()).await?;
-            // Persist so the override (UA especially) survives this process —
-            // re-applied by every later `open`, matching the metrics that
-            // already persist incidentally.
-            write_persisted_device(ctx.as_deref(), &state)?;
-            // Both surfaces carry the COMPLETE applied state — `scale` and the
-            // user agent included. The JSON used to omit `scale` and the human
-            // line used to omit the UA, so neither alone reflected what was
-            // actually emulated. `ua_note` reports default vs custom (the full
-            // UA string is long and page-controlled; the agent set it, so the
-            // confirmation is what it needs, not an echo).
-            let ua_note = match &state.user_agent {
+            local.set_device(&device).await?;
+            // The agent wrote the user agent, so the line confirms it without
+            // repeating it.
+            let ua_note = match &device.user_agent {
                 Some(_) => "custom",
                 None => "default",
             };
             Ok(CommandOutput::Data {
                 json: serde_json::json!({
                     "success": true, "width": width, "height": height,
-                    "mobile": mobile, "scale": scale, "user_agent": state.user_agent,
+                    "mobile": mobile, "scale": scale, "user_agent": device.user_agent,
                 }),
                 human: format!(
                     "Device: {width}x{height} (mobile={mobile}, scale={scale}, user_agent={ua_note})"
@@ -111,33 +102,22 @@ pub async fn run(local: &mut LocalTransport, args: DeviceArgs) -> Result<Command
                     ),
                 }
             })?;
-            let state = DeviceState {
-                width: w,
-                height: h,
-                mobile,
-                scale,
-                user_agent: Some(ua.to_string()),
-            };
-            state.apply(local.page()).await?;
-            write_persisted_device(ctx.as_deref(), &state)?;
+            local
+                .set_device(&Device {
+                    width: w,
+                    height: h,
+                    mobile,
+                    scale,
+                    user_agent: Some(ua.to_string()),
+                })
+                .await?;
             Ok(CommandOutput::Data {
                 json: serde_json::json!({"success": true, "preset": name, "width": w, "height": h}),
                 human: format!("Device: {name} ({w}x{h})"),
             })
         }
         DeviceCommand::Reset => {
-            DeviceState::clear(local.page()).await?;
-            // Drop the persisted emulation so a later `open` doesn't re-apply it.
-            // The live overrides are already cleared above; if the persisted file
-            // can't be removed, say so loudly — leaving it would silently re-apply
-            // the device on the next session, contradicting the reset.
-            clear_persisted_device(ctx.as_deref()).map_err(|e| {
-                webpilot::WebPilotError::Other {
-                    detail: format!(
-                        "live emulation cleared, but removing the persisted device failed (it would re-apply on the next session): {e}"
-                    ),
-                }
-            })?;
+            local.reset_device().await?;
             Ok(CommandOutput::Ok("Device emulation cleared".into()))
         }
     }

@@ -169,7 +169,7 @@ impl LocalTransport {
                 None if opts.full_page => ShotArea::FullPage,
                 None => ShotArea::Viewport,
             };
-            let shot = self.page.screenshot(&area).await;
+            let shot = self.screenshot(&area).await;
             // The page goes back to how it was once the shot is taken, failed or
             // not: no overlay and no scroll outlives the capture that made it.
             let restore = match area {
