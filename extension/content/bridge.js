@@ -989,6 +989,12 @@
     return `Click target is covered by ${describeElement(blocker)}${within}. Close or move what covers it, then capture the page again`;
   }
 
+  // What a point of this frame is measured against, for the transport to place it on
+  // the page.
+  function viewportSize() {
+    return { width: innerWidth, height: innerHeight };
+  }
+
   function prepareClick(msg) {
     const r = resolveIndex(msg.index);
     if (r.error) return r.error;
@@ -1000,7 +1006,7 @@
     let blocker = null;
     // One rect per layout fragment, never the bounding box: the box around a link
     // wrapped over two lines can have its centre in the gap, off the link.
-    for (const [fragment_index, rect] of Array.from(el.getClientRects()).entries()) {
+    for (const rect of el.getClientRects()) {
       const left = Math.max(0, rect.left);
       const right = Math.min(innerWidth, rect.right);
       const top = Math.max(0, rect.top);
@@ -1013,7 +1019,7 @@
       // it; one on an ancestor, as under `pointer-events: none`, does not.
       const hit = deepElementFromPoint(x, y);
       if (hit && composedContains(el, hit)) {
-        point = { fragment_index, x_fraction: (x - rect.left) / rect.width, y_fraction: (y - rect.top) / rect.height };
+        point = { x, y };
         break;
       }
       blocker ??= hit;
@@ -1036,11 +1042,11 @@
       window.navigation?.addEventListener("navigate", effects.onNavigate);
       state.pointerEffects = effects;
     }
-    state.pointerTarget = el;
     const dest = navTarget(el, true);
     return {
       success: true,
-      ...point,
+      point,
+      viewport: viewportSize(),
       navigates: clickNavigates(dest.target),
       frame_navigates: frameNavigates(dest.target),
       opens_context: dest.target === NEW_CONTEXT,
@@ -1852,7 +1858,7 @@
         "drag source and target can't share the viewport — they are in different scroll containers or too far apart to drag in one gesture",
       );
     }
-    return { sx, sy, tx, ty };
+    return { source: { x: sx, y: sy }, target: { x: tx, y: ty }, viewport: viewportSize() };
   }
 
   // ── Dispatcher ───────────────────────────────────────────────────────────
@@ -1885,7 +1891,6 @@
       case "clearPointer":
         finishClick();
         state.pointerEffects = null;
-        state.pointerTarget = null;
         return { success: true };
       case "executeAction":
         return executeAction(msg.action);

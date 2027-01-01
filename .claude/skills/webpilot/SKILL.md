@@ -110,7 +110,7 @@ webpilot frame url "/checkout/"                         # then `frame main` to l
   system dialog that nothing can drive.
 - A click that opens a tab moves later commands to it. A frame stays selected until `frame main`.
 - Keys go to the focused element, and switching to a frame does not focus it.
-- `drag` sends mouse input, which does not trigger HTML5 drag-and-drop handlers.
+- `drag` takes the numbers of two listed elements. A drop zone that is not listed has no number to drag to.
 - A page has 15 seconds to load and an `eval` 30 to finish. `--timeout SECONDS` on `action navigate`, `tab new`,
   `capture --url` or `eval` gives that one more.
 - `eval` prints an object or array as JSON.

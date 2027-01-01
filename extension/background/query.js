@@ -31,7 +31,7 @@ import { whileDrawing } from "./rendering.js";
 // to evaluate in; the CDP `frameId` for frame-scoped calls such as
 // Accessibility.getFullAXTree; the child session both belong to (undefined for
 // the tab's own); and every child session attached on the way, by id, with its
-// parent session and the frame it renders — the chain `frameBoundaries` walks.
+// parent session and the frame it renders — the chain `framePlacement` walks.
 // Null when no context carries the stamp.
 async function resolveFrameWorld(tid, tabId, frameId, world) {
   const contexts = [];
@@ -126,35 +126,59 @@ async function resolveFrameWorld(tid, tabId, frameId, world) {
 
 const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
 
-// Whether `frameId` renders in another process than the tab's main frame: a
-// cross-site iframe, or a frame inside one.
+// Whether another process than the main frame's renders `frameId` or a frame it
+// sits in. Chrome then gives it a session of its own, even one that is back on the
+// main frame's site.
 async function rendersElsewhere(tabId, frameId) {
-  if (frameId === 0) return false;
-  const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null);
-  const processOf = (id) => frames?.find((f) => f.frameId === id)?.processId;
-  const own = processOf(frameId);
-  return own !== undefined && own !== processOf(0);
+  const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null) ?? [];
+  const byId = new Map(frames.map((frame) => [frame.frameId, frame]));
+  const main = byId.get(0)?.processId;
+  for (let frame = byId.get(frameId); frame; frame = byId.get(frame.parentFrameId)) {
+    if (frame.processId !== main) return true;
+  }
+  return false;
 }
 
-// The `<iframe>` boundaries between a resolved frame's session and the tab,
-// innermost first: for each, the session of the document that holds it
-// (undefined for the tab's), the `<iframe>`'s backendNodeId there, and the
-// origin of its content box in that document's viewport — where the child's
-// own viewport starts. Headless `frame_boundaries` is the twin.
-async function frameBoundaries(tid, resolved) {
-  const boundaries = [];
-  for (let sessionId = resolved.sessionId; sessionId; ) {
-    const child = resolved.sessions.get(sessionId);
-    const owner = await cdpSend(tid, "DOM.getFrameOwner", { frameId: child.frameId }, child.parent);
-    const model = await cdpSend(tid, "DOM.getBoxModel", { backendNodeId: owner.backendNodeId }, child.parent);
-    const content = model?.model?.content;
-    if (!Array.isArray(content) || content.length !== 8) {
-      throw Object.assign(new Error("the frame's <iframe> has no layout box"), { code: "InvalidArgument" });
-    }
-    boundaries.push({ sessionId: child.parent, owner: owner.backendNodeId, x: content[0], y: content[1] });
-    sessionId = child.parent;
+// The `<iframe>` that holds `frameId`, as the session of the document it is in
+// reports it: its backendNodeId, and the corners of its content box.
+async function iframeBox(tid, frameId, sessionId) {
+  const owner = (await cdpSend(tid, "DOM.getFrameOwner", { frameId }, sessionId)).backendNodeId;
+  const content = (await cdpSend(tid, "DOM.getBoxModel", { backendNodeId: owner }, sessionId))?.model?.content;
+  if (!Array.isArray(content) || content.length !== 8) {
+    throw thrown(err("InvalidArgument", "the frame's <iframe> has no layout box"));
   }
-  return boundaries;
+  return { owner, content };
+}
+
+// Where the viewport of the active frame sits. The bridge measures points in its
+// own frame's viewport, while a session's hit tests take its document's and input
+// events the tab's: `inSession` and `onPage` turn the one into the others.
+// `boundaries` are the `<iframe>`s between the frame's session and the tab,
+// innermost first: for each, the session of the document that holds it (undefined
+// for the tab's), its backendNodeId there, and the origin of its content box.
+// Headless `FramePlacement` is the twin.
+async function framePlacement(tid, tabId) {
+  const resolved = await resolveFrameWorld(tid, tabId, activeFrameId, "ISOLATED");
+  if (!resolved) throw thrown(err("FrameNotFound", "The frame is unavailable", { selector: String(activeFrameId) }));
+  const { frameId, sessionId, sessions } = resolved;
+  const root = sessionId ? sessions.get(sessionId).frameId === frameId : activeFrameId === 0;
+  const quad = root ? null : (await iframeBox(tid, frameId, sessionId)).content;
+  const boundaries = [];
+  for (let at = sessionId; at; at = sessions.get(at).parent) {
+    const { parent, frameId: child } = sessions.get(at);
+    const { owner, content } = await iframeBox(tid, child, parent);
+    boundaries.push({ sessionId: parent, owner, x: content[0], y: content[1] });
+  }
+  // Along the box's own edges, so that a scaled or rotated <iframe> counts.
+  const inSession = ({ x, y }, { width, height }) => quad ? {
+    x: quad[0] + ((quad[2] - quad[0]) * x) / width + ((quad[6] - quad[0]) * y) / height,
+    y: quad[1] + ((quad[3] - quad[1]) * x) / width + ((quad[7] - quad[1]) * y) / height,
+  } : { x, y };
+  const onPage = (point, viewport) => boundaries.reduce(
+    (at, b) => ({ x: at.x + b.x, y: at.y + b.y }),
+    inSession(point, viewport),
+  );
+  return { frameId, sessionId, boundaries, inSession, onPage };
 }
 
 // The element at `(x, y)` of a session's viewport, as DOM.getNodeForLocation
@@ -569,4 +593,4 @@ async function handleWaitCancel(command) {
   return { type:"Wait", success:true };
 }
 
-export { cdpEval, frameBoundaries, handleDomGet, handleDomSet, handleEval, handleFetch, handleWait, handleWaitCancel, nodeAt, resolveFrameWorld };
+export { cdpEval, framePlacement, handleDomGet, handleDomSet, handleEval, handleFetch, handleWait, handleWaitCancel, nodeAt, resolveFrameWorld };

@@ -289,6 +289,19 @@ pub const REDIR_TARGET: &str = r#"<!doctype html><html><head><title>redir-target
 pub const HELD_LOAD: &str = r#"<!doctype html><html><head><title>held-load</title></head>
 <body><img src="/slow"></body></html>"#;
 
+/// What a pointer can do, in a page small enough for an iframe. Reports into
+/// `window.done`.
+pub const PAD: &str = r#"<!doctype html><html><head><title>pad</title><style>
+body { margin: 0 } #pad > * { position: absolute; width: 60px; height: 30px }
+</style></head><body><div id="pad">
+<button id="press" style="left: 10px; top: 10px" onclick="done.push('pressed')">Press</button>
+<button id="over" style="left: 110px; top: 10px" onmouseenter="done.push('entered')">Over</button>
+<div id="card" tabindex="0" draggable="true" style="left: 10px; top: 60px"
+ ondragstart="event.dataTransfer.setData('text', 'card')">Card</div>
+<div id="bin" tabindex="0" style="left: 110px; top: 60px" ondragover="event.preventDefault()"
+ ondrop="event.preventDefault(); done.push('dropped ' + event.dataTransfer.getData('text'))">Bin</div>
+</div><script>window.done = []</script></body></html>"#;
+
 const CSP_HEADER: &str = "Content-Security-Policy: script-src 'self'\r\n";
 
 /// Minimal HTTP server: serves the fixture page for `/`, the inner document for
@@ -353,6 +366,34 @@ pub fn spawn_server() -> String {
                     let _ = stream.write_all(resp.as_bytes());
                     return;
                 }
+                // `/pad` on the page's own site, scaled, and again inside another
+                // site's iframe: back on the first site, yet below a frame that
+                // renders in a process of its own.
+                let pads = if req.starts_with("GET /padparent") {
+                    Some(format!(
+                        "<!doctype html><h1>pads</h1><iframe src=\"/pad?near\" \
+                         style=\"width:300px;height:150px;transform:scale(.5)\"></iframe>\
+                         <iframe src=\"http://localhost:{port}/padmiddle\" \
+                         style=\"width:400px;height:250px\"></iframe>"
+                    ))
+                } else if req.starts_with("GET /padmiddle") {
+                    Some(format!(
+                        "<!doctype html><p>middle</p><iframe src=\"http://127.0.0.1:{port}/pad?deep\" \
+                         style=\"width:300px;height:150px\"></iframe>"
+                    ))
+                } else {
+                    None
+                };
+                if let Some(body) = pads {
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                    return;
+                }
                 if req.starts_with("GET /many") {
                     let mut body = String::from("<!doctype html><html><body>");
                     for i in 0..1200 {
@@ -406,7 +447,9 @@ pub fn spawn_server() -> String {
                     );
                     return;
                 }
-                let (body, extra_headers) = if req.starts_with("GET /twoframes") {
+                let (body, extra_headers) = if req.starts_with("GET /pad") {
+                    (PAD, "")
+                } else if req.starts_with("GET /twoframes") {
                     (TWOFRAMES, "")
                 } else if req.starts_with("GET /framed2") {
                     (FRAMED2, "")
@@ -841,6 +884,37 @@ pub fn assert_navigation_wait_contract(run: impl Fn(&[&str]) -> Output, base: &s
         "a reported navigation is not reported again: {}",
         stdout(&reported)
     );
+}
+
+/// A click, a hover and a drag land on the element the bridge measured, whatever
+/// frame it is in.
+pub fn assert_pointer_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
+    let ok = |args: &[&str]| {
+        let output = run(args);
+        assert_eq!(code(&output), 0, "{args:?}: {}", stdout(&output));
+        stdout(&output)
+    };
+    ok(&["action", "navigate", &format!("{base}/padparent")]);
+    for frame in ["/pad?near", "/pad?deep"] {
+        wait_for(std::time::Duration::from_secs(10), frame, || {
+            (code(&run(&["frame", "url", frame])) == 0).then_some(())
+        });
+        let page: serde_json::Value = serde_json::from_str(&ok(&["capture"])).unwrap();
+        let index = |id: &str| {
+            let elements = page["elements"].as_array().unwrap();
+            let element = elements.iter().find(|element| element["id"] == id);
+            element.unwrap_or_else(|| panic!("#{id}: {page}"))["index"].to_string()
+        };
+        ok(&["action", "click", &index("press")]);
+        ok(&["action", "hover", &index("over")]);
+        ok(&["action", "drag", &index("card"), &index("bin")]);
+        let done = ok(&["eval", "done.join()"]);
+        assert!(
+            done.contains("pressed,entered,dropped card"),
+            "{frame}: {done}"
+        );
+        ok(&["frame", "main"]);
+    }
 }
 
 /// A command that names a tab acts there, in view or not, and leaves the pinned tab
