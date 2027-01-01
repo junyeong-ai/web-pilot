@@ -198,7 +198,7 @@ claude mcp add webpilot -- webpilot mcp     # Claude Code
 
 - 페이지를 읽고 조작하는 `browser_*` 툴 23개를 제공합니다. 쿠키, 세션, 기기, 정책은 CLI에서만 다룹니다.
 - 동작 툴은 화면에 보이는 요소와 새로 생긴 요소를 함께 돌려줍니다. 필요 없으면 `capture: false`를 넘기세요.
-- **여러 에이전트가 서버 하나를 함께 쓸 때**는 각자 `browser_tabs`로 새 탭을 열고 그 ID를 `tab` 인자로 넘기세요. 쿠키까지 나누려면 서버마다 다른 `--context`를 줍니다.
+- **여러 에이전트가 같은 Chrome을 쓸 때**는 서버가 하나든 여럿이든 각자 `browser_tabs`로 새 탭을 열고 그 ID를 `tab` 인자로 넘기세요. 쿠키까지 나누려면 서버마다 다른 `--context`를 줍니다.
 - MCP 2026-07-28, 2025-11-25, 2025-06-18을 지원합니다.
 
 ### 구조
@@ -300,6 +300,7 @@ curl -fsSL https://raw.githubusercontent.com/junyeong-ai/web-pilot/main/scripts/
 | `NoPinnedTab` (브라우저 모드) | `capture`로 보고 있는 탭을 빌리거나 URL 열기 |
 | `VersionMismatch` | `webpilot setup extension` 실행 후 확장 새로고침 |
 | `OutcomeUnknown` | 이미 실행됐을 수 있으니 재시도 전에 `capture`로 확인 |
+| 브라우저 모드가 다른 브라우저나 프로필에서 동작 | 먼저 연결된 쪽입니다. 그 브라우저를 종료하거나 그쪽 확장을 끄기 |
 | 브라우저 모드 실패 원인이 안 보임 | 아래 `host.log` 확인 |
 
 ```bash

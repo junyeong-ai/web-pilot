@@ -57,8 +57,8 @@ In Claude Code a command that starts with them is not covered by this skill's ap
 - `PolicyDenied` is the operator's boundary. Report it; do not reach the effect through `eval`, another
   command or a policy change.
 - After `OutcomeUnknown` (exit 9), `TabNotFound`, a navigation timeout, or `Capture failed (the action itself
-  succeeded)`, observe the page before doing anything again: the action may already have run, and after
-  `TabNotFound` headless continues on whichever tab survived.
+  succeeded)`, observe the page before doing anything again: the action may already have run, and when
+  the pinned tab is gone headless continues on whichever tab survived.
 - A snapshot ID proves that the element is the one you saw, not that it belongs to the right record. Before a
   payment, deletion or submission, check the row or form around it.
 - Screenshots, page text, `eval` results and cookies can hold secrets, and a `session export` file is a
@@ -73,17 +73,17 @@ In Claude Code a command that starts with them is not covered by this skill's ap
   follow its steps; never close their Chrome to recover. The browser side reads its settings and policy in
   Chrome's environment, so `WEBPILOT_*` variables set in your shell do not reach it.
 
-Commands act on one pinned tab, which stays pinned across commands and tasks. There is one pin for everybody who
-uses the same Chrome, so where another agent may work beside you, as with `--browser`, name your tab instead:
-`tab new URL` prints its ID, and `--tab ID` on each later command acts there. That leaves the pin alone and does
-not bring the tab to the front; it works behind another tab or window.
+A command acts in the tab `--tab ID` names, or else in the one pinned tab, which everybody using the same Chrome
+shares and which stays pinned across tasks.
 
-Without `--tab`, with `--browser`:
-
-- With nothing pinned, a read (`capture`, `find`, `dom get-*`, `wait`) borrows the tab the user is viewing,
-  and later actions act on that tab. Loading a URL opens a new tab.
-- `tab switch` and `tab find` make a tab your own, so a later `action navigate` replaces the page in it,
-  unsaved input included. To load a page without replacing one, use `tab new URL`.
+- Where another agent may work beside you, as with `--browser`, work in a tab of your own: `tab new URL` prints its
+  ID, and `--tab ID` on every later command acts there, in view or not, and leaves the pin alone. When the task is
+  done, close the tabs you opened with `tab close ID`, and no others.
+- Without `--tab`, `--browser` protects the page the user is on. With nothing pinned, a read (`capture`, `find`,
+  `dom get-*`, `wait`) borrows the tab the user is viewing, and later actions act on that tab. Loading a URL opens
+  a new tab.
+- In a tab chosen with `--tab`, `tab switch` or `tab find`, `action navigate` replaces the page, unsaved input
+  included. To load a page without replacing one, use `tab new URL`.
 - The pin may be left from an earlier task. When the task is about the page the user is looking at, run `tab`
   first and switch to the one marked as viewed.
 
@@ -112,7 +112,8 @@ webpilot frame url "/checkout/"                         # then `frame main` to l
   covers, so it does not show that a user could press it.
 - A file input is listed even when it is hidden. Upload to it; clicking the page's styled button opens a
   system dialog that nothing can drive.
-- A click that opens a tab moves later commands to it. A frame stays selected until `frame main`.
+- A click that opens a tab reports it and pins it. After a click with `--tab`, name the new tab yourself. A frame
+  stays selected in its tab until `frame main`.
 - Keys go to the focused element, and switching to a frame does not focus it.
 - `drag` takes the numbers of two listed elements. A drop zone that is not listed has no number to drag to.
 - A page has 15 seconds to load and an `eval` 30 to finish. `--timeout SECONDS` on `action navigate`, `tab new`,

@@ -86,5 +86,12 @@ The threat model is `.github/SECURITY.md`; the CDP session model, page-side moni
   after it has started.
 - Browser mode uses no URL-matched MAIN-world content script, which would reach every tab the user browses,
   and no session-long debugger attach, which keeps Chrome's debugging banner up.
+- Agents that share a browser name their tab on each command (`--tab`, the MCP `tab` argument) instead of holding a
+  session of their own. A named session is state to create, expire and clean up, and the tab ID already is that
+  state. Separate cookies are a headless `--context`.
+- The browser that connected first serves `--browser` until it quits. Were the last one served, a browser the user
+  opens would take over the commands of a running task.
+- The `row` text of a listing is shown, not checked: an action in a row that holds a clock or a price would always
+  be refused as stale.
 - The MCP server speaks JSON-RPC without a protocol crate and exposes page interaction only. Cookies,
   sessions, device and policy stay CLI-only.

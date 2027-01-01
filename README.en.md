@@ -198,7 +198,7 @@ For other MCP hosts, register it like this. `args` also takes `--browser` or `--
 
 - It offers 23 `browser_*` tools for reading and operating pages. Cookies, sessions, devices and policy stay in the CLI.
 - Action tools return the elements in view and the ones the action added. Pass `capture: false` to skip that.
-- **When several agents share one server**, each opens its own tab with `browser_tabs` and passes that ID as `tab`. To separate cookies too, give each server its own `--context`.
+- **When several agents use the same Chrome**, through one server or several, each opens its own tab with `browser_tabs` and passes that ID as `tab`. To separate cookies too, give each server its own `--context`.
 - It supports MCP 2026-07-28, 2025-11-25 and 2025-06-18.
 
 ### How it fits together
@@ -300,6 +300,7 @@ Check the connection with `webpilot status` first, and add `-v` for detailed log
 | `NoPinnedTab` (browser mode) | Borrow the tab you are viewing with `capture`, or load a URL |
 | `VersionMismatch` | Run `webpilot setup extension`, then reload the extension |
 | `OutcomeUnknown` | It may already have run; check with `capture` before retrying |
+| Browser mode acts in another browser or profile | That one connected first. Quit it, or turn its extension off |
 | Browser mode fails without a reason | Read `host.log`, below |
 
 ```bash
