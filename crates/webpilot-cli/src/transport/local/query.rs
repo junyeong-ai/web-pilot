@@ -128,10 +128,12 @@ impl LocalTransport {
         let form = self.eval_form(code).await?;
         // Without a context to run in nothing was sent, so the outcome is known.
         self.active_context_id().await?;
-        let val = self.eval_in_active(&form).await;
+        let limit = self.page_limit(webpilot::settings::timeouts().cdp_send);
+        let val = self.eval_in_active_within(&form, limit).await;
         match val {
             Ok(v) => Ok(ResponseData::Eval {
                 success: true,
+                tab_id: Some(self.target_id.clone()),
                 // `v` is a `serde_json::Value`, which always serializes — a silent
                 // `"null"` fallback would mask an impossible failure, so `expect`
                 // it loud (the project rule: never `unwrap_or_default` a
@@ -141,6 +143,7 @@ impl LocalTransport {
             }),
             Err(e) => Ok(ResponseData::Eval {
                 success: false,
+                tab_id: Some(self.target_id.clone()),
                 result: None,
                 error: Some(super::unconfirmed_effect(e, "eval")),
             }),

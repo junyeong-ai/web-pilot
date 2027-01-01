@@ -114,7 +114,7 @@ pub async fn run() -> Result<CommandOutput> {
     // actionable hint; the generic transport error would erase it before the only
     // code that reads it.
     let request = Request::new(1, Command::Status);
-    let raw = match ipc::send_request(&serde_json::to_value(&request)?).await {
+    let raw = match ipc::send_request(&request).await {
         Ok(raw) => raw,
         Err(e) => return Ok(diagnose(&e)),
     };
@@ -135,7 +135,7 @@ pub async fn run() -> Result<CommandOutput> {
 fn diagnose(error: &IpcError) -> CommandOutput {
     let (msg, hint) = match error {
         IpcError::Unconfirmed { source } => return diagnose(source),
-        IpcError::HostNotRunning(path) => {
+        IpcError::HostNotRunning => {
             let hint = match check_nm_manifest() {
                 ManifestState::NotFound => {
                     "  NM manifest not found.\n  Run: webpilot setup nm-host".into()
@@ -152,11 +152,11 @@ fn diagnose(error: &IpcError) -> CommandOutput {
                     crate::assets::expected_extension_id()
                 ),
                 ManifestState::Ok => {
-                    "  NM manifest OK. Ensure the extension is loaded and active in your browser."
+                    "  NM manifest OK. Start Chrome, and check that the WebPilot extension is on."
                         .into()
                 }
             };
-            (format!("Host not running (socket: {path})"), hint)
+            (format!("{error}."), hint)
         }
         IpcError::Timeout => (
             "Timed out waiting for host response.".into(),

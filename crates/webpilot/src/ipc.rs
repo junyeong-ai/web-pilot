@@ -1,10 +1,13 @@
 //! Unix Domain Socket IPC between CLI (client) and Host (server).
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+
+use crate::protocol::{Command, Request};
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -12,8 +15,10 @@ pub enum IpcError {
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("host not running (socket not found at {0})")]
-    HostNotRunning(String),
+    /// Nothing listens on the socket. Chrome starts the host for the extension and
+    /// takes it along when it quits, leaving the socket file behind.
+    #[error("Chrome is not running, or its WebPilot extension is not connected")]
+    HostNotRunning,
     #[error("connection closed")]
     ConnectionClosed,
     #[error("request outcome unconfirmed: {source}")]
@@ -26,18 +31,24 @@ pub fn socket_path() -> PathBuf {
     crate::dirs::socket_path()
 }
 
-fn ipc_timeout() -> Duration {
-    crate::settings::timeouts().ipc_response
+/// How long to wait for the reply to `command`, its own time limit included.
+pub fn reply_timeout(command: &Command) -> Duration {
+    crate::settings::timeouts().ipc_response + command.time_limit().unwrap_or_default()
 }
 
-async fn send_to(path: &Path, request: &serde_json::Value) -> Result<serde_json::Value, IpcError> {
-    if !path.exists() {
-        return Err(IpcError::HostNotRunning(path.display().to_string()));
-    }
-
+async fn send_to(
+    path: &Path,
+    request: &serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, IpcError> {
     let mut dispatched = false;
-    let outcome = tokio::time::timeout(ipc_timeout(), async {
-        let stream = UnixStream::connect(path).await?;
+    let outcome = tokio::time::timeout(timeout, async {
+        let stream = UnixStream::connect(path)
+            .await
+            .map_err(|e| match e.kind() {
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused => IpcError::HostNotRunning,
+                _ => IpcError::Io(e),
+            })?;
         let (reader, mut writer) = stream.into_split();
 
         let mut payload = serde_json::to_vec(request)?;
@@ -64,7 +75,7 @@ async fn send_to(path: &Path, request: &serde_json::Value) -> Result<serde_json:
         }
         if line.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(IpcError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+                ErrorKind::InvalidData,
                 format!("host response exceeds the {MAX_RESPONSE_BYTES}-byte limit"),
             )));
         }
@@ -87,8 +98,9 @@ async fn send_to(path: &Path, request: &serde_json::Value) -> Result<serde_json:
     }
 }
 
-pub async fn send_request(request: &serde_json::Value) -> Result<serde_json::Value, IpcError> {
-    send_to(&socket_path(), request).await
+pub async fn send_request(request: &Request) -> Result<serde_json::Value, IpcError> {
+    let timeout = reply_timeout(&request.command);
+    send_to(&socket_path(), &serde_json::to_value(request)?, timeout).await
 }
 
 /// Bind the IPC server (Host side). Removes any stale socket file.
@@ -148,17 +160,21 @@ mod tests {
                 serde_json::json!({"request": 1})
             );
         });
-        let error = send_to(&path, &serde_json::json!({"request": 1}))
+        let timeout = Duration::from_secs(5);
+        let error = send_to(&path, &serde_json::json!({"request": 1}), timeout)
             .await
             .unwrap_err();
         assert!(
             matches!(error, IpcError::Unconfirmed { source } if matches!(*source, IpcError::ConnectionClosed))
         );
         peer.await.unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(matches!(
-            send_to(&path, &serde_json::json!({})).await,
-            Err(IpcError::HostNotRunning(_))
-        ));
+        // The host is gone, and with it the listener: first its socket stays behind.
+        for _ in 0..2 {
+            assert!(matches!(
+                send_to(&path, &serde_json::json!({}), timeout).await,
+                Err(IpcError::HostNotRunning)
+            ));
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

@@ -400,6 +400,12 @@ pub fn spawn_server() -> String {
                         stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
                     return;
                 }
+                if req.starts_with("GET /empty503") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                }
                 let (body, extra_headers) = if req.starts_with("GET /twoframes") {
                     (TWOFRAMES, "")
                 } else if req.starts_with("GET /framed2") {
@@ -835,4 +841,44 @@ pub fn assert_navigation_wait_contract(run: impl Fn(&[&str]) -> Output, base: &s
         "a reported navigation is not reported again: {}",
         stdout(&reported)
     );
+}
+
+/// A command that names a tab acts there, in view or not, and leaves the pinned tab
+/// pinned; a new tab that fails to load is closed and leaves it pinned too.
+pub fn assert_tab_contract(run: impl Fn(&[&str]) -> Output, base: &str) {
+    let open = |path: &str| {
+        let output = run(&["tab", "new", &format!("{base}{path}")]);
+        serde_json::from_str::<serde_json::Value>(&stdout(&output)).unwrap()
+    };
+    let pinned_at = |path: &str| {
+        let status = stdout(&run(&["status"]));
+        assert!(status.contains(path), "pinned elsewhere: {status}");
+    };
+    let behind = open("/second")["id"].as_str().unwrap().to_owned();
+    let pinned = open("/controls")["id"].as_str().unwrap().to_owned();
+
+    // Chrome draws no frame of a tab that is not in view, unless it is made to.
+    let drawn = run(&[
+        "--tab",
+        &behind,
+        "eval",
+        "new Promise((done) => requestAnimationFrame(() => done(location.pathname)))",
+    ]);
+    assert!(
+        code(&drawn) == 0 && stdout(&drawn).contains("/second"),
+        "{}",
+        stdout(&drawn)
+    );
+    pinned_at("/controls");
+
+    let failed = open("/empty503")["error"].take();
+    assert_eq!(failed["code"], "NavigationFailed", "{failed}");
+    assert_eq!(failed["pinned_tab"], *pinned, "{failed}");
+    assert!(
+        failed["message"].as_str().unwrap().contains("HTTP 503"),
+        "{failed}"
+    );
+    pinned_at("/controls");
+    let gone = run(&["--tab", failed["closed_tab"].as_str().unwrap(), "eval", "1"]);
+    assert_eq!(code(&gone), 4, "{}", stdout(&gone));
 }

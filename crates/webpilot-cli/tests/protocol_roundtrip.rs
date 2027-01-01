@@ -67,6 +67,7 @@ fn capture_command_uses_include_list() {
         },
         url: Some("https://example.com".into()),
         accept_dialogs: false,
+        timeout_ms: None,
     };
     let v = serde_json::to_value(&cmd).unwrap();
     assert_eq!(v["type"], "Capture");
@@ -126,7 +127,13 @@ fn dom_property_attr_carries_name() {
 
 #[test]
 fn request_envelope_serializes_id_and_command() {
-    let req = Request::new(42, Command::Eval { code: "1+1".into() });
+    let req = Request::new(
+        42,
+        Command::Eval {
+            code: "1+1".into(),
+            timeout_ms: None,
+        },
+    );
     let v = serde_json::to_value(&req).unwrap();
     assert_eq!(v["id"], 42);
     assert_eq!(v["command"]["type"], "Eval");
@@ -149,12 +156,17 @@ fn command_policy_key_gates_by_effect() {
             },
             capture: false,
             accept_dialogs: false,
+            timeout_ms: None,
         }
         .policy_key(),
         Some(PolicyKey::Click)
     );
     assert_eq!(
-        Command::Eval { code: "x".into() }.policy_key(),
+        Command::Eval {
+            code: "x".into(),
+            timeout_ms: None
+        }
+        .policy_key(),
         Some(PolicyKey::Eval)
     );
     assert_eq!(
@@ -177,6 +189,7 @@ fn command_policy_key_gates_by_effect() {
             opts: Default::default(),
             url: Some("http://x".into()),
             accept_dialogs: false,
+            timeout_ms: None,
         }
         .policy_key(),
         Some(PolicyKey::Navigate),
@@ -184,7 +197,8 @@ fn command_policy_key_gates_by_effect() {
     );
     assert_eq!(
         Command::TabNew {
-            url: "http://x".into()
+            url: "http://x".into(),
+            timeout_ms: None,
         }
         .policy_key(),
         Some(PolicyKey::Navigate),
@@ -283,6 +297,7 @@ fn command_policy_key_gates_by_effect() {
             opts: Default::default(),
             url: None,
             accept_dialogs: false,
+            timeout_ms: None,
         }
         .policy_key(),
         None,
@@ -341,6 +356,7 @@ fn every_command_round_trips_with_a_stable_wire_shape_and_gate() {
             opts: CaptureOpts::default(),
             url: None,
             accept_dialogs: false,
+            timeout_ms: None,
         },
         Command::Action {
             snapshot_id: None,
@@ -350,8 +366,12 @@ fn every_command_round_trips_with_a_stable_wire_shape_and_gate() {
             },
             capture: false,
             accept_dialogs: false,
+            timeout_ms: None,
         },
-        Command::Eval { code: "1".into() },
+        Command::Eval {
+            code: "1".into(),
+            timeout_ms: None,
+        },
         Command::Wait {
             request_id: None,
             condition: WaitCondition::Navigation,
@@ -365,6 +385,7 @@ fn every_command_round_trips_with_a_stable_wire_shape_and_gate() {
         Command::TabSwitch { tab_id: "t".into() },
         Command::TabNew {
             url: "http://x/".into(),
+            timeout_ms: None,
         },
         Command::TabClose { tab_id: "t".into() },
         Command::DomSet {
@@ -478,6 +499,7 @@ fn response_action_carries_typed_error() {
         id: 1,
         result: ResponseData::Action {
             success: false,
+            tab_id: None,
             error: Some(WebPilotError::ElementNotFound {
                 requested: 5,
                 available: 3,

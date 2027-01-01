@@ -26,6 +26,10 @@ pub use local::LocalTransport;
 /// Send a typed `Command`, await typed `ResponseData`. Errors are
 /// `WebPilotError` — no message-string inspection on the caller side.
 pub trait Transport: Send {
+    /// Send the commands that follow to `tab` rather than to the pinned tab, which
+    /// stays pinned (`Request::tab`).
+    fn act_in(&mut self, tab: Option<String>);
+
     fn send(
         &mut self,
         command: Command,
@@ -56,6 +60,7 @@ pub async fn navigate_to<T: Transport>(
             action: Action::Navigate { url },
             capture: false,
             accept_dialogs: false,
+            timeout_ms: None,
         })
         .await?
     {
@@ -63,6 +68,7 @@ pub async fn navigate_to<T: Transport>(
             success,
             error,
             downloads,
+            tab_id: _,
             dom: _,
             url_changed: _,
             new_tab: _,

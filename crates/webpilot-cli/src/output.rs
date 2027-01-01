@@ -5,7 +5,7 @@
 //! structured `WebPilotError` — there is no message-string parsing.
 
 use webpilot::WebPilotError;
-use webpilot::types::{DomSnapshot, line_safe, line_safe_clip};
+use webpilot::types::{DomSnapshot, line_safe_clip};
 
 /// Text is the default whether or not stdout is a terminal: an agent's shell
 /// tool reads a pipe, and the text render is the form written for it. JSON is
@@ -126,12 +126,9 @@ pub(crate) fn dom_extra_lines(extra: &serde_json::Map<String, serde_json::Value>
     // the working tab MOVED to a freshly opened one (a click that opened a popup),
     // not that the same tab navigated.
     if let Some(tab) = extra.get("new_tab") {
-        let field = |key| tab.get(key).and_then(|v| v.as_str()).unwrap_or_default();
-        lines.push(format!(
-            "New tab {}: {}",
-            line_safe(field("id")),
-            line_safe_clip(field("url"), 200)
-        ));
+        let tab: webpilot::types::TabInfo = serde_json::from_value(tab.clone())
+            .expect("`new_tab` is serialized from `TabInfo` by the handler that set it");
+        lines.push(tab.opened_line());
     }
     // A download leaves the page exactly where it was, so the snapshot alone
     // reads as a command that did nothing.
@@ -327,11 +324,13 @@ mod tests {
         // text path must render its URL, not leave it to the JSON channel alone.
         let extra = json!({
             "page_url": "http://x/popup",
-            "new_tab": { "id": "T1", "url": "http://x/popup", "title": "p" },
+            "new_tab": { "id": "T1", "url": "http://x/popup", "title": "p", "pinned": true },
         });
         let lines = dom_extra_lines(extra.as_object().unwrap());
         assert!(
-            lines.iter().any(|l| l == "New tab T1: http://x/popup"),
+            lines
+                .iter()
+                .any(|l| l == "New tab T1 opened: http://x/popup (later commands act there)"),
             "new_tab must reach the text channel: {lines:?}"
         );
         // No popup → no phantom line.

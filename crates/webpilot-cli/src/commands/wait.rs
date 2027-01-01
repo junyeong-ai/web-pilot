@@ -1,8 +1,11 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use clap::Args;
 use webpilot::protocol::{Command, ResponseData};
 use webpilot::wait::WaitCondition;
 
+use super::{seconds, whole_ms};
 use crate::output::CommandOutput;
 use crate::transport::{Transport, lift_error};
 
@@ -11,27 +14,16 @@ pub struct WaitArgs {
     #[command(subcommand)]
     pub condition: WaitCondition,
 
-    /// Timeout in seconds.
-    #[arg(long, global = true, default_value_t = 10)]
-    pub timeout: u64,
+    /// How long to wait.
+    #[arg(long, global = true, value_name = "SECONDS", value_parser = seconds, default_value = "10")]
+    pub timeout: Duration,
 }
 
 pub async fn run<T: Transport>(transport: &mut T, args: WaitArgs) -> Result<CommandOutput> {
-    // The CLI flag is whole seconds; the wire (and the MCP surface) speak
-    // milliseconds.
-    dispatch(
-        transport,
-        args.condition,
-        args.timeout.saturating_mul(1000),
-        None,
-    )
-    .await
+    dispatch(transport, args.condition, whole_ms(args.timeout), None).await
 }
 
-/// Send a wait with a millisecond timeout — the wire-native unit. The CLI
-/// converts its seconds flag here; the MCP `browser_wait` tool passes its
-/// `timeout_ms` straight through, so a sub-second request isn't rounded up to a
-/// whole second by detouring through the seconds-based `WaitArgs`.
+/// Send a wait. `request_id` lets an MCP client cancel it.
 pub async fn dispatch<T: Transport>(
     transport: &mut T,
     condition: WaitCondition,

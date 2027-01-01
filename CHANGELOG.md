@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--tab ID` makes a command act in that tab, whichever one is pinned, and leaves
+  the pin and the tab in view as they are. Agents that share a Chrome shared its
+  one pin, so a command of one could act on the page of another. Action and `eval`
+  results name the tab they ran in.
+- `--timeout SECONDS` on `action navigate`, `back`, `forward`, `reload`, `tab new`,
+  `capture --url` and `eval`, and `timeout_ms` on the matching MCP tools. A page
+  that needs more than the configured 15 seconds could not be opened.
+- `find --click --capture` and `--fill --capture` return the page after the action,
+  as `action --capture` does. The MCP `browser_find` tool does so by default.
+
+### Changed
+
+- `--snapshot-id` is refused on an action that takes no element number. It was
+  ignored, although it reads as a guard.
+- `capture --include` also takes its parts separated by commas.
+
 ### Fixed
 
 - A page keeps the device `device set` or `device preset` gave it until `device
@@ -15,6 +33,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the scroll position of what only the narrow layout scrolls, and sent its own
   requests under the real user agent. A command could also run before the layout
   had changed back.
+- A tab that is not in view works in browser mode. Chrome draws no frame of it, so
+  a page that renders on animation frames stayed blank and each pointer move took 5
+  seconds.
+- A `tab new` that fails says that its tab was closed and which tab commands act on.
+- `NavigationFailed` gives the HTTP status of an error response without a body, and a
+  command on a page that did not load says so instead of `Bridge not loaded`.
+- A navigation in browser mode no longer fails for an error of the one before it.
+- `wait --timeout` above 60 seconds is kept in browser mode.
+- A failed connection to the user's Chrome says that Chrome is not running or its
+  extension is off, not `Connection refused`.
 
 ## [0.16.0] - 2026-12-25
 

@@ -115,6 +115,10 @@ pub struct LocalTransport {
     /// The cross-site iframes of the bound page this transport has attached,
     /// by frame id (`frames`). Dropped with the binding.
     pub(crate) remote_frames: Mutex<HashMap<String, Arc<RemoteFrame>>>,
+    /// The tab commands act in, when it is not the pinned one (`Request::tab`).
+    tab: Option<String>,
+    /// The limit the running command's caller set (`Command::time_limit`).
+    time_limit: Option<std::time::Duration>,
     /// Active frame for evaluation. `None` means the page's main world.
     pub(crate) active_frame_id: Arc<Mutex<Option<String>>>,
     /// Whether the console / network monitors are armed. Their hooks live on
@@ -179,8 +183,9 @@ impl DownloadBehavior {
 impl LocalTransport {
     /// Connect to a headless Chrome (launching one if needed) and resolve a
     /// page target. When `context_name` is `Some`, attaches to that context's
-    /// page (creating the context on first call).
-    pub async fn open(context_name: Option<&str>) -> Result<Self> {
+    /// page (creating the context on first call); `tab` names the page to act in
+    /// instead of the pinned one.
+    pub async fn open(context_name: Option<&str>, tab: Option<&str>) -> Result<Self> {
         let ws_url = session::ensure_session().await?;
         // Chrome can exit between `ensure_session`'s liveness check and this
         // connect, leaving a stale URL. A connect failure there means the
@@ -212,7 +217,7 @@ impl LocalTransport {
 
         let dialogs = DialogDesk::new(webpilot::settings::get().chrome.accept_dialogs);
         let (mut attached, browser_context_id, target_id, context_lock, pin_vanished) =
-            resolve_target(&browser, context_name, &dialogs).await?;
+            resolve_target(&browser, context_name, tab, &dialogs).await?;
 
         // Prime the page: spawn its context listener, register the bridge world,
         // resolve the main frame, re-emit contexts. `attach_to_page` already
@@ -254,6 +259,8 @@ impl LocalTransport {
             frame_contexts,
             bridge_contexts,
             remote_frames: Mutex::new(HashMap::new()),
+            tab: tab.map(str::to_owned),
+            time_limit: None,
             active_frame_id: Arc::new(Mutex::new(restored_active)),
             console_monitoring: Arc::new(AtomicBool::new(console_armed)),
             network_monitoring: Arc::new(AtomicBool::new(network_armed)),
@@ -271,6 +278,12 @@ impl LocalTransport {
 
     pub(crate) fn persisted_context_key(&self) -> Option<&str> {
         self.browser_context_id.as_deref()
+    }
+
+    /// How long the running command waits for a page: as long as its caller
+    /// said, or else as configured.
+    pub(super) fn page_limit(&self, configured: std::time::Duration) -> std::time::Duration {
+        self.time_limit.unwrap_or(configured)
     }
 
     pub fn page(&self) -> &CdpSession {
@@ -499,8 +512,21 @@ impl LocalTransport {
     /// Evaluate a page expression in the active MAIN-world context (`eval`,
     /// `frame find`, readyState/title probes).
     pub(super) async fn eval_in_active(&self, expression: &str) -> Result<Value> {
+        let limit = webpilot::settings::timeouts().cdp_send;
+        self.eval_in_active_within(expression, limit).await
+    }
+
+    /// As `eval_in_active`, for an expression that may run for up to `limit`.
+    pub(super) async fn eval_in_active_within(
+        &self,
+        expression: &str,
+        limit: std::time::Duration,
+    ) -> Result<Value> {
         let cid = self.active_context_id().await?;
-        match self.eval_in_context(expression, cid.as_ref(), true).await {
+        match self
+            .eval_in_context_with_timeout(expression, cid.as_ref(), true, limit)
+            .await
+        {
             Ok(result) => Ok(decode_eval_result(&result)),
             Err(e) if is_stale_context(&e) => {
                 // The active frame's MAIN-world context was destroyed by a
@@ -518,7 +544,7 @@ impl LocalTransport {
                 }
                 let fresh = self.active_context_id().await?;
                 let result = self
-                    .eval_in_context(expression, fresh.as_ref(), true)
+                    .eval_in_context_with_timeout(expression, fresh.as_ref(), true, limit)
                     .await?;
                 Ok(decode_eval_result(&result))
             }
@@ -631,7 +657,8 @@ impl LocalTransport {
         if want.is_empty() {
             return;
         }
-        let deadline = std::time::Instant::now() + webpilot::settings::timeouts().navigation;
+        let deadline =
+            std::time::Instant::now() + self.page_limit(webpilot::settings::timeouts().navigation);
         loop {
             if std::time::Instant::now() >= deadline || !self.holds_scoped_frame().await {
                 return;
@@ -664,7 +691,8 @@ impl LocalTransport {
     /// the pre-click document, since an iframe-internal navigation never touches
     /// the top URL the main settle watches. Bounded by the navigation budget.
     async fn await_live_active_frame_context(&self, before: Option<String>) {
-        let deadline = std::time::Instant::now() + webpilot::settings::timeouts().navigation;
+        let deadline =
+            std::time::Instant::now() + self.page_limit(webpilot::settings::timeouts().navigation);
         loop {
             if std::time::Instant::now() >= deadline || !self.holds_scoped_frame().await {
                 return;
@@ -804,7 +832,7 @@ impl LocalTransport {
         // sent: the `Page.navigate` reply, each settle probe and each poll wait
         // only for what remains of it, so `timeouts.navigation` is the longest a
         // navigation takes.
-        let navigation = webpilot::settings::timeouts().navigation;
+        let navigation = self.page_limit(webpilot::settings::timeouts().navigation);
         let deadline = std::time::Instant::now() + navigation;
 
         // `Page.navigate` outcomes:
@@ -840,9 +868,15 @@ impl LocalTransport {
                         });
                     }
                     Some(reason) if !reason.is_empty() => {
+                        let mut reason = reason.to_string();
+                        if reason == EMPTY_ERROR_RESPONSE
+                            && let Some(status) = self.error_page_status().await
+                        {
+                            reason.push_str(&format!(" (HTTP {status} with an empty body)"));
+                        }
                         return Err(WebPilotError::NavigationFailed {
                             url: url.to_string(),
-                            reason: reason.to_string(),
+                            reason,
                         }
                         .into());
                     }
@@ -987,6 +1021,21 @@ impl LocalTransport {
         }
     }
 
+    /// The HTTP status behind the error page Chrome shows for a response that had
+    /// none of its own. The page replaces the document just after the navigation is
+    /// answered.
+    async fn error_page_status(&self) -> Option<u64> {
+        let deadline = tokio::time::Instant::now() + PROBE;
+        while tokio::time::Instant::now() < deadline {
+            let status = evaluate(&self.page, ERROR_PAGE_STATUS_JS, None, true, PROBE).await;
+            if let Some(status) = status.ok().and_then(|v| v.get("value")?.as_u64()) {
+                return Some(status);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        None
+    }
+
     /// End a navigation that outlasted its budget. The load is stopped first: a
     /// load still waiting on its server holds every renderer-bound command —
     /// `Page.getFrameTree` and `Runtime.evaluate` on this session, `Page.enable`
@@ -1066,8 +1115,13 @@ impl LocalTransport {
     /// anchor is not needed here: it only breaks the tie on a context's first
     /// command, which leaves a pin behind for every command after it.
     async fn reconcile_binding(&mut self) -> Result<()> {
-        let (target_id, vanished) =
-            pick_active_target(&self.browser, self.browser_context_id.as_deref(), None).await?;
+        let (target_id, vanished) = pick_active_target(
+            &self.browser,
+            self.browser_context_id.as_deref(),
+            self.tab.as_deref(),
+            None,
+        )
+        .await?;
         if target_id == self.target_id {
             self.browser.activate_target(&target_id).await?;
             self.load_frame_scope().await;
@@ -1235,6 +1289,14 @@ pub(super) fn unconfirmed_effect(
 /// an evaluate, so each readiness check is bounded and the caller's deadline
 /// governs the overall wait.
 pub(super) const PROBE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What `Page.navigate` answers when the server sent an HTTP error and no body.
+const EMPTY_ERROR_RESPONSE: &str = "net::ERR_HTTP_RESPONSE_CODE_FAILURE";
+
+/// Chrome's error page keeps the status of the response it stands in for. Null in
+/// any other document.
+const ERROR_PAGE_STATUS_JS: &str = "location.protocol === 'chrome-error:' \
+     && performance.getEntriesByType('navigation')[0]?.responseStatus || null";
 
 /// How long recording the document a command leaves behind may wait on
 /// `Page.getFrameTree`. Unheld, it answers within milliseconds. A load still
@@ -1471,9 +1533,14 @@ async fn navigation_settled(
 }
 
 impl Transport for LocalTransport {
+    fn act_in(&mut self, tab: Option<String>) {
+        self.tab = tab;
+    }
+
     async fn send(&mut self, command: Command) -> Result<ResponseData> {
         crate::policy::enforce(&command)?;
         command.validate()?;
+        self.time_limit = command.time_limit();
         session::sweep_expired_artifacts();
         // Which page this command acts on is per-command state, like the download
         // behaviour and the monitor hooks below: Chrome outlives every WebPilot
@@ -1546,6 +1613,7 @@ impl Transport for LocalTransport {
                 opts,
                 url,
                 accept_dialogs,
+                timeout_ms: _,
             } => {
                 let restore = self.answer_dialogs_for(accept_dialogs).await;
                 let result = self.do_capture(include, opts, url).await;
@@ -1557,15 +1625,20 @@ impl Transport for LocalTransport {
                 capture,
                 snapshot_id,
                 accept_dialogs,
+                timeout_ms: _,
             } => {
                 let restore = self.answer_dialogs_for(accept_dialogs).await;
-                let result = self
+                let ran_in = self.target_id.clone();
+                let mut result = self
                     .do_action(action, capture, snapshot_id.as_deref())
                     .await;
+                if let Ok(ResponseData::Action { tab_id, .. }) = &mut result {
+                    *tab_id = Some(ran_in);
+                }
                 self.restore_dialog_answer(restore).await;
                 result
             }
-            Command::Eval { code } => self.do_eval(&code).await,
+            Command::Eval { code, .. } => self.do_eval(&code).await,
             Command::Wait {
                 condition,
                 timeout_ms,
@@ -1587,7 +1660,7 @@ impl Transport for LocalTransport {
             Command::Status => self.do_status().await,
             Command::TabList => self.do_tab_list().await,
             Command::TabSwitch { tab_id } => self.do_tab_switch(&tab_id).await,
-            Command::TabNew { url } => self.do_tab_new(&url).await,
+            Command::TabNew { url, .. } => self.do_tab_new(&url).await,
             Command::TabClose { tab_id } => self.do_tab_close(&tab_id).await,
             Command::DomSet {
                 selector,
@@ -1828,6 +1901,7 @@ fn clear_persisted_monitors(browser_context_id: Option<&str>) {
 async fn resolve_target(
     browser: &Arc<CdpClient>,
     context: Option<&str>,
+    tab: Option<&str>,
     dialogs: &DialogDesk,
 ) -> Result<(
     AttachedPage,
@@ -1850,7 +1924,7 @@ async fn resolve_target(
             local_context::resolve_context_target(browser, ctx_name).await?;
 
         let (target_id, vanished) =
-            pick_active_target(browser, Some(&browser_context_id), Some(&initial)).await?;
+            pick_active_target(browser, Some(&browser_context_id), tab, Some(&initial)).await?;
 
         let cdp = attach_to_page(browser, &target_id, dialogs).await?;
         Ok((
@@ -1861,7 +1935,7 @@ async fn resolve_target(
             vanished,
         ))
     } else {
-        let (target_id, vanished) = pick_active_target(browser, None, None).await?;
+        let (target_id, vanished) = pick_active_target(browser, None, tab, None).await?;
         let cdp = attach_to_page(browser, &target_id, dialogs).await?;
         Ok((cdp, None, target_id, None, vanished))
     }
@@ -2003,11 +2077,20 @@ fn observes(command: &Command) -> Observes {
 /// here would let whichever command runs first — a `tab` list, a `cookie list` —
 /// destroy the signal, leaving the agent's next page action running on a survivor
 /// it was never told about, the silent retarget the pin exists to prevent.
+///
+/// `tab` is the caller's choice for one command, which the pin has no part in.
 async fn pick_active_target(
     browser: &CdpClient,
     browser_context_id: Option<&str>,
+    tab: Option<&str>,
     context_anchor: Option<&str>,
 ) -> Result<(String, Option<String>)> {
+    if let Some(tab) = tab {
+        if page_in_context(browser, browser_context_id, tab).await? {
+            return Ok((tab.to_owned(), None));
+        }
+        return Err(WebPilotError::TabNotFound { tab_id: tab.into() }.into());
+    }
     let targets = browser.get_targets().await?;
     let is_page = |t: &&Value| t.get("type").and_then(|v| v.as_str()) == Some("page");
     let alive = |id: &str| -> bool {
@@ -2194,9 +2277,26 @@ pub(super) fn target_in_context(
     }
 }
 
+/// Whether `tab_id` is a page of this browser context: an agent in one context
+/// reaches no other's tabs.
+pub(super) async fn page_in_context(
+    browser: &CdpClient,
+    browser_context_id: Option<&str>,
+    tab_id: &str,
+) -> Result<bool> {
+    let targets = browser.get_targets().await?;
+    let created = browser.get_browser_contexts().await?;
+    Ok(targets.iter().any(|t| {
+        t.get("targetId").and_then(|v| v.as_str()) == Some(tab_id)
+            && t.get("type").and_then(|v| v.as_str()) == Some("page")
+            && target_in_context(t, browser_context_id, &created)
+    }))
+}
+
 pub(super) fn action_success(dom: Option<DomSnapshot>) -> ResponseData {
     ResponseData::Action {
         success: true,
+        tab_id: None,
         error: None,
         dom,
         url_changed: None,

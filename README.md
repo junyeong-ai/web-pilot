@@ -94,7 +94,7 @@ flowchart LR
 |---|---|---|
 | 대상 | WebPilot 전용 Chrome과 프로필 | 평소 쓰는, 로그인된 Chrome |
 | 준비 | 없음 | `webpilot setup` 후 확장 로드 |
-| 여러 에이전트 | `--context`로 최대 16개까지 격리. 1시간 쓰지 않으면 정리 | 에이전트 하나 |
+| 여러 에이전트 | `--context`로 최대 16개까지 격리. 1시간 쓰지 않으면 정리 | `--tab ID`로 각자 자기 탭에서 작업 |
 | 작업 탭 | 전용 탭 | URL을 열면 새 탭. 읽기 명령은 보고 있는 탭을 빌리고, 그 밖의 명령은 탭이 정해질 때까지 거절 |
 | 다운로드 | 파일로 저장하고 결과에 보고 | Chrome 설정을 따르며 보고하지 않음 |
 
@@ -103,6 +103,18 @@ flowchart LR
 1. `webpilot setup`을 실행합니다.
 2. `chrome://extensions`에서 개발자 모드를 켜고, **압축해제된 확장 프로그램 로드**로 안내된 폴더를 선택합니다.
 3. `webpilot status --browser`로 연결을 확인합니다.
+
+**자기 탭에서 작업하기**
+
+명령은 고정된 탭 하나에서 실행되고, 이 탭은 같은 Chrome을 쓰는 모두가 공유합니다. 다른 사람이나 에이전트와 함께 쓸 때는 탭을 새로 열고 명령마다 그 탭을 지정하세요.
+
+```bash
+webpilot tab new "https://example.com" --browser           # 탭 ID를 출력
+webpilot capture --tab ID --browser
+webpilot action click 4 --snapshot-id ID --tab ID --browser
+```
+
+고정된 탭은 그대로 두고, 지정한 탭을 화면 앞으로 가져오지도 않습니다.
 
 ---
 
@@ -113,7 +125,7 @@ flowchart LR
 | 페이지 읽기 | `capture --include dom` · `text` · `screenshot` · `pdf` · `accessibility` |
 | 스크린샷 옵션 | `capture --include screenshot`에 `--full-page`, `--selector CSS`(그 요소만) 또는 `--annotate`(번호 표시) |
 | 요소 찾기 | `find --role` · `--text` · `--label` · `--placeholder` · `--tag` |
-| 찾아서 바로 동작 | `find … --click` · `--fill 값` (정확히 하나만 일치할 때) |
+| 찾아서 바로 동작 | `find … --click` · `--fill 값` (정확히 하나만 일치할 때). `--capture`를 붙이면 결과까지 읽음 |
 | 번호로 동작 | `action click` · `type` · `select` · `upload` · `hover` · `focus` · `drag` · `scroll-to` |
 | 키 입력, 스크롤 | `action key-press Enter` · `action scroll` |
 | 이동 | `action navigate URL` · `back` · `forward` · `reload` |
@@ -279,6 +291,7 @@ curl -fsSL https://raw.githubusercontent.com/junyeong-ai/web-pilot/main/scripts/
 | Chrome을 찾지 못함 | `WEBPILOT_CHROME`에 실행 파일의 절대 경로 지정 |
 | 컨테이너나 CI에서 Chrome이 안 뜸 | `WEBPILOT_CHROME_NO_SANDBOX=1` (샌드박스가 약해지므로 필요할 때만) |
 | `StaleSnapshot` | `capture`나 `find`로 다시 읽고 새 ID 사용 |
+| 페이지를 여는 데 15초가 넘게 걸림 | `action navigate`, `tab new`, `capture --url`에 `--timeout 초` |
 | `NoPinnedTab` (브라우저 모드) | `capture`로 보고 있는 탭을 빌리거나 URL 열기 |
 | `VersionMismatch` | `webpilot setup extension` 실행 후 확장 새로고침 |
 | `OutcomeUnknown` | 이미 실행됐을 수 있으니 재시도 전에 `capture`로 확인 |

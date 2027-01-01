@@ -2,11 +2,12 @@
 // Mirrors transport/local/query.rs.
 
 import { err, exceptionErr, heldFrameErr, lineSafeClip, noPageErr, otherErr, thrown, timeoutErr } from "./errors.js";
-import { PROBE_MS, activeFrameId, activeTabId, navigationTimeoutMs, observedDocument, resolveActiveTab, resolveTabForRead, sleep } from "./session.js";
+import { PROBE_MS, activeFrameId, activeTabId, cdpSendMs, observedDocument, pageLimitMs, resolveActiveTab, resolveTabForRead, sleep } from "./session.js";
 import { probeReadyState } from "./navigation.js";
 import { cdpSend, cdpSendEffect, cdpEnableRuntime, cdpReemitContexts, isStaleContext, withCdp } from "./cdp.js";
 import { ensureBridge, frameVanishedError, sendToContent, sendToContentOnce } from "./content.js";
 import { inject } from "./inject.js";
+import { whileDrawing } from "./rendering.js";
 
 // ── Eval ───────────────────────────────────────────────────────────────────
 
@@ -69,6 +70,9 @@ async function resolveFrameWorld(tid, tabId, frameId, world) {
       return null;
     }
     if (await rendersElsewhere(tabId, frameId)) {
+      // Off first: Chrome announces an iframe only as it attaches it, and another
+      // part of this command may have had them attached.
+      await cdpSend(tid, "Target.setAutoAttach", { ...AUTO_ATTACH, autoAttach: false });
       await cdpSend(tid, "Target.setAutoAttach", AUTO_ATTACH);
     }
     const deadline = Date.now() + PROBE_MS;
@@ -190,7 +194,7 @@ async function cdpEval(tid, code, frame) {
     returnByValue: true,
     awaitPromise: true,
     ...(frame ? { uniqueContextId: frame.contextId } : {}),
-  }, "eval", frame?.sessionId, navigationTimeoutMs());
+  }, "eval", frame?.sessionId, pageLimitMs(cdpSendMs()));
   if (ev.exceptionDetails) {
     const msg = ev.exceptionDetails.exception?.description || ev.exceptionDetails.text || "JS exception";
     return { success: false, error: otherErr(msg) };
@@ -218,7 +222,7 @@ async function handleEval(command) {
   if (!tab) return { type: "Eval", success: false, error: noPageErr() };
 
   try {
-    const r = await withCdp(tab.id, async (tid) => {
+    const r = await whileDrawing(tab.id, () => withCdp(tab.id, async (tid) => {
       await cdpEnableRuntime(tid);
       // Main world: no switched frame — evaluate against the default context.
       if (activeFrameId === 0) {
@@ -251,8 +255,8 @@ async function handleEval(command) {
           throw e;
         }
       }
-    });
-    return { type: "Eval", ...r };
+    }));
+    return { type: "Eval", tab_id: String(tab.id), ...r };
   } catch (e) {
     return { type: "Eval", success: false, error: exceptionErr(e) };
   }
@@ -267,7 +271,10 @@ const TAB_CLOSED = Symbol("tab-closed");
 async function handleWait(command) {
   const tab = await resolveTabForRead();
   if (!tab) return { type: "Wait", success: false, error: noPageErr() };
+  return whileDrawing(tab.id, () => waitIn(tab, command));
+}
 
+async function waitIn(tab, command) {
   const cond = command.condition || { until: "idle" };
   // `?? `, not `|| `: a zero timeout is a valid "poll once, don't wait" request
   // that headless preserves, so coercing 0 to the 10s default here would make
@@ -441,8 +448,10 @@ async function handleDomGet(command) {
   try {
     const frameGone = await frameVanishedError(tab.id, activeFrameId);
     if (frameGone) return { type: "CommandResult", success: false, error: frameGone };
-    await ensureBridge(tab.id, activeFrameId);
-    const r = await sendToContent(tab.id, msg, activeFrameId);
+    const r = await whileDrawing(tab.id, async () => {
+      await ensureBridge(tab.id, activeFrameId);
+      return sendToContent(tab.id, msg, activeFrameId);
+    });
     return {
       type: "CommandResult",
       // `?? null`, not `|| null`: a DOM value can legitimately be the empty
@@ -512,7 +521,7 @@ async function handleFetch(command) {
       const code = fetchExpression(command);
       const ev = await cdpSendEffect(tid, "Runtime.evaluate", {
         expression: code, awaitPromise: true, returnByValue: true,
-      }, "fetch", undefined, navigationTimeoutMs());
+      }, "fetch");
       // The IIFE catches a rejected fetch itself and returns `{ neterror }`, so
       // a surfacing eval exception here is an UNEXPECTED engine-level failure
       // (not the request failing) — raise it rather than returning `undefined`

@@ -7,10 +7,9 @@
  */
 console.log("[WebPilot] Service Worker loaded");
 
-import { pruneCdpLock } from "./cdp.js";
 import { injectBridgeOnly, installDialogHandler } from "./content.js";
 import { connectToHost, isHostConnected } from "./host.js";
-import { activeTabId, ensureRestored, forgetTab } from "./session.js";
+import { ensureRestored, forgetTab, isAgentTab } from "./session.js";
 import { rearmMonitors } from "./state.js";
 
 // Every chrome.* event listener is registered HERE, synchronously, at the top
@@ -19,7 +18,6 @@ import { rearmMonitors } from "./state.js";
 // impossible to break from inside a domain module.
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  pruneCdpLock(tabId);
   try {
     await ensureRestored();
   } catch {
@@ -28,14 +26,14 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   forgetTab(tabId);
 });
 
-// Every document COMMITTED in the pinned tab gets the dialog handler at the
+// Every document COMMITTED in an agent's tab gets the dialog handler at the
 // earliest moment the extension can reach it — the per-action injection covers
 // only the frames that exist when the action starts, so an iframe a click
 // handler CREATES (whose script then calls alert) would otherwise raise a
-// native modal and wedge the tab. Scoped to the pinned tab: the user's other
-// tabs keep their native dialogs. Includes non-http child documents
+// native modal and wedge the tab. Scoped to the agents' tabs: the user's keep
+// their native dialogs. Includes non-http child documents
 // (about:srcdoc, about:blank) — those are exactly where handler-spawned
-// dialogs live; the pin itself is always http, which resolveActiveTab
+// dialogs live; the tab itself is always http, which resolveActiveTab
 // guarantees.
 chrome.webNavigation.onCommitted.addListener(async (details) => {
   try {
@@ -43,7 +41,7 @@ chrome.webNavigation.onCommitted.addListener(async (details) => {
   } catch {
     return;
   }
-  if (details.tabId !== activeTabId) return;
+  if (!isAgentTab(details.tabId)) return;
   await installDialogHandler(details.tabId, [details]);
 });
 
@@ -86,10 +84,10 @@ chrome.webNavigation.onCompleted.addListener(async (details) => {
   // Monitor re-arm is the BACKSTOP — the command paths (navigate / back /
   // forward / reload / click-nav / `capture --url`) re-arm at settle, earlier
   // than this `load`-time event, so a fetch the new page fires before `load`
-  // is still caught. Scoped to the PINNED tab: the armed intent is agent-level,
-  // and the agent's monitor must never inject MAIN-world hooks into an
-  // unrelated tab the user is browsing.
-  if (tabId === activeTabId) {
+  // is still caught. Scoped to the agents' tabs: the armed intent is agent-level,
+  // and a monitor must never inject MAIN-world hooks into an unrelated tab the
+  // user is browsing.
+  if (isAgentTab(tabId)) {
     await rearmMonitors(tabId);
   }
 });

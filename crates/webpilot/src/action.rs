@@ -158,10 +158,20 @@ serde_plain::derive_fromstr_from_deserialize!(ActionKind);
 
 impl Action {
     pub fn validate_snapshot(&self, snapshot_id: Option<&str>) -> Result<(), crate::WebPilotError> {
-        if self.requires_snapshot() && snapshot_id.is_none_or(str::is_empty) {
-            return Err(crate::WebPilotError::InvalidArgument { detail: "index-addressed actions require snapshot_id from the observed snapshot (--snapshot-id ID)".into() });
-        }
-        Ok(())
+        let detail = match (self.requires_snapshot(), snapshot_id) {
+            (true, None | Some("")) => {
+                "an action on an element needs the snapshot_id its index came from (--snapshot-id ID)"
+                    .into()
+            }
+            // Taken and ignored, it would read as a check that the page is still
+            // the one observed.
+            (false, Some(_)) => format!(
+                "snapshot_id says which snapshot an element's index came from, and {} takes no index",
+                self.kind()
+            ),
+            _ => return Ok(()),
+        };
+        Err(crate::WebPilotError::InvalidArgument { detail })
     }
 
     pub fn requires_snapshot(&self) -> bool {

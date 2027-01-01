@@ -361,6 +361,7 @@ mod tests {
     fn enforce_refuses_a_file_url_before_reading_the_store() {
         let err = enforce(&Command::TabNew {
             url: "file:///etc/hosts".into(),
+            timeout_ms: None,
         })
         .expect_err("file: is off by default");
         assert!(

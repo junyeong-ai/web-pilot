@@ -4697,6 +4697,7 @@ fn headless_behavioral_flow() {
         stdout(&tt_set)
     );
 
+    common::assert_tab_contract(|args| fx.run(args), &base);
     common::assert_navigation_wait_contract(|args| fx.run(args), &base);
     common::assert_observation_contract(|args| fx.run(args), &base);
     let setup = fx.run(&["eval", "document.getElementById('victim').onclick=()=>{window.executed++;const start=performance.now();while(performance.now()-start<1200){}};'ready'"]);

@@ -46,8 +46,8 @@ allowed-tools:
 HTTP status of a `fetch`, go to stderr. `--json` puts the structured form of both on stdout. Errors say what to
 do next, and `webpilot <command> --help` gives every option.
 
-Put `--browser`, `--context NAME` and `--json` after the subcommand (`webpilot capture --browser`). In
-Claude Code a command that starts with them is not covered by this skill's approvals and stops for a prompt.
+Put `--browser`, `--context NAME`, `--tab ID` and `--json` after the subcommand (`webpilot capture --browser`).
+In Claude Code a command that starts with them is not covered by this skill's approvals and stops for a prompt.
 
 ## Limits
 
@@ -73,7 +73,12 @@ Claude Code a command that starts with them is not covered by this skill's appro
   follow its steps; never close their Chrome to recover. The browser side reads its settings and policy in
   Chrome's environment, so `WEBPILOT_*` variables set in your shell do not reach it.
 
-Commands act on one pinned tab, which stays pinned across commands and tasks. With `--browser`:
+Commands act on one pinned tab, which stays pinned across commands and tasks. There is one pin for everybody who
+uses the same Chrome, so where another agent may work beside you, as with `--browser`, name your tab instead:
+`tab new URL` prints its ID, and `--tab ID` on each later command acts there. That leaves the pin alone and does
+not bring the tab to the front; it works behind another tab or window.
+
+Without `--tab`, with `--browser`:
 
 - With nothing pinned, a read (`capture`, `find`, `dom get-*`, `wait`) borrows the tab the user is viewing,
   and later actions act on that tab. Loading a URL opens a new tab.
@@ -85,7 +90,7 @@ Commands act on one pinned tab, which stays pinned across commands and tasks. Wi
 ## Observe, act, verify
 
 ```bash
-webpilot capture --include dom --url "https://example.com"
+webpilot capture --include dom,text --url "https://example.com"
 webpilot find --label "Email" --fill "ada@example.com"
 webpilot find --role button --text "Sign in" --click
 webpilot action click N --capture --snapshot-id ID      # ID from the latest capture or find
@@ -106,6 +111,9 @@ webpilot frame url "/checkout/"                         # then `frame main` to l
 - A click that opens a tab moves later commands to it. A frame stays selected until `frame main`.
 - Keys go to the focused element, and switching to a frame does not focus it.
 - `drag` sends mouse input, which does not trigger HTML5 drag-and-drop handlers.
+- A page has 15 seconds to load and an `eval` 30 to finish. `--timeout SECONDS` on `action navigate`, `tab new`,
+  `capture --url` or `eval` gives that one more.
+- `eval` prints an object or array as JSON.
 - Confirm, prompt and "leave site?" dialogs are dismissed and reported. Repeat with `--accept-dialogs` only
   when the task wants that answer; on "leave site?" it discards the page's unsaved input.
 - `reload` re-sends the form when the page is a POST result. Navigate to its URL to load it fresh.

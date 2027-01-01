@@ -186,8 +186,8 @@ impl LocalTransport {
                 // and deadline-bounded: a page that never commits/parses still settles
                 // on whatever it reached at the deadline.
                 let mut events = self.page.subscribe_events();
-                let deadline =
-                    tokio::time::Instant::now() + webpilot::settings::timeouts().reload_wait;
+                let deadline = tokio::time::Instant::now()
+                    + self.page_limit(webpilot::settings::timeouts().reload_wait);
                 let dialog_mark = self.dialog_mark();
                 self.page.send("Page.reload", None).await?;
                 let refused = std::sync::atomic::AtomicBool::new(false);
@@ -466,6 +466,7 @@ impl LocalTransport {
 
         Ok(ResponseData::Action {
             success: true,
+            tab_id: None,
             error: None,
             dom,
             url_changed,
@@ -515,6 +516,7 @@ impl LocalTransport {
         };
         ResponseData::Action {
             success: true,
+            tab_id: None,
             error: None,
             dom,
             url_changed,
@@ -1247,7 +1249,7 @@ impl LocalTransport {
             .page
             .wait_on_receiver(
                 &mut events,
-                webpilot::settings::timeouts().back_forward,
+                self.page_limit(webpilot::settings::timeouts().back_forward),
                 |ev| {
                     if self.opens_refused_leave(ev) {
                         refused.store(true, std::sync::atomic::Ordering::Release);

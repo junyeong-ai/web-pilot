@@ -7,7 +7,7 @@ use webpilot::WebPilotError;
 use webpilot::protocol::{FrameSelector, ResponseData, RunMode, StatusInfo};
 use webpilot::types::{Download, FrameInfo, PinState, TabInfo};
 
-use super::{LocalTransport, action_success, target_in_context};
+use super::{LocalTransport, action_success, page_in_context, target_in_context};
 
 /// A frame selector that matched more than one frame is ambiguous: switching
 /// into whichever came first in document order would silently scope every
@@ -84,13 +84,7 @@ impl LocalTransport {
     /// belonging to another context.
     async fn ensure_tab_exists(&self, tab_id: &str) -> Result<Option<ResponseData>> {
         let ctx = self.browser_context_id.as_deref();
-        let targets = self.browser.get_targets().await?;
-        let created = self.browser.get_browser_contexts().await?;
-        let exists = targets.iter().any(|t| {
-            t.get("targetId").and_then(|v| v.as_str()) == Some(tab_id)
-                && t.get("type").and_then(|v| v.as_str()) == Some("page")
-                && target_in_context(t, ctx, &created)
-        });
+        let exists = page_in_context(&self.browser, ctx, tab_id).await?;
         Ok((!exists).then(|| ResponseData::Error {
             error: WebPilotError::TabNotFound {
                 tab_id: tab_id.to_string(),
@@ -137,7 +131,11 @@ impl LocalTransport {
             return self.tab_gone_or(e, tab_id).await;
         }
         self.load_frame_scope().await;
-        super::write_persisted_active_tab(self.persisted_context_key(), tab_id)?;
+        // A command sent to one tab follows the popup it opens there, and leaves
+        // the pin to the callers that use it.
+        if self.tab.is_none() {
+            super::write_persisted_active_tab(self.persisted_context_key(), tab_id)?;
+        }
         // An explicit re-pin answers a dead pin: the agent has chosen this tab, so
         // a long-lived transport must not keep reporting the tab it left behind.
         self.pin_vanished = None;
@@ -261,7 +259,7 @@ impl LocalTransport {
             id,
             url,
             title,
-            pinned: true,
+            pinned: self.tab.is_none(),
             viewed: false,
         })
     }
@@ -306,7 +304,12 @@ impl LocalTransport {
             Ok(downloads) => downloads,
             Err(e) => {
                 self.rollback_tab_new(&target_id, &prev_target).await;
-                return Err(e);
+                return Err(WebPilotError::NewTabClosed {
+                    cause: Box::new(crate::into_webpilot_error(e)),
+                    closed_tab: target_id,
+                    pinned_tab: Some(self.target_id.clone()),
+                }
+                .into());
             }
         };
         let url = self
@@ -324,6 +327,7 @@ impl LocalTransport {
             .unwrap_or_default();
         Ok(ResponseData::Action {
             success: true,
+            tab_id: None,
             error: None,
             dom: None,
             url_changed: None,

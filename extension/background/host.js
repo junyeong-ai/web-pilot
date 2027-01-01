@@ -1,7 +1,7 @@
 // Native Messaging link to the host binary: connect, keepalive Ping,
 // queueing, and inbound dispatch. The extension-side peer of host.rs.
 
-import { applyHostConfig } from "./session.js";
+import { applyHostConfig, setCommandLimit } from "./session.js";
 import { processCommand } from "./router.js";
 import { setMonitorPolicy } from "./state.js";
 
@@ -55,12 +55,12 @@ function connectToHost() {
   }
 }
 
-// Commands execute strictly in arrival order. The worker's state — the pinned
-// tab, the active frame, every commit watch — is one set of globals by design,
-// shared by every agent on the one pin, so concurrency here would interleave
-// that state across commands: one command's navigation flipping another's commit
-// watch, a click's re-pin retargeting a sibling's auto-capture. The queue makes
-// the documented serial model an enforced one.
+// Commands execute strictly in arrival order. The worker's state — the tab and
+// frame the running command acts in, every commit watch — is one set of globals
+// by design, so concurrency here would interleave that state across commands: one
+// command's navigation flipping another's commit watch, a click's re-pin
+// retargeting a sibling's auto-capture. The queue makes the documented serial
+// model an enforced one.
 let commandQueue = Promise.resolve();
 
 // Pure reads that touch no command state — answerable while a long command
@@ -69,7 +69,7 @@ let commandQueue = Promise.resolve();
 const QUEUE_EXEMPT = new Set(["Status", "Ping", "WaitCancel"]);
 
 function handleHostMessage(request, port) {
-  const { id, command, monitor_policy } = request;
+  const { id, command, tab, monitor_policy } = request;
   // The host pushes its resolved settings alongside every Pong; apply them
   // before the command-only early return below would drop the message.
   if (request.result?.type === "Config") {
@@ -84,7 +84,7 @@ function handleHostMessage(request, port) {
     // one — matching headless, which reads the live store on every re-install.
     // Queued commands still apply their own verdict in order inside the queue.
     if (monitor_policy) setMonitorPolicy(monitor_policy);
-    processCommandWithKeepAlive(id, command, port);
+    processCommandWithKeepAlive(port, { id, command });
     return;
   }
   // Adopt this command's monitor verdicts INSIDE the queue, the instant before
@@ -93,18 +93,19 @@ function handleHostMessage(request, port) {
   commandQueue = commandQueue
     .then(() => {
       if (monitor_policy) setMonitorPolicy(monitor_policy);
-      return processCommandWithKeepAlive(id, command, port);
+      setCommandLimit(command.timeout_ms);
+      return processCommandWithKeepAlive(port, { id, command, tab });
     })
     .catch(() => {});
 }
 
-async function processCommandWithKeepAlive(id, command, port) {
+async function processCommandWithKeepAlive(port, request) {
   // Reset 30s idle timer while command is in flight.
   const keepAlive = setInterval(() => {
     chrome.runtime.getPlatformInfo(() => {});
   }, 20000);
   try {
-    await processCommand(id, command, port);
+    await processCommand(port, request);
   } finally {
     clearInterval(keepAlive);
   }
