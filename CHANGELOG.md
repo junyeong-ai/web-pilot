@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A tab that is not in view works in browser mode. Chrome draws no frame of it, so
   a page that renders on animation frames stayed blank and each pointer move took 5
   seconds.
+- When several browsers or profiles have the extension, the first to connect serves
+  `--browser` until it quits. Each one that connected later took the commands over,
+  and once it quit none was reachable, although the first still ran.
 - A `tab new` that fails says that its tab was closed and which tab commands act on.
 - `NavigationFailed` gives the HTTP status of an error response without a body, and a
   command on a page that did not load says so instead of `Bridge not loaded`.

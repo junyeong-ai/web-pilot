@@ -1,8 +1,8 @@
 //! Native Messaging Host mode.
 //!
 //! Chrome launches the binary with `chrome-extension://...` as the first arg.
-//! `main` recognises that signature and dispatches here. The host owns three
-//! background tasks:
+//! `main` recognises that signature and dispatches here. The host runs three
+//! tasks:
 //!   1. NM stdin reader  — receives messages from Extension.
 //!   2. NM stdout writer — sends messages to Extension.
 //!   3. IPC listener     — accepts CLI requests, forwards them, awaits replies.
@@ -10,12 +10,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use webpilot::{WebPilotError, dirs, ipc, native_messaging};
 
-use crate::assets;
+use crate::{assets, lockfile};
 
 type Pending = std::collections::HashMap<u32, oneshot::Sender<serde_json::Value>>;
 
@@ -110,8 +109,7 @@ fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
 /// file, destroying exactly what `host.log.1` exists to keep. The size is
 /// re-checked while holding the lock, so the loser rotates nothing.
 fn rotate_log(path: &std::path::Path) {
-    let Ok(Some(_guard)) = crate::lockfile::flock_exclusive(&path.with_extension("rotate"), false)
-    else {
+    let Ok(Some(_guard)) = lockfile::flock_exclusive(&path.with_extension("rotate"), false) else {
         return;
     };
     if std::fs::metadata(path).is_ok_and(|m| m.len() >= LOG_ROTATE_BYTES) {
@@ -132,43 +130,70 @@ pub async fn run_host() -> anyhow::Result<()> {
     let (nm_tx, nm_rx) = mpsc::channel::<serde_json::Value>(32);
     let version_gate: VersionGate = Arc::new(std::sync::Mutex::new(GateState::Unknown));
 
-    let ipc_listener = ipc::start_server().await?;
-
-    let nm_writer_handle = spawn_nm_writer(nm_rx);
+    spawn_nm_writer(nm_rx);
     let nm_reader_handle = spawn_nm_reader(pending.clone(), nm_tx.clone(), version_gate.clone());
+
+    // Either end ends the process, not a graceful teardown: the NM reader and
+    // writer are BLOCKING tasks that a runtime shutdown would wait on forever.
+    // The socket is deliberately NOT unlinked, since a host waiting for it binds
+    // the same path; a CLI mid-request observes the closing connection as
+    // `ConnectionLost`, exactly "Chrome died mid-command".
+    let code = tokio::select! {
+        _ = nm_reader_handle => {
+            tracing::info!("Chrome disconnected — host exiting");
+            0
+        }
+        outcome = serve_cli(nm_tx, pending, version_gate) => {
+            let Err(e) = outcome;
+            tracing::error!("cannot serve the CLI: {e}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+/// Serve CLI requests from the moment no other host does.
+///
+/// Every browser and every profile that has the extension starts a host of its
+/// own, and they share one socket. The first to connect keeps it until its
+/// browser quits, and then a waiting one takes over: were the last to connect
+/// served, a browser the user opens would take the commands of a session that
+/// runs in another.
+async fn serve_cli(
+    nm_tx: mpsc::Sender<serde_json::Value>,
+    pending: Arc<Mutex<Pending>>,
+    version_gate: VersionGate,
+) -> anyhow::Result<std::convert::Infallible> {
+    let lock_path = dirs::socket_path().with_extension("lock");
+    let _serving = match lockfile::flock_exclusive(&lock_path, true)? {
+        Some(lock) => lock,
+        None => {
+            tracing::info!("another browser serves the CLI — waiting for it to quit");
+            tokio::task::spawn_blocking(move || lockfile::flock_exclusive(&lock_path, false))
+                .await??
+                .expect("a blocking flock always yields the lock")
+        }
+    };
+    let listener = ipc::start_server().await?;
     // The host owns the id space facing Chrome: each forwarded request gets a
     // host-unique id, so concurrent CLI processes (which each start their own
     // counter) can never collide in `pending`.
     let ids = Arc::new(AtomicU32::new(1));
-    let ipc_handle = tokio::spawn(handle_ipc_connections(
-        ipc_listener,
-        nm_tx.clone(),
-        pending.clone(),
-        ids,
-        version_gate,
-    ));
-
     tracing::info!("Host ready");
-
-    // The reader exits when Chrome disconnects — the host's lifetime IS
-    // Chrome's.
-    let _ = nm_reader_handle.await;
-    drop((nm_tx, nm_writer_handle, ipc_handle));
-    // Exit the process, not a graceful teardown: the NM writer is a BLOCKING
-    // task that ends only when every `nm_tx` clone drops, and the detached
-    // per-connection IPC tasks each hold one — so awaiting the writer here
-    // pended forever (the accept task alone was enough) and every Chrome
-    // restart leaked an orphan host. Nothing we hold outlives Chrome
-    // usefully: the socket is deliberately NOT unlinked (a successor host
-    // rebinds the fixed per-user path at bind time in `ipc::start_server`;
-    // unlinking here would delete a live successor's socket), and a CLI
-    // mid-request observes the closing socket as `ConnectionLost` — exactly
-    // "Chrome died mid-command".
-    tracing::info!("Chrome disconnected — host exiting");
-    std::process::exit(0);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let (nm_tx, pending) = (nm_tx.clone(), pending.clone());
+        let (ids, version_gate) = (ids.clone(), version_gate.clone());
+        tokio::spawn(async move {
+            if let Err(e) = handle_one_cli_request(stream, nm_tx, pending, ids, version_gate).await
+            {
+                tracing::debug!("IPC request failed: {e}");
+            }
+        });
+    }
 }
 
-fn spawn_nm_writer(mut rx: mpsc::Receiver<serde_json::Value>) -> tokio::task::JoinHandle<()> {
+fn spawn_nm_writer(mut rx: mpsc::Receiver<serde_json::Value>) {
     tokio::task::spawn_blocking(move || {
         while let Some(msg) = rx.blocking_recv() {
             let mut stdout = std::io::stdout().lock();
@@ -189,7 +214,7 @@ fn spawn_nm_writer(mut rx: mpsc::Receiver<serde_json::Value>) -> tokio::task::Jo
                 }
             }
         }
-    })
+    });
 }
 
 fn spawn_nm_reader(
@@ -374,36 +399,6 @@ fn process_nm_message(
         tracing::debug!(id, "received response for no pending request");
     }
     Ok(())
-}
-
-async fn handle_ipc_connections(
-    listener: UnixListener,
-    nm_tx: mpsc::Sender<serde_json::Value>,
-    pending: Arc<Mutex<Pending>>,
-    ids: Arc<AtomicU32>,
-    version_gate: VersionGate,
-) {
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                let nm_tx = nm_tx.clone();
-                let pending = pending.clone();
-                let ids = ids.clone();
-                let version_gate = version_gate.clone();
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        handle_one_cli_request(stream, nm_tx, pending, ids, version_gate).await
-                    {
-                        tracing::debug!("IPC request failed: {e}");
-                    }
-                });
-            }
-            Err(e) => {
-                tracing::error!("IPC accept error: {e}");
-                break;
-            }
-        }
-    }
 }
 
 async fn handle_one_cli_request(

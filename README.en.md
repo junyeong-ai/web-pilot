@@ -104,6 +104,8 @@ flowchart LR
 2. In `chrome://extensions`, turn on Developer mode, choose **Load unpacked**, and select the folder it printed.
 3. Check the connection with `webpilot status --browser`.
 
+When several browsers or profiles have the extension, the one that connected first is used until it quits.
+
 **Work in a tab of your own**
 
 Commands act on one pinned tab, which everybody using the same Chrome shares. To work beside others, open a tab and name it in each command.
