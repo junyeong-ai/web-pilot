@@ -1734,7 +1734,7 @@ fn browser_behavioral_flow() {
         "eval",
         "[document.title, document.getElementById('card').value, location.hostname].join(' ')",
     ]));
-    assert!(state.contains("paid:true 4242 localhost"), "{state}");
+    assert!(state.contains("paid:true 4242 pay.localhost"), "{state}");
 
     // 6b'''. A script that never finishes holds the iframe, not the page around it
     //        nor the command queue, and a held frame is not a gone one.
