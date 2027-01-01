@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   click that asks for a file says so and opens no system dialog.
 - `capture` shows an open dialog alone when nothing behind it takes a press, and names
   an icon that has only a tooltip.
+- `capture --annotate` takes `--output`.
 
 ### Changed
 
@@ -28,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load included, with the line each message comes from and the content of an object.
 - `action upload INDEX PATH` is `action upload PATH... --to INDEX`, and the MCP
   `browser_upload` takes `paths` and `to`.
+- A screenshot saved with `--output` keeps its full size. One of a long page came out a
+  few dozen pixels wide.
 
 ### Removed
 
@@ -45,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text editor, can be filled, and in both modes `frame` enters it.
 - After Enter or a click at a point that loads a page inside an iframe, `--capture` shows
   the page that came instead of the one before.
+- A picture of the whole page, and a PDF, has the images that load when they are
+  scrolled to.
 
 ## [0.18.0] - 2027-01-01
 

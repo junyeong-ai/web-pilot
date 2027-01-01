@@ -317,6 +317,7 @@ fn process_nm_message(
         match webpilot::screenshot::process_and_save(
             &b64,
             device_scale,
+            msg.pointer("/result/full_size") == Some(&serde_json::Value::Bool(true)),
             &dirs::artifact_path("capture", "png"),
         ) {
             Ok(info) => {
@@ -342,6 +343,7 @@ fn process_nm_message(
                     }
                     obj.remove("screenshot_b64");
                     obj.remove("device_scale");
+                    obj.remove("full_size");
                 }
             }
             Err(e) => {

@@ -2,7 +2,7 @@
 // Mirrors transport/local/capture.rs.
 
 import { err, exceptionErr, noPageErr, topErr } from "./errors.js";
-import { activeFrameId, annotationPaintMs, resolveTabForRead, sleep } from "./session.js";
+import { PROBE_MS, activeFrameId, annotationPaintMs, resolveTabForRead, settleMs, sleep } from "./session.js";
 import { cdpSend, withCdp } from "./cdp.js";
 import { resolveFrameWorld } from "./query.js";
 import { ensureBridge, frameVanishedError, sendToContent } from "./content.js";
@@ -99,6 +99,12 @@ async function captureTab(tabId, include, opts) {
   // `--annotate` draws on what is listed, so it lists even when the caller asked only
   // for the picture.
   try {
+    // Ahead of the reading, which a picture that arrives would move.
+    if ((include.has("screenshot") || include.has("pdf")) && !opts.selector && activeFrameId === 0) {
+      await ensureBridge(tabId, 0);
+      const full_page = opts.full_page || include.has("pdf");
+      await sendToContent(tabId, { type: "loadPictures", full_page, limit_ms: settleMs() }, 0, settleMs() + PROBE_MS);
+    }
     if (include.has("dom") || opts.annotate) {
       result.dom = await readPage(tabId, { ...opts, bounds: opts.bounds || opts.annotate });
     }
@@ -167,11 +173,6 @@ async function captureTab(tabId, include, opts) {
     }
   }
 
-  // Screenshot. `--annotate` forces one even without `--include screenshot`: the
-  // overlay boxes were just drawn onto the page and the shot is the only way the
-  // agent receives them — matching headless `want_screenshot = want(Screenshot)
-  // || opts.annotate`. Without this, `--browser capture --annotate` drew boxes
-  // and returned no image.
   // `Page.captureScreenshot` is top-level (no frame-scoped capture), so a shot
   // while an iframe is active would be TOP-page pixels under an iframe-labelled
   // header. Screenshot-ONLY requests were already refused loud up front; here
@@ -181,12 +182,13 @@ async function captureTab(tabId, include, opts) {
   if (include.has("screenshot") && activeFrameId !== 0) {
     result.screenshot_error =
       "screenshots are main-frame only and an iframe is active. Switch back to the main frame first.";
-  } else if (include.has("screenshot") || opts.annotate) {
+  } else if (include.has("screenshot")) {
     let element = null;
     if (opts.selector) {
       try {
         await ensureBridge(tabId, 0);
-        element = await sendToContent(tabId, { type: "revealElement", selector: opts.selector }, 0);
+        const request = { type: "revealElement", selector: opts.selector, limit_ms: settleMs() };
+        element = await sendToContent(tabId, request, 0, settleMs() + PROBE_MS);
       } catch (e) {
         return topErr(exceptionErr(e));
       }
@@ -212,7 +214,9 @@ async function captureTab(tabId, include, opts) {
         const r = await cdpSend(tid, "Page.captureScreenshot", params);
         return r.data;
       });
-      // The host saves the image, and has to know how many of its pixels one of the page is.
+      // The host saves the image, and has to know how large, and how many of its pixels
+      // one of the page is.
+      result.full_size = opts.full_size === true;
       result.device_scale = (await sendToContent(tabId, { type: "viewport" }, 0)).scale;
     } catch (e) {
       // A screenshot that failed because the TAB CLOSED mid-command is tab-gone

@@ -49,9 +49,9 @@ impl LocalTransport {
         let want = |f: CaptureField| include.contains(&f);
         let want_dom = want(CaptureField::Dom) || opts.annotate;
         let want_text = want(CaptureField::Text);
-        let want_screenshot = want(CaptureField::Screenshot) || opts.annotate;
         let want_pdf = want(CaptureField::Pdf);
         let want_ax = want(CaptureField::Accessibility);
+        let frame_scoped = self.active_frame_id.lock().await.is_some();
         let bounds = opts.bounds || opts.annotate;
 
         let mut snapshot: Option<DomSnapshot> = None;
@@ -68,6 +68,16 @@ impl LocalTransport {
         let mut screenshot: Option<(String, f64)> = None;
         let mut pdf_bytes: Option<Vec<u8>> = None;
 
+        // Ahead of the reading, which a picture that arrives would move.
+        let limit = webpilot::settings::timeouts().settle;
+        if (want(CaptureField::Screenshot) || want_pdf) && opts.selector.is_none() && !frame_scoped
+        {
+            let full_page = opts.full_page || want_pdf;
+            let request = json!({
+                "type": "loadPictures", "full_page": full_page, "limit_ms": limit.as_millis() as u64,
+            });
+            self.invoke_bridge(&request).await?;
+        }
         if want_dom {
             let read = PageRead {
                 full_page: opts.full_page,
@@ -89,8 +99,7 @@ impl LocalTransport {
         // frame-scoped DOM/text/AX request, it degrades through the standing
         // `screenshot_error` channel so the valid outputs still return.
         // (`--annotate` in a frame was already refused above; pdf likewise.)
-        let frame_scoped = self.active_frame_id.lock().await.is_some();
-        let want_screenshot = want_screenshot && !frame_scoped;
+        let want_screenshot = want(CaptureField::Screenshot) && !frame_scoped;
         if want(CaptureField::Screenshot) && frame_scoped {
             if !want_dom && !want_text && !want_ax {
                 self.require_main_frame("capture --include screenshot")
@@ -148,7 +157,10 @@ impl LocalTransport {
             let area = match &opts.selector {
                 Some(selector) => {
                     let revealed = self
-                        .invoke_bridge(&json!({"type": "revealElement", "selector": selector}))
+                        .invoke_bridge(&json!({
+                            "type": "revealElement", "selector": selector,
+                            "limit_ms": limit.as_millis() as u64,
+                        }))
                         .await?;
                     ShotArea::Element(serde_json::from_value(Self::parse_bridge_response(
                         revealed,
@@ -299,7 +311,7 @@ impl LocalTransport {
             pdf_path = Some(path.to_string_lossy().into_owned());
         }
         if let Some((b64, device_scale)) = screenshot {
-            match save_screenshot(&b64, device_scale) {
+            match save_screenshot(&b64, device_scale, opts.full_size) {
                 Ok(info) => {
                     screenshot_path = Some(info.path.to_string_lossy().into_owned());
                     screenshot_width = Some(info.width);
@@ -334,13 +346,16 @@ impl LocalTransport {
     }
 }
 
-/// Resize via the same pipeline browser-mode uses (long-edge clamp at
-/// MAX_LONG_EDGE), so headless and browser screenshots are tokenwise
-/// interchangeable. Returns the full result — the caller surfaces the saved
-/// dimensions (and any downscale ratio) to the agent, not just the path.
-fn save_screenshot(b64: &str, device_scale: f64) -> Result<webpilot::screenshot::ScreenshotResult> {
+/// Save via the same pipeline browser mode uses. Returns the full result — the caller
+/// surfaces the saved dimensions (and any downscale ratio) to the agent, not just the
+/// path.
+fn save_screenshot(
+    b64: &str,
+    device_scale: f64,
+    full_size: bool,
+) -> Result<webpilot::screenshot::ScreenshotResult> {
     let dest = dirs::artifact_path("capture", "png");
-    let info = webpilot::screenshot::process_and_save(b64, device_scale, &dest)
+    let info = webpilot::screenshot::process_and_save(b64, device_scale, full_size, &dest)
         .map_err(|e| anyhow::anyhow!("screenshot save failed: {e}"))?;
     tracing::debug!(
         path = %info.path.display(),

@@ -30,8 +30,8 @@ pub struct CaptureArgs {
     #[arg(long, requires = "url", value_name = "SECONDS", value_parser = seconds)]
     pub timeout: Option<Duration>,
 
-    /// Save the screenshot, PDF or accessibility tree here, replacing a file that is
-    /// there. Takes a capture that includes exactly one of them.
+    /// Save the screenshot, in full size, the PDF or the accessibility tree here,
+    /// replacing a file that is there. Takes a capture that includes exactly one of them.
     #[arg(long, value_name = "PATH")]
     pub output: Option<PathBuf>,
 
@@ -97,7 +97,11 @@ pub(super) async fn in_view<T: Transport>(
     }
 }
 
-pub async fn run<T: Transport>(transport: &mut T, args: CaptureArgs) -> Result<CommandOutput> {
+pub async fn run<T: Transport>(transport: &mut T, mut args: CaptureArgs) -> Result<CommandOutput> {
+    if args.opts.annotate && !args.include.contains(&CaptureField::Screenshot) {
+        args.include.push(CaptureField::Screenshot);
+    }
+    args.opts.full_size = args.output.is_some();
     args.opts
         .validate(&args.include)
         .map_err(|m| webpilot::WebPilotError::InvalidArgument {
